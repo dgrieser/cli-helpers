@@ -59,3 +59,15 @@ I manage worktrees with `git-worktree` from my dev-helpers repo (`~/workspace/dg
 - The tool only prints a path; it cannot change the shell's directory. A shell wrapper changes into it, e.g. `gw() { local d; d="$(git-worktree "$@")" && [ -d "$d" ] && cd "$d"; }`. When you work in a worktree, `cd` into the printed path or use absolute paths.
 - `git-mr`/`git-pr` merging from a linked worktree removes that worktree after the run (unless it has uncommitted changes) and checks out the target branch in the main tree. The shell hook in `shell/dev-helpers.bash` moves shells left in a removed worktree back to the main tree at the next prompt.
 - Never delete a worktree with uncommitted changes without asking me.
+
+# Attribuition
+
+NEVER attribute Claude Code, nor the model used in:
+- PR/MRs
+- Issues/Workitems
+- Commit messages
+
+## Examples:
+
+- NEVER add `🤖 Generated with [Claude Code](https://claude.com/claude-code)`
+- NEVER add `Co-Authored-By: default avatarClaude Opus 5.5 <noreply@anthropic.com>`
