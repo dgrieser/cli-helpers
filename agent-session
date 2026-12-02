@@ -69,6 +69,8 @@ PROMPT_SCAN_CHARS = 8192
 # what the picker carries of a session for its fuzzy search, next to the title
 # and the prompt: the last user message and the last message
 SNIPPET_CHARS = 400
+# the full-text search of the picker waits for the typing to pause this long
+SEARCH_DELAY_SECONDS = 2
 # Codex keeps its first message as the title where it has no name for a session,
 # which runs to megabytes; fifty columns of it are ever shown.
 TITLE_MAX_CHARS = 500
@@ -108,6 +110,10 @@ C_AGENTS = {
     'opencode': '\033[38;5;178m',
 }
 C_AGENT_OTHER = '\033[38;5;208m'
+# The agent column is six wide, the width of the shortest agent names; a longer
+# name is shown shortened.
+AGENT_WIDTH = 6
+AGENT_LABELS = {'opencode': 'opcode'}
 C_AGE_SHORT = '\033[38;5;40;3m'
 C_AGE_LONG = '\033[38;5;245m'
 C_DIRECTORY = '\033[38;5;33m'
@@ -122,7 +128,8 @@ C_LIVE_OPEN = '\033[38;5;40m'
 # The marker of a session that is open in a running agent: what it is doing
 # decides its symbol and its color. The glyphs are drawn at different widths,
 # the keyboard two columns wide, so the narrow ones are led by a space and all
-# of them take two columns.
+# of them take two columns. The leading space of the narrow ones doubles as
+# the gap to the agent column, which is why that gap is a single space.
 LIVE_MARKERS = {
     'working': ' ' + C_LIVE_WORKING + '▶' + C_RESET,
     'waiting': C_LIVE_WAITING + '⌨︎' + C_RESET,
@@ -166,8 +173,7 @@ Options:
     -o, --open          Only list the sessions open in a running agent; the
                         picker starts with them, without -c over every folder
     -p, --print         Print the session table instead of opening the picker
-    -P, --prompt-column Show the first prompt as a column of its own; without it
-                        the prompt stays searchable in the picker
+    -P, --prompt-column Show the first prompt as a column of its own
     -g, --grep GREP     Filter listed sessions by a regex match in their messages
     -i, --igrep GREP    Filter listed sessions by a case-insensitive regex match
     -r, --raw           Raw output
@@ -192,11 +198,9 @@ A session that is open in a running agent carries a marker next to its agent:
     ▶   working on something right now
     ⌨︎   waiting for you: a question, a permission, a plan to confirm
     ✔   open, with nothing to do
-The state is searchable in the picker, as '@working, '@waiting or '@open.
 
-The picker searches fuzzily over the title, the first prompt, the directory,
-the state, the last user message and the last message of every session; / runs
-a full-text search over every message instead.
+The picker filters fuzzily over the shown line; / switches to a full-text
+search over every message instead, run {SEARCH_DELAY_SECONDS} seconds after the typing stopped.
 
 The index of all sessions is kept in
     {CACHE_FOLDER}
@@ -204,15 +208,19 @@ and only the part of a session file written since it was last read is read
 again. Removing the folder costs the next listing its speed and nothing else.
 
 Interactive keys:
-    /                   Search all messages, case-insensitively
+    /                   Search all messages, case-insensitively, as you type:
+                        the search runs once the typing paused for {SEARCH_DELAY_SECONDS}
+                        seconds, typing again drops a search still running;
+                        enter uses the session, esc goes back to the sessions
+                        listed before, the cursor on the one it was on
     enter               Use the session: asks what is to happen with it
     tab                 Toggle the open sessions only (the start) and all of
                         them, of the last {DEFAULT_DAYS} days by default
     ctrl-o              Widen the age window: {', '.join(f'{d}d' for d in DAYS_STEPS)}, then back
     ctrl-space          Show the folders of the listed sessions to pick the scope
-                        from, <all> first; enter picks, esc and ctrl-space go back
-    ctrl-d              Toggle the folder the picker was started in, with all
-                        of its sessions, open or not, and every folder
+                        from, <all> first, the cursor on the folder of the
+                        selected session; enter picks, esc and ctrl-space go back,
+                        to that session where it is still listed
     ctrl-s              Take that folder from the selected session
     ctrl-a              Walk the agent filter: all, claude, codex, opencode
     ctrl-f              Focus the terminal of a running session, selecting its tab in Ptyxis
@@ -1564,11 +1572,17 @@ class Options:
         self.grep = ''
         self.igrep = ''
         self.view = 'sessions'
+        # the session selected when the folders view was opened: its folder
+        # gets the cursor there, and the session itself once the sessions are
+        # back, where it is still listed
+        self.folder_focus = ''
+        self.session_focus = ''
         self.prompt_column = False
         self.print = False
 
     STATE_FIELDS = ('agents', 'days', 'current_directory_only', 'current_directory',
-                    'launch_directory', 'open_only', 'grep', 'igrep', 'view')
+                    'launch_directory', 'open_only', 'grep', 'igrep', 'view', 'folder_focus',
+                    'session_focus')
 
     def read_state(self, path):
         try:
@@ -1582,7 +1596,9 @@ class Options:
 
     def write_state(self, path):
         state = {name: getattr(self, name) for name in self.STATE_FIELDS}
-        temporary = path + '.tmp'
+        # a search is dropped the moment the next one starts, maybe while it
+        # writes, so every process writes a file of its own and moves it over
+        temporary = f'{path}.{os.getpid()}.tmp'
         with open(temporary, 'w') as handle:
             json.dump(state, handle)
         os.replace(temporary, path)
@@ -1674,17 +1690,17 @@ def format_rows(rows, live, options):
             shorten(row['prompt'] or '-', prompt_max) if options.prompt_column else '',
             directories[row['cwd']],
         ))
-    agent_width = max([len('AGENT')] + [len(cell[0]) for cell in cells])
+    agent_width = AGENT_WIDTH
     age_width = max([len('AGE')] + [visible_width(cell[3]) for cell in cells])
     title_width = max([len('TITLE')] + [text_width(cell[4]) for cell in cells])
     prompt_width = max([len('PROMPT')] + [text_width(cell[5]) for cell in cells])
-    header = f"{pad('AGENT', agent_width)}  {LIVE_EMPTY}  {pad('AGE', age_width)}  {pad('TITLE', title_width)}  "
+    header = f"{pad('AGENT', agent_width)} {LIVE_EMPTY}  {pad('AGE', age_width)}  {pad('TITLE', title_width)}  "
     if options.prompt_column:
         header += f"{pad('PROMPT', prompt_width)}  "
     lines = [header + 'DIRECTORY']
     states = []
     for agent, marker, words, age, title, prompt, cwd in cells:
-        line = (f'{C_AGENTS.get(agent, C_AGENT_OTHER)}{pad(agent, agent_width)}{C_RESET}  {marker}  '
+        line = (f'{C_AGENTS.get(agent, C_AGENT_OTHER)}{pad(AGENT_LABELS.get(agent, agent[:AGENT_WIDTH]), agent_width)}{C_RESET} {marker}  '
                 f'{pad(age, age_width)}  {C_TITLE}{pad(title, title_width)}{C_RESET}  ')
         if options.prompt_column:
             line += f'{C_PROMPT}{pad(prompt, prompt_width)}{C_RESET}  '
@@ -1695,19 +1711,13 @@ def format_rows(rows, live, options):
 
 def picker_rows(rows, live, options, track_key=None):
     """The rows of the picker: the display line and, hidden behind it, the
-    agent, the key, the full title and prompt, the state and the end of the
-    conversation, which the fuzzy search of fzf matches as well. Returns them
-    with the position of the row of track_key, None where there is none."""
-    lines, states = format_rows(rows, live, options)
+    agent and the key. Returns them with the position of the row of
+    track_key, None where there is none."""
+    lines, _ = format_rows(rows, live, options)
     found = None
-    output = [lines[0] + '\tAGENT\tKEY\tFULL_TITLE\tFULL_PROMPT\tSTATE\tCONTENT']
-    for position, (row, line, words) in enumerate(zip(rows, lines[1:], states), start=1):
-        snippet = row['last_user'][:SNIPPET_CHARS]
-        if row['last_text'] and row['last_text'] != row['last_user']:
-            snippet += ' · ' + row['last_text'][:SNIPPET_CHARS]
-        output.append('\t'.join((
-            line, row['agent'], row['key'], single_line(row['display_title']),
-            single_line(row['prompt'][:SNIPPET_CHARS]), words, single_line(snippet))))
+    output = [lines[0] + '\tAGENT\tKEY']
+    for position, (row, line) in enumerate(zip(rows, lines[1:]), start=1):
+        output.append('\t'.join((line, row['agent'], row['key'])))
         if found is None and row['key'] == track_key:
             found = position
     return output, found
@@ -1716,17 +1726,18 @@ def picker_rows(rows, live, options, track_key=None):
 def folder_rows(rows, options, track_key=None):
     """The folders view: the folders the listed sessions were recorded in,
     each once and in order, led by the one that stands for all of them. The
-    cursor starts on the other way the scope can go."""
+    cursor starts on the folder of the session selected before, else on the
+    other way the scope can go."""
     folders = sorted({row['cwd'] for row in rows if row['cwd']},
                      key=lambda folder: display_path(folder).lower())
-    wanted = track_key or (options.launch_directory if not options.current_directory_only
-                           else FOLDERS_ALL)
-    output = ['FOLDER\tAGENT\tKEY\tFULL_TITLE\tFULL_PROMPT\tSTATE\tCONTENT',
-              f'{C_DIRECTORY}{FOLDERS_ALL}{C_RESET}\tfolder\t{FOLDERS_ALL}\t\t\t\t']
+    wanted = track_key or options.folder_focus or (
+        options.launch_directory if not options.current_directory_only else FOLDERS_ALL)
+    output = ['FOLDER\tAGENT\tKEY',
+              f'{C_DIRECTORY}{FOLDERS_ALL}{C_RESET}\tfolder\t{FOLDERS_ALL}']
     # a folder without sessions in the list is no row to go to either
     found = 1
     for position, folder in enumerate(folders, start=2):
-        output.append(f'{C_DIRECTORY}{display_path(folder)}{C_RESET}\tfolder\t{folder}\t\t\t\t')
+        output.append(f'{C_DIRECTORY}{display_path(folder)}{C_RESET}\tfolder\t{folder}')
         if found == 1 and wanted != FOLDERS_ALL \
                 and resolve_directory(folder) == resolve_directory(wanted):
             found = position
@@ -2552,6 +2563,22 @@ def quoted(*parts):
     return ' '.join(shlex.quote(str(part)) for part in parts)
 
 
+# leaving the search view: its query line is the fuzzy filter again
+LEAVE_SEARCH = 'unbind(change)+clear-query+enable-search'
+FZF_ACTION_DELIMITERS = ('()', '[]', '{}', '<>', '~~', '!!', '@@', '##', '$$', '%%',
+                         '^^', '&&', '**', ';;', '//', '||')
+
+
+def fzf_action(name, text):
+    """An fzf action with text for its argument, enclosed in a pair of
+    delimiters the text does not hold."""
+    for opening, closing in FZF_ACTION_DELIMITERS:
+        if opening not in text and closing not in text:
+            return f'{name}{opening}{text}{closing}'
+    # a text that holds every delimiter is cut short at the first closing one
+    return f'{name}({text.replace(")", "")})'
+
+
 def preview_action(kind):
     """The preview is shown or hidden along with the view, which gives the
     list another width: the footer of fzf-with-header is packed again for it
@@ -2578,13 +2605,18 @@ def fzf_prompt(options):
     parts.append(f'{C_DIRECTORY}{scope}{C_RESET}')
     if not options.open_only and options.limit is None and options.days:
         parts.append(f'{C_MUTED}{options.days}d{C_RESET}')
+    # in the search view the query line holds the search
+    if options.view == 'search':
+        parts.append(f'{C_TITLE}search{C_RESET}')
     prompt = ' '.join(parts)
-    if options.igrep:
+    if options.igrep and options.view != 'search':
         prompt += f'{C_TITLE} ~ {options.igrep}{C_RESET}'
     return prompt + ' > '
 
 
-def list_command(options, state_file, batch=False):
+def list_command(options, state_file, batch=False, search=False):
+    """The command that lists for the picker; with search, the one of the
+    search view, which takes the query as its last argument."""
     command = [SCRIPT_PATH, '--fzf-list', '--fzf-state', state_file]
     if batch:
         command += ['--fzf-batch', str(INITIAL_BATCH)]
@@ -2592,6 +2624,9 @@ def list_command(options, state_file, batch=False):
         command += ['--limit', str(options.limit)]
     if options.prompt_column:
         command.append('--prompt-column')
+    if search:
+        command[1] = '--fzf-search-list'
+        command.append('--')
     return quoted(*command)
 
 
@@ -2664,14 +2699,18 @@ def browse(options, query):
         answers = shlex.quote(answer_file)
         enter_command = (f'{state_command} --fzf-answers {answers} --fzf-enter {reload_quoted}'
                          ' {2} {3}')
+        # the search view types its search into the query line: each change
+        # reloads the list with a command that waits for the typing to pause
+        # and searches then; fzf ends a reload still running for the next one
+        search_command = list_command(options, state_file, search=True) + ' {q}'
         keys = ('/:search,enter:use,tab:open or all,ctrl-o:older,ctrl-space:folders,'
-                'ctrl-d:this folder,ctrl-s:session folder,ctrl-f:focus,ctrl-t:take over,ctrl-x:terminate,ctrl-a:agent,'
+                'ctrl-s:session folder,ctrl-f:focus,ctrl-t:take over,ctrl-x:terminate,ctrl-a:agent,'
                 'ctrl-r:refresh,esc:clear search or exit,ctrl-c:exit')
         command = [
             fzf_with_header,
             '--command', initial,
             '--columns', '1',
-            '--filter-columns', '1,4,5,6,7',
+            '--filter-columns', '1',
             '--delimiter', '\t',
             '--key-descriptions', keys,
             '--',
@@ -2682,11 +2721,12 @@ def browse(options, query):
             '--preview-window', 'right,60%,wrap,follow',
             '--bind', f'load:reload-sync({full})+unbind(load)',
             '--bind', f'result:transform:{track_command}',
-            '--bind', f'/:execute({state_command} --fzf-search >/dev/tty)+{reload_actions}',
+            '--bind', f'/:transform:{state_command} --fzf-search {reload_quoted}',
+            '--bind', 'start:unbind(change)',
+            '--bind', f'change:reload({search_command})',
             '--bind', f'tab:execute-silent({state_command} --fzf-toggle-open)+{reload_actions}',
             '--bind', f'ctrl-o:execute-silent({state_command} --fzf-cycle-days)+{reload_actions}',
             '--bind', f'ctrl-space:transform:{state_command} --fzf-toggle-view {reload_quoted}',
-            '--bind', f'ctrl-d:transform:{state_command} --fzf-toggle-directory {reload_quoted}',
             '--bind', f'ctrl-s:execute-silent({state_command} --fzf-scope-session {{2}} {{3}})'
                       f'+{reload_actions}',
             '--bind', f'ctrl-a:execute-silent({state_command} --fzf-cycle-agent)+{reload_actions}',
@@ -2721,7 +2761,14 @@ def picker_state_action(options, state_file, action, arguments):
     if action == 'prompt':
         sys.stdout.write(fzf_prompt(options))
     elif action == 'escape':
-        if options.view == 'folders':
+        if options.view == 'search':
+            # back to the sessions as they were, with the cursor on the one
+            # it was on when the search began
+            options.view = 'sessions'
+            options.grep = options.igrep = ''
+            options.write_state(state_file)
+            sys.stdout.write(LEAVE_SEARCH + '+' + arguments[0])
+        elif options.view == 'folders':
             options.view = 'sessions'
             options.write_state(state_file)
             sys.stdout.write(preview_action('show') + '+' + arguments[0])
@@ -2746,26 +2793,19 @@ def picker_state_action(options, state_file, action, arguments):
         options.agents = cycle[(position + 1) % len(cycle)]
         options.write_state(state_file)
     elif action == 'toggle-view':
+        # out of the search view the search found stays the scope
+        leave = LEAVE_SEARCH + '+' if options.view == 'search' else ''
         options.view = 'sessions' if options.view == 'folders' else 'folders'
+        if options.view == 'folders':
+            agent, key = picker_current()
+            options.folder_focus = options.session_focus = ''
+            folder = session_folder(agent, key)
+            if folder is not None:
+                options.folder_focus = folder
+                options.session_focus = key
         options.write_state(state_file)
         kind = 'show' if options.view == 'sessions' else 'hide'
-        sys.stdout.write(preview_action(kind) + '+' + arguments[0])
-    elif action == 'toggle-directory':
-        # straight to the sessions of the folder the picker was started in,
-        # open or not; again, back to every folder
-        if options.current_directory_only and options.current_directory == options.launch_directory:
-            options.current_directory_only = False
-        else:
-            options.current_directory = options.launch_directory
-            options.current_directory_only = True
-            options.open_only = False
-        if options.view == 'folders':
-            options.view = 'sessions'
-            options.write_state(state_file)
-            sys.stdout.write(preview_action('show') + '+' + arguments[0])
-            return
-        options.write_state(state_file)
-        sys.stdout.write(arguments[0])
+        sys.stdout.write(leave + preview_action(kind) + '+' + arguments[0])
     elif action == 'scope-session':
         agent, key = arguments
         if agent not in ALL_AGENTS:
@@ -2776,14 +2816,30 @@ def picker_state_action(options, state_file, action, arguments):
             options.current_directory_only = True
             options.write_state(state_file)
     elif action == 'search':
-        require('prompt')
-        term = tty_run(['prompt', '--complete', '--prompt', 'Search sessions:',
-                        '--prefill', options.igrep])
-        # an aborted prompt keeps the search that is already there
-        if term is not None:
-            options.grep = ''
-            options.igrep = term.strip()
-            options.write_state(state_file)
+        # the folders and the search itself take / as a character to type
+        if options.view != 'sessions':
+            sys.stdout.write('put(/)')
+            return
+        _, key = picker_current()
+        options.view = 'search'
+        options.session_focus = key
+        options.write_state(state_file)
+        # a search given on the command line is the one to go on with
+        actions = ['rebind(change)', 'disable-search', 'clear-query',
+                   fzf_action('change-prompt', fzf_prompt(options))]
+        if options.igrep:
+            actions.append(fzf_action('change-query', options.igrep))
+        sys.stdout.write('+'.join(actions))
+    elif action == 'search-list':
+        # the list of the search view, made anew for every change of its query:
+        # it waits for the typing to pause first, and fzf ends it for the next
+        if options.view != 'search':
+            return
+        time.sleep(SEARCH_DELAY_SECONDS)
+        options.grep = ''
+        options.igrep = arguments[0].strip()
+        options.write_state(state_file)
+        list_for_picker(options, state_file, None, None)
     elif action == 'enter':
         reload_actions, agent, key, answer_file = arguments
         if options.view == 'folders':
@@ -2838,7 +2894,19 @@ def list_signature(text):
 
 
 def list_for_picker(options, state_file, batch, track_key):
+    # back from the folders view, the cursor goes to the session it was on;
+    # the full list settles whether that is still there
+    focus = track_key is None and options.view == 'sessions' and options.session_focus
+    if focus:
+        track_key = options.session_focus
     text, found = picker_output(options, batch, track_key)
+    if focus and state_file and (found or not batch):
+        # read again: a key may have changed the state while the list was made
+        latest = Options()
+        latest.read_state(state_file)
+        if latest.session_focus == focus:
+            latest.session_focus = ''
+            latest.write_state(state_file)
     # the folders view starts with its cursor on the other way the scope can go
     if track_key is not None or options.view == 'folders':
         write_track(state_file, found)
@@ -2859,6 +2927,36 @@ def fzf_request(port, action=None):
     request = urllib.request.Request(url, data=action.encode(), method='POST')
     with urllib.request.urlopen(request, timeout=2):
         return None
+
+
+def session_folder(agent, key):
+    """The folder the picker lists a session in, None for a session that
+    cannot be read any more. For codex the folder its database has, as in the
+    listing, where that differs from the one of the file."""
+    candidate = candidate_for(agent, key) if agent in ALL_AGENTS and key else None
+    if candidate is None:
+        return None
+    if agent == 'codex':
+        rows = codex_thread_rows('WHERE rollout_path = ?', (candidate.path,))
+        if rows:
+            candidate.extra = codex_extra(*rows[0][2:7])
+    row = Index().ensure(candidate)
+    return None if row is None else session_view(row, candidate)['cwd'] or ''
+
+
+def picker_current():
+    """The agent and the key of the row under the cursor of the picker the
+    command runs in, asked of it through its port: a binding that names fields
+    of the row is not run at all where no row is there. Empty without one."""
+    port = os.environ.get('FZF_PORT')
+    if not port:
+        return '', ''
+    try:
+        current = fzf_request(port).get('current') or {}
+    except (OSError, ValueError):
+        return '', ''
+    fields = (current.get('text') or '').split('\t')
+    return (fields[1], fields[2]) if len(fields) > 2 else ('', '')
 
 
 def read_file(path):
@@ -3019,6 +3117,9 @@ def watch_picker(options, state_file, port):
         fresh.read_state(state_file)
         if fresh.limit:
             fresh.days = None
+        # the search view lists what its search found, once that is done
+        if fresh.view == 'search':
+            continue
         # in the folders view the preview is away and names no row
         text, found = picker_output(fresh, None, key if fresh.view != 'folders' else None)
         signature = list_signature(text)
@@ -3210,7 +3311,13 @@ def main(argv):
         elif argument in ('--fzf-prompt', '--fzf-search', '--fzf-toggle-open',
                           '--fzf-cycle-agent', '--fzf-cycle-days'):
             picker_action = argument[len('--fzf-'):]
-        elif argument in ('--fzf-escape', '--fzf-toggle-view', '--fzf-toggle-directory'):
+        elif argument == '--fzf-search-list':
+            picker_action = 'search-list'
+            picker_arguments = ['']
+        elif argument == '--' and picker_action == 'search-list':
+            # the query of the search view, whatever it starts with
+            picker_arguments = [argv.pop(0) if argv else '']
+        elif argument in ('--fzf-escape', '--fzf-toggle-view'):
             picker_action = argument[len('--fzf-'):]
             picker_arguments = [value(argument)]
         elif argument == '--fzf-scope-session':
