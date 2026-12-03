@@ -115,16 +115,36 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.assertTrue(self.step())
         self.credential.assert_not_called()
 
+    def test_temporary_lookup_failure_retries_after_five_seconds_without_spending_attempts(self):
+        def timeout(*_args):
+            self.now += 10
+            raise work_link.CredentialError("helper exceeded its 10-second deadline", temporary=True)
+
+        self.credential.side_effect = timeout
+        for attempt in range(1, 5):
+            self.assertFalse(self.step())
+            self.assertEqual(self.credential.call_count, attempt)
+            self.keeper.report.assert_called_with(
+                "Waiting", "VPN credential lookup failed after 10.0s: helper exceeded its 10-second deadline.")
+            self.now += 4
+            self.assertFalse(self.step())
+            self.assertEqual(self.credential.call_count, attempt)
+            self.now += 1
+        self.network.vpn_up.assert_not_called()
+        self.assertEqual(self.budget.used(), 0)
+
     def test_background_notifies_once_per_sustained_outage_with_cooldown(self):
         self.keeper.background = True
         self.keeper.notify = Mock()
         self.credential.return_value = None
         self.assertFalse(self.step())
-        self.now += work_link.ALERT_DELAY - 1
+        self.now += 4
+        self.assertFalse(self.step())  # First credential lookup fails.
+        self.now += 599
         self.assertFalse(self.step())
         self.keeper.notify.assert_not_called()
         self.now += 1
-        self.assertFalse(self.step())
+        self.assertFalse(self.step())  # Still in credential backoff.
         self.now += 120
         self.assertFalse(self.step())
         self.keeper.notify.assert_called_once()
@@ -135,6 +155,8 @@ class ConnectionPolicyTest(unittest.TestCase):
             self.assertTrue(self.step())
             self.network.probe.return_value = False
             self.assertFalse(self.step())
+            self.now += 4
+            self.assertFalse(self.step())
             self.now += work_link.ALERT_DELAY
             self.assertFalse(self.step())
 
@@ -143,6 +165,23 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.now += work_link.ALERT_COOLDOWN
         outage()
         self.assertEqual(self.keeper.notify.call_count, 2)
+
+    def test_routine_vpn_waits_do_not_notify_or_age_a_service_error(self):
+        self.keeper.background = True
+        self.keeper.notify = Mock()
+        self.keeper.unavailable("Service check failed")
+        self.now += 599
+        self.network.snapshot.return_value = work_link.Snapshot(uplink="/uplink/1", vpn="activating")
+        self.assertFalse(self.step())
+        self.now += 1800
+        self.assertFalse(self.step())
+        self.keeper.unavailable("Service check failed")
+        self.now += 599
+        self.keeper.unavailable("Service check failed")
+        self.keeper.notify.assert_not_called()
+        self.now += 1
+        self.keeper.unavailable("Service check failed")
+        self.keeper.notify.assert_called_once_with("Service check failed")
 
     def test_missing_uplink_does_not_notify(self):
         self.keeper.background = True
@@ -316,6 +355,49 @@ class ConnectionPolicyTest(unittest.TestCase):
 
 
 class NetworkAdapterTest(unittest.TestCase):
+    def test_credential_helper_diagnostics_expose_only_the_failure_category(self):
+        cases = [
+            ("ssh", 255, b"private-host: Permission denied (publickey).", b"", "SSH authentication failed", False),
+            ("ssh", 255, b"Host key verification failed.", b"", "SSH host key verification failed", False),
+            ("ssh", 255, b"Could not resolve hostname private-host", b"", "SSH hostname lookup failed", True),
+            ("ssh", 255, b"connect to host private-host: Connection timed out", b"", "SSH connection failed", True),
+            ("ssh", 255, b"private diagnostic", b"", "SSH exited with status 255", True),
+            ("ssh", 1, b"private diagnostic", b"secret", "SSH remote command exited with status 1", True),
+            ("ssh", 127, b"private path not found", b"", "SSH remote command exited with status 127", False),
+            ("helper", 1, b"private diagnostic", b"secret", "helper exited with status 1", True),
+            ("helper", 0, b"", b"\n", "helper returned empty output", False),
+            ("helper", 0, b"", b"bad\xff", "helper returned malformed output", False),
+            ("helper", 0, b"", b"secret\nsecond", "malformed credential", False),
+        ]
+        for name, code, stderr, stdout, reason, temporary in cases:
+            config = Mock(credential_command=["/usr/bin/" + name])
+            with self.subTest(reason=reason), patch.object(work_link.subprocess, "run") as run:
+                run.return_value = work_link.subprocess.CompletedProcess([], code, stdout, stderr)
+                with self.assertRaises(work_link.CredentialError) as caught:
+                    work_link.credentials(config, False)
+                self.assertEqual(str(caught.exception), reason)
+                self.assertEqual(caught.exception.temporary, temporary)
+
+    def test_helper_deadline_discards_partial_output(self):
+        with patch.object(work_link.subprocess, "run", side_effect=work_link.subprocess.TimeoutExpired(
+                ["ssh"], 10, output=b"secret", stderr=b"private diagnostic")):
+            with self.assertRaises(work_link.CredentialError) as caught:
+                work_link.credentials(Mock(credential_command=["ssh"]), False)
+        self.assertEqual(str(caught.exception), "helper exceeded its 10-second deadline")
+        self.assertTrue(caught.exception.temporary)
+
+    def test_watch_wakes_at_pending_retry_deadline(self):
+        with (patch.object(sys, "argv", ["work-link", "watch"]),
+              patch.object(work_link, "AuthBudget"),
+              patch.object(work_link.Config, "load"),
+              patch.object(work_link, "Keeper") as keeper,
+              patch.object(work_link.time, "monotonic", return_value=101),
+              patch.object(work_link, "Network") as network):
+            keeper.return_value.retry_at = 105
+            network.return_value.wait.side_effect = KeyboardInterrupt
+            self.assertEqual(work_link.main(), 130)
+            network.return_value.wait.assert_called_once_with(4)
+
     def test_status_follow_streams_unit_journal(self):
         for flag in ("-f", "--follow"):
             with (self.subTest(flag=flag),

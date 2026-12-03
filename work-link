@@ -24,7 +24,8 @@ from gi.repository import Gio, GLib, NM
 NAME = "work-link"
 UNIT = f"{NAME}.service"
 AUTH_LIMIT = 2
-ALERT_DELAY = 180
+CREDENTIAL_RETRY = 5
+ALERT_DELAY = 600
 ALERT_COOLDOWN = 1800
 STALE_VPN_DELAY = 60
 OTP_WINDOW = 35
@@ -250,7 +251,7 @@ class Network:
             offline_by_choice=not primary and not wifi_enabled,
         )
 
-    def wait(self):
+    def wait(self, seconds=12):
         """Wake early on NetworkManager changes and periodically recheck HTTPS."""
         client = self.client()
         loop = GLib.MainLoop()
@@ -262,7 +263,7 @@ class Network:
             client.connect(f"notify::{prop}", wake)
             for prop in ("active-connections", "state", "wireless-enabled", "connectivity")
         ]
-        timer = GLib.timeout_add_seconds(12, wake)
+        timer = GLib.timeout_add(max(1, int(seconds * 1000)), wake)
         try:
             loop.run()
         finally:
@@ -476,6 +477,31 @@ class Network:
         return outcome
 
 
+class CredentialError(Exception):
+    def __init__(self, reason, *, temporary=False):
+        super().__init__(reason)
+        self.temporary = temporary
+
+
+def helper_exit_error(command, result):
+    code = result.returncode
+    if Path(command[0]).name != "ssh" or code < 0:
+        return CredentialError(f"helper exited with status {code}", temporary=True)
+    if code != 255:
+        return CredentialError(f"SSH remote command exited with status {code}", temporary=code not in (126, 127))
+    error = result.stderr.lower()
+    if b"host key verification failed" in error or b"remote host identification has changed" in error:
+        return CredentialError("SSH host key verification failed")
+    if b"permission denied" in error or b"too many authentication failures" in error:
+        return CredentialError("SSH authentication failed")
+    if b"could not resolve hostname" in error:
+        return CredentialError("SSH hostname lookup failed", temporary=True)
+    if any(cause in error for cause in (b"timed out", b"connection refused", b"no route to host",
+                                        b"network is unreachable", b"connection reset", b"connection closed")):
+        return CredentialError("SSH connection failed", temporary=True)
+    return CredentialError("SSH exited with status 255", temporary=True)
+
+
 def credentials(config, ask):
     if ask:
         if not sys.stdin.isatty():
@@ -488,15 +514,23 @@ def credentials(config, ask):
     elif config.credential_command:
         try:
             result = subprocess.run(config.credential_command, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    timeout=10, check=True)
+                                    capture_output=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            raise CredentialError("helper exceeded its 10-second deadline", temporary=True) from None
+        except OSError:
+            raise CredentialError("could not start credential helper") from None
+        if result.returncode:
+            raise helper_exit_error(config.credential_command, result)
+        try:
             password = result.stdout.decode().rstrip("\r\n")
-        except (OSError, subprocess.SubprocessError, UnicodeError):
-            return None
+        except UnicodeError:
+            raise CredentialError("helper returned malformed output") from None
+        if not password:
+            raise CredentialError("helper returned empty output")
     else:
         return None
-    if not password or any(c in password for c in "\r\n\x00") or len(password) > 4096:
-        return None
+    if any(c in password for c in "\r\n\x00") or len(password) > 4096:
+        raise CredentialError("malformed credential")
     return password
 
 
@@ -530,15 +564,17 @@ class Keeper:
         self.lockout_alert_sent = False
         self.vpn_restarted = False
 
-    def unavailable(self, message, *, locked=False, alert=True):
+    def unavailable(self, message=None, *, locked=False):
         if self.background:
             now = self.clock()
-            if self.failure_since is None:
-                self.failure_since = now
-            if locked and not self.lockout_alert_sent:
+            if message is None:
+                self.failure_since = None
+            elif locked and not self.lockout_alert_sent:
                 self.notify(message, urgent=True)
                 self.lockout_alert_sent = self.alert_sent = True
-            elif (alert and not self.alert_sent and now - self.failure_since >= ALERT_DELAY
+            elif self.failure_since is None:
+                self.failure_since = now
+            elif (not self.alert_sent and now - self.failure_since >= ALERT_DELAY
                   and (self.last_alert is None or now - self.last_alert >= ALERT_COOLDOWN)):
                 self.notify(message)
                 self.alert_sent = True
@@ -599,7 +635,7 @@ class Keeper:
                 self.clear_alert()
                 return False
             # GNOME already shows a missing network.
-            return self.unavailable("No usable network connection. Trying to reconnect.", alert=False)
+            return self.unavailable()
         if snapshot.vpn == "activated" and self.budget.used():
             self.budget.write(0)
             self.rejected = False
@@ -617,7 +653,7 @@ class Keeper:
             return True
         if snapshot.vpn:
             self.report("Waiting", "VPN is active or starting. Internal HTTPS is unavailable.")
-            self.unavailable("The VPN is active or starting, but internal HTTPS is unavailable.")
+            self.unavailable()
             if snapshot.vpn == "activated" and self.stale_since is None:
                 self.stale_since = self.clock()
             if (self.background and snapshot.vpn == "activated" and not self.vpn_restarted
@@ -640,7 +676,7 @@ class Keeper:
             self.failed_check = True
             self.retry_at = self.clock() + 4
             self.report("Waiting", "Internal HTTPS unavailable. Checking again before dialling.")
-            return self.unavailable("Internal HTTPS is unreachable. Trying to reconnect.")
+            return self.unavailable()
 
         used = self.budget.used()
         if used >= AUTH_LIMIT:
@@ -648,9 +684,18 @@ class Keeper:
         if self.clock() < self.auth_retry_at and not ask:
             # Survives uplink changes: a retry with the same one-time code would be rejected again.
             self.report("Waiting", "VPN login rejected. Waiting for a new one-time code.")
-            return self.unavailable("The VPN rejected the login. Retrying with a new one-time code.")
+            return self.unavailable()
         self.report("VPN", "Getting credentials…")
-        password = self.credential_source(self.config, ask)
+        started = self.clock()
+        try:
+            password = self.credential_source(self.config, ask)
+        except CredentialError as error:
+            self.report("Waiting", f"VPN credential lookup failed after {self.clock() - started:.1f}s: {error}.")
+            if error.temporary:
+                self.retry_at = self.clock() + CREDENTIAL_RETRY
+            else:
+                self.defer()
+            return self.unavailable("VPN credentials are unavailable. Retrying in the background.")
         if not password:
             self.report("Waiting", "VPN credentials are unavailable. No authentication attempted.")
             self.defer()
@@ -670,7 +715,7 @@ class Keeper:
                 self.report("Ready", "Internal HTTPS reachable through VPN.")
                 return True
             self.report("Waiting", "VPN connected. Waiting for internal HTTPS.")
-            return self.unavailable("The VPN is connected, but internal HTTPS is unavailable.")
+            return self.unavailable()
         self.report("VPN", outcome.capitalize() + ".")
         self.defer()
         if outcome == "authentication rejected":
@@ -679,7 +724,7 @@ class Keeper:
             self.retry_at = max(self.retry_at, self.auth_retry_at)
         if self.budget.used() >= AUTH_LIMIT:
             return self.blocked()
-        return self.unavailable("VPN activation did not complete. Trying to reconnect.")
+        return self.unavailable()
 
 
 def main():
@@ -738,7 +783,8 @@ def main():
                 report("Waiting", str(error))
                 keeper.unavailable("The background service could not check the connection. See work-link status --follow.")
             try:
-                network.wait()
+                remaining = keeper.retry_at - time.monotonic()
+                network.wait(min(remaining, 12) if remaining > 0 else 12)
             except (GLib.Error, ValueError):
                 time.sleep(12)
     except BlockingIOError:
