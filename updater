@@ -2788,7 +2788,7 @@ software-316-window-is-ready-filter@gnome@gnome-extensions() {
 software-320-opencode@dev@agents() {
     install_git_release "https://github.com/anomalyco/opencode" --pattern "opencode-linux-{arch}.tar.gz" || return $?
     tool_ready opencode || return $(( $? == 1 ? 0 : 1 ))
-    completion_update opencode opencode completion || return 1
+    completion_update opencode opencode --completions bash || return 1
     local native_config="${CURRENT_USER_HOME}/.config/opencode/opencode.json"
     if [ "${no_config}" -eq 0 ] && [ -f "${UPDATER_CONFIG_DIR}/opencode.json" ] && [ ! -e "${native_config}" ]; then
         if [ "${dry_run}" -eq 1 ]; then
