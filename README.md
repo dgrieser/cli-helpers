@@ -2707,7 +2707,9 @@ power-log --all --days 3
 ```
 
 ### `power-trigger`
-A long-running D-Bus service daemon that watches UPower lid and battery state plus logind sleep signals, and automatically locks the screen on lid close. When the lid stays closed on battery, it switches the power profile to `power-saver` after 10 minutes. It suspends the laptop (after unmounting CIFS shares) only on a low battery: under 30 % once the lid is closed for 30 minutes, under 10 % once it is closed for 5 minutes; at 30 % or more the laptop keeps running. The battery level is checked again whenever it changes, and after a resume with the lid still closed. Opening the lid or plugging in AC power restores the power profile from before, unless it was changed in the meantime. Meant to be run as a systemd user service.
+Locks the screen when the lid closes. Closing the lid on battery, or unplugging with the lid already closed, immediately selects `power-saver`. Reopening on battery restores the previous laptop screen brightness and power profile, respecting any manual profile change made while closed. Plugging in power selects `performance` and sets the laptop screen to full brightness with the lid open or closed. Unplugging with the lid open leaves both settings alone.
+
+The service suspends the laptop after unmounting CIFS shares when the lid has stayed closed on battery for 30 minutes below 30%, or 5 minutes below 10%. At 30% or higher it keeps running. It checks the battery level again whenever it changes and after resume with the lid still closed.
 
 `updater power-trigger` installs and enables the user service, and writes the logind drop-in `/etc/systemd/logind.conf.d/50-power-trigger.conf`: logind ignores the lid (on battery, on AC and docked), so closing it locks instead of suspending, the power button suspends and a long press powers off.
 

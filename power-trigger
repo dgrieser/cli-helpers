@@ -2,21 +2,20 @@
 import pydbus
 from pydbus import SystemBus
 from gi.repository import Gio, GLib
-import os
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-# On battery with the lid closed: power saver after 10 minutes. Suspend only when the
+# On battery with the lid closed: power saver immediately. Suspend only when the
 # battery is low: under 30 % once the lid is closed for 30 minutes, under 10 % once it
 # is closed for 5 minutes. At 30 % or more the laptop keeps running.
-SECONDS_UNTIL_POWER_SAVER=600
 BATTERY_PERCENT_LOW=30
 SECONDS_LID_CLOSED_BEFORE_SUSPEND_LOW=1800
 BATTERY_PERCENT_CRITICAL=10
 SECONDS_LID_CLOSED_BEFORE_SUSPEND_CRITICAL=300
 POWER_PROFILE_POWER_SAVER='power-saver'
+BACKLIGHT_DIR = Path('/sys/class/backlight')
 SECONDS_DELAY_BETWEEN_SUSPENDS=60
 # give logind time to send PrepareForSleep(false) itself before NetworkManager is checked
 SECONDS_DELAY_NETWORK_WAKE_CHECK=15
@@ -53,32 +52,15 @@ def umount_cifs(force=False, lazy=False):
         cmd = ["umount", *opts, str(mp)]
         subprocess.run(cmd, check=False)
 
-def on_lid_opened_event(on_battery):
-    global is_lid_open
-    is_lid_open=True
+def on_lid_opened_event():
     print(f'Detected lid open')
     set_screens_on(True)
     schedule_network_wake_check()
 
-def on_lid_closed_event(on_battery):
-    global is_lid_open
-    is_lid_open=False
+def on_lid_closed_event():
     print(f'Detected lid close')
     lock_screen()
     schedule_screens_off(SECONDS_DELAY_SCREEN_OFF_AFTER_LOCK)
-
-def on_lid_closed_power_saver_event(on_battery):
-    print(f'Detected lid closed for {SECONDS_UNTIL_POWER_SAVER} seconds while on {"battery" if on_battery else "AC"}')
-    if on_battery:
-        set_power_saver()
-
-def on_battery_event(on_battery):
-    print(f'Detected change to {"battery" if on_battery else "AC"} power')
-    if not on_battery:
-        restore_power_profile()
-    if on_battery and not is_lid_open:
-        print('Now on battery and lid closed, starting lid closed timers')
-        start_lid_closed_timer()
 
 def on_prepare_for_sleep(suspending):
     if suspending:
@@ -94,8 +76,6 @@ def on_resume():
     schedule_network_wake_check()
     if not is_lid_open and is_on_battery:
         print('Lid still closed and on battery, checking the battery')
-        # the power saver timer does not count the time asleep
-        reschedule_power_saver()
         check_suspend()
 
 # A resume can kill systemd-logind (systemd watchdog, 2026-11-15) before it sends
@@ -230,7 +210,34 @@ def get_power_profiles():
     except Exception:
         return bus.get('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles')
 
-# remembers the profile before, restore_power_profile switches back to it
+# Read the requested hardware level even when the closed panel is blanked.
+def read_backlights(attribute):
+    levels = {}
+    for path in BACKLIGHT_DIR.glob(f'*/{attribute}'):
+        try:
+            levels[path.parent.name] = int(path.read_text())
+        except (OSError, ValueError) as e:
+            print(f'Could not read {path}: {e}')
+    return levels
+
+def set_backlights(levels):
+    for device, level in levels.items():
+        try:
+            session = bus.get('org.freedesktop.login1', '/org/freedesktop/login1/session/auto')
+            session.SetBrightness('backlight', device, level)
+        except Exception as e:
+            print(f'Could not set brightness of {device} to {level}: {e}')
+
+def use_ac_power():
+    global power_profile_before, brightness_before
+    power_profile_before = None
+    brightness_before = {}
+    try:
+        get_power_profiles().ActiveProfile = 'performance'
+    except Exception as e:
+        print(f'Could not switch to performance: {e}')
+    set_backlights(read_backlights('max_brightness'))
+
 def set_power_saver():
     global power_profile_before
     try:
@@ -270,7 +277,7 @@ def restore_power_profile():
             power_profiles.ActiveProfile = previous
         power_profile_before = None
     except Exception as e:
-        # keep it, the next lid open or AC plug-in tries again
+        # keep it for the next restore attempt
         print(f'Could not restore power profile {previous}: {e}')
 
 def lock_screen():
@@ -363,40 +370,16 @@ def on_suspend_check_timer_trigger():
     check_suspend()
     return False  # a GLib timeout callback, do not repeat
 
-def schedule_power_saver(delay):
-    global power_saver_timer
-    if power_saver_timer is not None:
-        GLib.source_remove(power_saver_timer)
-    power_saver_timer = GLib.timeout_add(max(1, int(delay * 1000) + 1), on_power_saver_timer_trigger)
-
-# GLib timers do not count the time asleep, the lid closed time does
-def reschedule_power_saver():
-    closed = seconds_lid_closed()
-    if power_saver_timer is not None and closed is not None:
-        schedule_power_saver(SECONDS_UNTIL_POWER_SAVER - closed)
-
-def on_power_saver_timer_trigger():
-    global power_saver_timer
-    power_saver_timer = None
-    on_lid_closed_power_saver_event(is_on_battery)
-    return False  # a GLib timeout callback, do not repeat
-
-# GLib timers: the callbacks run in the main loop, like the D-Bus signal handlers.
-# The suspend check runs first at the shortest time a suspend can happen at.
-def start_lid_closed_timer():
-    cancel_lid_closed_timer()
-    global lid_closed_since, power_saver_timer
+def start_closed_battery_period():
+    global lid_closed_since, brightness_before
     lid_closed_since = time.clock_gettime(time.CLOCK_BOOTTIME)
-    if SECONDS_UNTIL_POWER_SAVER > 0:
-        schedule_power_saver(SECONDS_UNTIL_POWER_SAVER)
+    brightness_before = read_backlights('brightness')
+    set_power_saver()
     schedule_suspend_check(min(SECONDS_LID_CLOSED_BEFORE_SUSPEND_CRITICAL, SECONDS_LID_CLOSED_BEFORE_SUSPEND_LOW))
 
 def cancel_lid_closed_timer():
-    global lid_closed_since, power_saver_timer, suspend_check_timer
+    global lid_closed_since, suspend_check_timer
     lid_closed_since = None
-    if power_saver_timer is not None:
-        GLib.source_remove(power_saver_timer)
-        power_saver_timer = None
     if suspend_check_timer is not None:
         GLib.source_remove(suspend_check_timer)
         suspend_check_timer = None
@@ -405,50 +388,42 @@ def on_battery_properties_changed(*args):
     if 'Percentage' in args[1] and not is_lid_open and is_on_battery:
         check_suspend()
 
-def on_battery(on_battery):
-    global is_on_battery
-    is_on_battery = on_battery
-    on_battery_event(is_on_battery)
-
 def on_upower_properties_changed(*args):
+    global is_lid_open, is_on_battery, power_state_generation, brightness_before
     properties = args[1]
-    global power_state_generation
-    if 'LidIsClosed' in properties or 'OnBattery' in properties:
-        power_state_generation += 1
+    lid_open = not properties.get('LidIsClosed', not is_lid_open)
+    on_battery = properties.get('OnBattery', is_on_battery)
+    lid_changed = lid_open != is_lid_open
+    power_changed = on_battery != is_on_battery
+    if not (lid_changed or power_changed):
+        return
+    power_state_generation += 1
+    is_lid_open, is_on_battery = lid_open, on_battery
 
-    if 'LidIsClosed' in properties:
-        if properties['LidIsClosed']:
-            on_lid_closed_event(is_on_battery)
-            start_lid_closed_timer()
+    if power_changed:
+        print(f'Detected change to {"battery" if on_battery else "AC"} power')
+    if on_battery and not lid_open:
+        start_closed_battery_period()
+    elif power_changed and not on_battery:
+        cancel_lid_closed_timer()
+        use_ac_power()
+    elif lid_open and lid_closed_since is not None:
+        cancel_lid_closed_timer()
+        restore_power_profile()
+        set_backlights(brightness_before)
+        brightness_before = {}
+
+    if lid_changed:
+        if lid_open:
+            on_lid_opened_event()
         else:
-            on_lid_opened_event(is_on_battery)
-            cancel_lid_closed_timer()
-            restore_power_profile()
-    
-    if 'OnBattery' in properties:
-        if not properties['OnBattery']:
-            cancel_lid_closed_timer()
-        on_battery(properties['OnBattery'])
+            on_lid_closed_event()
 
-def get_on_battery():
-    power_supply_dir = "/sys/class/power_supply"
-    for supply in os.listdir(power_supply_dir):
-        path = os.path.join(power_supply_dir, supply)
-        if os.path.exists(os.path.join(path, "type")):
-            with open(os.path.join(path, "type")) as f:
-                if f.read().strip() == "Mains":
-                    with open(os.path.join(path, "online")) as f:
-                        if f.read().strip() == "1":
-                            return False
-    return True
-
-is_lid_open = True
-is_on_battery = get_on_battery()
 last_suspend_timestamp = 0
 lid_closed_since = None
 suspend_check_timer = None
 suspend_pending = False
-power_saver_timer = None
+brightness_before = {}
 power_profile_before = None
 # counts lid and power source changes, a pending suspend is dropped when it changed
 power_state_generation = 0
@@ -458,6 +433,8 @@ bus = SystemBus()
 
 upower = bus.get('org.freedesktop.UPower', '/org/freedesktop/UPower')
 upower.PropertiesChanged.connect(on_upower_properties_changed)
+is_on_battery = upower.OnBattery
+is_lid_open = not upower.LidIsClosed
 # the combined level of all batteries, as GNOME shows it
 battery = bus.get('org.freedesktop.UPower', '/org/freedesktop/UPower/devices/DisplayDevice')
 battery.PropertiesChanged.connect(on_battery_properties_changed)
@@ -487,5 +464,7 @@ for power_profiles_object in ('/org/freedesktop/UPower/PowerProfiles', '/net/had
 print('Starting power trigger...')
 print(f'Currently running on {"battery" if is_on_battery else "AC"} power, battery at {get_battery_percent()} %')
 reconnect_session_bus()
+if is_on_battery and not is_lid_open:
+    start_closed_battery_period()
 loop = GLib.MainLoop()
 loop.run()
