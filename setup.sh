@@ -623,6 +623,12 @@ EOF
     if sudo test -e "${dst}" && ! ask "Replace the ${HOME_VPN_NAME} connection ${dst}, it differs from the one of the keyring?"; then
         echo "Kept ${dst}" 1>&2
         rm -f "${tmp}"
+        # charon-nm installs no routes (see above): without its own route to the
+        # home network, the kept connection sends nothing through the tunnel
+        if ! nmcli -g ipv4.routes connection show id "${HOME_VPN_NAME}" 2>/dev/null | grep -qF "${vpn[network]}"; then
+            warning "The kept VPN connection ${HOME_VPN_NAME} has no route to ${vpn[network]}, so no traffic goes through it (add it: nmcli connection modify ${HOME_VPN_NAME} ipv4.routes ${vpn[network]} ipv4.never-default yes)"
+            failed+=("VPN connection ${HOME_VPN_NAME}, no route to ${vpn[network]}")
+        fi
         return 0
     fi
     if run sudo install -D -m 600 -o root -g root "${tmp}" "${dst}"; then
