@@ -2176,18 +2176,309 @@ software-046-clip-history@base@gui() {
 software-047-urlencode@base() { apt_upgrade gridsite-clients; }
 software-050-adb@dev() { install_adb; }
 software-051-android-sdk@dev() { apt_upgrade google-android-platform-36-installer google-android-build-tools-36.0.0-installer; }
+# the rootless Docker of the user replaces the Docker daemon of root: whoever can
+# use root's daemon (the docker group) can mount / into a container and is root
+DOCKER_ROOTFUL_HOST="unix:///var/run/docker.sock"
+# GNU tar, which keeps ACLs and extended attributes
+DOCKER_MIGRATION_IMAGE="debian:stable-slim"
+
+# docker_rootless COMMAND...: runs COMMAND as the user against the rootless daemon
+docker_rootless() {
+    ${SUDO_USER} env -u DOCKER_CONTEXT "XDG_RUNTIME_DIR=/run/user/${CURRENT_USER_ID}" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus" \
+        "DOCKER_HOST=unix:///run/user/${CURRENT_USER_ID}/docker.sock" "$@"
+}
+
+# docker_rootful COMMAND...: the docker CLI as root against root's daemon, which
+# also works once the user left the docker group
+docker_rootful() {
+    ${SUDO} env -u DOCKER_CONTEXT docker -H "${DOCKER_ROOTFUL_HOST}" "$@"
+}
+
+# docker_rootless_setup: the rootless daemon as the user service docker.service
+# (dockerd-rootless-setuptool.sh) with the build cache limit of its daemon.json.
+# --force: root's daemon may still run, its volumes are copied over afterwards;
+# the setup tool makes the CLI context "rootless" the current one, which waits for
+# docker_rootless_activate. Ubuntu's AppArmor profile rootlesskit lets it create
+# the user namespace.
+docker_rootless_setup() {
+    local daemon_json="${updater_config_home:-${CURRENT_USER_HOME}/.config}/docker/daemon.json"
+    local gc='{"enabled": true, "defaultMaxUsedSpace": "30GB", "defaultMinFreeSpace": "50GB"}'
+    if [ "${dry_run}" -eq 1 ]; then
+        docker_rootless systemctl --user is-active --quiet docker.service \
+            || echo "Would set up the rootless Docker daemon of ${CURRENT_USER_NAME} (dockerd-rootless-setuptool.sh install)" 1>&2
+        return 0
+    fi
+    # the user's services, rootless Docker among them, run from boot on and after
+    # the last logout, as root's daemon did
+    if [ "$(loginctl show-user "${CURRENT_USER_NAME}" -p Linger --value 2>/dev/null)" != "yes" ]; then
+        verbose "${SUDO} loginctl enable-linger ${CURRENT_USER_NAME}"
+        ${SUDO} loginctl enable-linger "${CURRENT_USER_NAME}" || return 1
+    fi
+    if ! docker_rootless systemctl --user is-active --quiet docker.service; then
+        verbose "${SUDO_USER} dockerd-rootless-setuptool.sh install --force"
+        docker_rootless dockerd-rootless-setuptool.sh install --force > /dev/null || return 1
+        # root's daemon stays the default until its volumes are copied
+        if docker_rootful_has_state; then
+            docker_rootless docker --context=default context use default > /dev/null || return 1
+        fi
+    fi
+    if ! ${SUDO_USER} test -s "${daemon_json}"; then
+        ${SUDO_USER} mkdir -p "${daemon_json%/*}" || return 1
+        echo '{}' | ${SUDO_USER} tee "${daemon_json}" > /dev/null || return 1
+    fi
+    if [ "$(${SUDO_USER} jq -c '.builder.gc' "${daemon_json}")" != "$(jq -c . <<< "${gc}")" ]; then
+        verbose "${SUDO_USER} jq '.builder.gc = ...' ${daemon_json}"
+        # shellcheck disable=SC2016 # a jq variable
+        docker_config_update "${daemon_json}" '.builder.gc = $gc' --argjson gc "${gc}" || return 1
+        docker_rootless systemctl --user restart docker.service || return 1
+    fi
+}
+
+# docker_rootless_activate: makes the rootless daemon the default, once root's
+# is retired: the CLI context "rootless" and DOCKER_HOST for the session (GNOME,
+# terminals, user services), also for tools that ignore the CLI context, like the
+# Python Docker SDK; applies to new sessions
+docker_rootless_activate() {
+    local env_file="${updater_config_home:-${CURRENT_USER_HOME}/.config}/environment.d/50-docker-rootless.conf"
+    local env_content="DOCKER_HOST=unix://\${XDG_RUNTIME_DIR}/docker.sock"
+    local current
+    current="$(docker_rootless docker context show 2>/dev/null)"
+    if [ "${dry_run}" -eq 1 ]; then
+        [ "${current}" = "rootless" ] || echo "Would make the CLI context rootless the current one" 1>&2
+        [ "$(cat "${env_file}" 2>/dev/null)" = "${env_content}" ] || echo "Would write ${env_file}" 1>&2
+        return 0
+    fi
+    if [ "${current}" != "rootless" ]; then
+        verbose "${SUDO_USER} docker context use rootless"
+        docker_rootless docker --context=default context use rootless > /dev/null || return 1
+    fi
+    if [ "$(cat "${env_file}" 2>/dev/null)" != "${env_content}" ]; then
+        verbose "${SUDO_USER} tee ${env_file}"
+        ${SUDO_USER} mkdir -p "${env_file%/*}" || return 1
+        printf '%s\n' "${env_content}" | ${SUDO_USER} tee "${env_file}" > /dev/null || return 1
+        echo "${APP_NAME}: DOCKER_HOST points at rootless Docker from the next login on" 1>&2
+    fi
+}
+
+# docker_rootful_has_state: whether root's daemon is set up and not retired yet
+docker_rootful_has_state() {
+    [ "$(systemctl is-enabled docker.service 2>/dev/null)" != "masked" ] || return 1
+    systemctl cat docker.service > /dev/null 2>&1
+}
+
+# docker_volume_check VOLUME: whether VOLUME of root's daemon can be copied:
+# 2 for a driver other than local or driver options (a bind to a host folder,
+# NFS: its files keep root's owners, which the containers of rootless Docker
+# cannot use as they did), 1 when the rootless daemon has a volume of that name
+docker_volume_check() {
+    local volume="${1}"
+    local inspect driver
+    inspect="$(docker_rootful volume inspect "${volume}")" || return 1
+    driver="$(jq -r '.[0].Driver' <<< "${inspect}")"
+    if [ "${driver}" != "local" ]; then
+        warning "Not moving to rootless Docker yet: the volume ${volume} has the driver ${driver}, copy or remove it by hand first"
+        return 2
+    fi
+    # a bind to a host folder or NFS: its files keep root's owners, which the
+    # containers of rootless Docker cannot use as they did
+    if [ "$(jq '.[0].Options // {} | length' <<< "${inspect}")" -ne 0 ]; then
+        warning "Not moving to rootless Docker yet: the volume ${volume} has driver options ($(jq -c '.[0].Options' <<< "${inspect}")), move or remove it by hand first"
+        return 2
+    fi
+    if docker_rootless docker volume inspect "${volume}" > /dev/null 2>&1; then
+        error "The rootless Docker has a volume ${volume} already, not overwriting it; remove it or copy it by hand"
+        return 1
+    fi
+}
+
+# docker_volume_migrate VOLUME: creates VOLUME in the rootless daemon with the
+# labels it has in root's daemon and copies its files with tar, a container on
+# each side; root's IDs in the volume map to the subordinate IDs of the user, so
+# the containers see the same owners. docker_volume_check checked it before.
+docker_volume_migrate() {
+    local volume="${1}"
+    local inspect
+    local -a create_args=()
+    inspect="$(docker_rootful volume inspect "${volume}")" || return 1
+    mapfile -t create_args < <(jq -r '.[0].Labels // {} | to_entries[] | "--label", "\(.key)=\(.value)"' <<< "${inspect}")
+    verbose "docker volume create ${volume} (rootless)"
+    docker_rootless docker volume create "${create_args[@]}" "${volume}" > /dev/null || return 1
+    verbose "docker_rootful run tar -c ${volume} | docker_rootless run tar -x ${volume}"
+    docker_rootful run --rm --network none -v "${volume}:/from:ro" "${DOCKER_MIGRATION_IMAGE}" \
+        tar -C /from --numeric-owner --acls --xattrs --xattrs-include='*' -cf - . \
+        | docker_rootless docker run --rm -i --network none -v "${volume}:/to" "${DOCKER_MIGRATION_IMAGE}" \
+            tar -C /to --numeric-owner --acls --xattrs --xattrs-include='*' -xpf -
+    local tar_status=("${PIPESTATUS[@]}")
+    if [ "${tar_status[0]}" -ne 0 ] || [ "${tar_status[1]}" -ne 0 ]; then
+        error "Failed to copy the Docker volume ${volume} (tar: ${tar_status[0]}/${tar_status[1]})"
+        return 1
+    fi
+}
+
+# docker_rootful_migrate: copies the volumes of root's daemon into the rootless
+# one, once, then stops and masks root's daemon; images are pulled again when needed. The running containers of root's
+# daemon are stopped first, after asking. The record lists every volume and, for the
+# anonymous ones (e.g. of an image's VOLUME), which container mounted it where, to
+# create that container again with -v VOLUME:PATH.
+docker_rootful_migrate() {
+    local record="${CURRENT_USER_HOME}/.local/state/cli-helpers/docker-rootless-migration"
+    ${SUDO_USER} test -e "${record}" && return 0
+    docker_rootful_has_state || return 0
+    local volume container volumes_list
+    local -a volumes=() running=()
+    if [ "${dry_run}" -eq 1 ]; then
+        echo "Would copy the volumes of root's Docker daemon into the rootless one" 1>&2
+        return 0
+    fi
+    if ! systemctl is-active --quiet docker.service; then
+        verbose "${SUDO} systemctl start docker.service"
+        ${SUDO} systemctl start docker.service || return 1
+    fi
+    volumes_list="$(docker_rootful volume ls -q)" || return 1
+    mapfile -t volumes < <(printf '%s' "${volumes_list}" | sed '/^$/d')
+    # every running container stops for good: root's daemon is retired after the copy
+    local running_list
+    running_list="$(docker_rootful ps --format '{{.Names}}')" || return 1
+    mapfile -t running < <(printf '%s' "${running_list}" | sed '/^$/d')
+    if [ "${#running[@]}" -gt 0 ] && { ! is_interactive || ! command -v prompt-yes-no > /dev/null 2>&1; }; then
+        warning "Not moving to rootless Docker yet: the containers ${running[*]} of root's daemon are running; run ${APP_NAME} docker in a terminal to stop them"
+        return 2
+    fi
+    # pulled before anything stops, so a failed pull leaves the containers running
+    docker_rootful pull -q "${DOCKER_MIGRATION_IMAGE}" > /dev/null || return 1
+    docker_rootless docker pull -q "${DOCKER_MIGRATION_IMAGE}" > /dev/null || return 1
+    # the volumes a run created, one per line: a run that stopped halfway left
+    # root's daemon in charge, whose containers may have written since, so the next
+    # run removes them and copies everything again
+    local progress="${record}.partial"
+    local status
+    ${SUDO_USER} mkdir -p "${record%/*}" || return 1
+    if ${SUDO_USER} test -e "${progress}"; then
+        while IFS= read -r volume; do
+            [ -n "${volume}" ] || continue
+            docker_rootless docker volume inspect "${volume}" > /dev/null 2>&1 || continue
+            verbose "docker volume rm ${volume} (rootless, from an earlier run that did not finish)"
+            docker_rootless docker volume rm "${volume}" > /dev/null || return 1
+        done < <(${SUDO_USER} cat "${progress}")
+        ${SUDO_USER} rm -f "${progress}" || return 1
+    fi
+    # every volume is checked before anything stops
+    for volume in "${volumes[@]}"; do
+        docker_volume_check "${volume}" || return $?
+    done
+    # docker run --rm: stopping the container removes its anonymous volumes
+    for container in "${running[@]}"; do
+        if [ "$(docker_rootful inspect -f '{{.HostConfig.AutoRemove}}' "${container}")" = "true" ] \
+            && [ -n "$(docker_rootful inspect -f '{{range .Mounts}}{{if and (eq .Type "volume") (eq (len .Name) 64)}}x{{end}}{{end}}' "${container}")" ]; then
+            warning "Not moving to rootless Docker yet: stopping the container ${container} (run with --rm) would remove its anonymous volumes; stop it yourself when its data may go, or move the data first"
+            return 2
+        fi
+    done
+    if [ "${#running[@]}" -gt 0 ]; then
+        if ! prompt-yes-no "${APP_NAME}: stop the containers ${running[*]} of root's Docker daemon for good, to copy the volumes into rootless Docker and retire root's daemon?"; then
+            warning "Not moving to rootless Docker yet: the containers ${running[*]} keep running"
+            return 2
+        fi
+        verbose "docker stop ${running[*]} (root's daemon)"
+        docker_rootful stop "${running[@]}" > /dev/null || return 1
+    fi
+    local content
+    content="# Written by ${APP_NAME}: the volumes copied from root's Docker daemon on $(date -I)"$'\n'
+    for volume in "${volumes[@]}"; do
+        printf '%s\n' "${volume}" | ${SUDO_USER} tee -a "${progress}" > /dev/null || return 1
+        status=0
+        docker_volume_migrate "${volume}" || status=$?
+        [ "${status}" -eq 0 ] || return "${status}"
+        content+="volume ${volume}"$'\n'
+    done
+    # which container had an anonymous volume mounted where
+    local containers_list
+    containers_list="$(docker_rootful ps -aq)" || return 1
+    for container in ${containers_list}; do
+        # shellcheck disable=SC2016 # Go template variables
+        content+="$(docker_rootful inspect -f '{{$c := .Name}}{{$i := .Config.Image}}{{range .Mounts}}{{if eq .Type "volume"}}container {{$c}} image {{$i}} mount {{.Destination}} volume {{.Name}}{{"\n"}}{{end}}{{end}}' "${container}" | sed 's#container /#container #')"$'\n'
+    done
+    # stopped and masked before the record is written: once the copies count,
+    # nothing writes to the old volumes any more
+    verbose "${SUDO} systemctl disable --now docker.socket docker.service"
+    ${SUDO} systemctl disable --now docker.socket docker.service || return 1
+    ${SUDO} systemctl mask docker.socket docker.service || return 1
+    echo "${APP_NAME}: root's Docker daemon is masked; its data stays in /var/lib/docker and /var/lib/containerd (remove: sudo rm -rf /var/lib/docker /var/lib/containerd)" 1>&2
+    printf '%s' "${content}" | sed '/^$/d' | ${SUDO_USER} tee "${record}" > /dev/null || return 1
+    ${SUDO_USER} rm -f "${progress}"
+    echo "${APP_NAME}: copied ${#volumes[@]} Docker volumes into rootless Docker, see ${record}" 1>&2
+}
+
+# docker_rootful_retire: once root's daemon is masked, removes the authorization
+# plugin and the DNS stub on docker0 that setup.sh installed for it
+docker_rootful_retire() {
+    local file
+    local -a files=(/etc/systemd/system/docker.service.d/cli-helpers-authz.conf /etc/systemd/system/docker-authz.service
+        /etc/cli-helpers/docker-authz /etc/systemd/resolved.conf.d/docker.conf)
+    # docker_rootful_migrate masked root's daemon, unless it is still in charge
+    docker_rootful_has_state && return 0
+    # setup.sh's daemon.json of root's daemon named the plugin
+    if ${SUDO} grep -qs cli-helpers-authz /etc/docker/daemon.json; then
+        files+=(/etc/docker/daemon.json)
+    fi
+    local -a present=()
+    for file in "${files[@]}"; do
+        ${SUDO} test -e "${file}" && present+=("${file}")
+    done
+    systemctl is-enabled --quiet docker-authz.service 2>/dev/null && present+=(docker-authz.service)
+    [ "${#present[@]}" -gt 0 ] || return 0
+    if [ "${dry_run}" -eq 1 ]; then
+        echo "Would remove the Docker authorization plugin and DNS stub of root's daemon: ${present[*]}" 1>&2
+        return 0
+    fi
+    verbose "${SUDO} systemctl disable --now docker-authz.service"
+    ${SUDO} systemctl disable --now docker-authz.service 2>/dev/null
+    verbose "${SUDO} rm -f ${files[*]}"
+    ${SUDO} rm -f "${files[@]}" || return 1
+    ${SUDO} rmdir --ignore-fail-on-non-empty /etc/systemd/system/docker.service.d 2>/dev/null
+    ${SUDO} systemctl daemon-reload || return 1
+    ${SUDO} systemctl try-restart systemd-resolved.service
+}
+
+# group_leave GROUP...: takes the user out of the groups, e.g. docker and lxd,
+# whose members can become root; applies from the next login on
+group_leave() {
+    local group
+    for group in "$@"; do
+        id -nG "${CURRENT_USER_NAME}" | tr ' ' '\n' | grep -qFx "${group}" || continue
+        if [ "${dry_run}" -eq 1 ]; then
+            echo "Would remove ${CURRENT_USER_NAME} from the group ${group}" 1>&2
+            continue
+        fi
+        verbose "${SUDO} gpasswd -d ${CURRENT_USER_NAME} ${group}"
+        ${SUDO} gpasswd -d "${CURRENT_USER_NAME}" "${group}" > /dev/null || return 1
+        echo "${APP_NAME}: removed ${CURRENT_USER_NAME} from the group ${group}, from the next login on" 1>&2
+    done
+}
+
 software-055-docker@dev() {
     apt_add_with_repo "docker-ce" "https://download.docker.com/linux/ubuntu" "${OS_RELEASE_VERSION_CODENAME}" "stable" \
         "https://download.docker.com/linux/ubuntu/gpg" "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" || return 1
-    apt_upgrade docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
-    if ! id -nG "${CURRENT_USER_NAME}" | tr ' ' '\n' | grep -qFx docker; then
-        if [ "${dry_run}" -eq 1 ]; then
-            echo "Would add ${CURRENT_USER_NAME} to the docker group" 1>&2
-        else
-            verbose "${SUDO} usermod -aG docker ${CURRENT_USER_NAME}"
-            ${SUDO} usermod -aG docker "${CURRENT_USER_NAME}"
-        fi
+    # the volume migration and the daemon.json of rootless Docker
+    needs packages jq || return $(( $? == 3 ? 0 : 1 ))
+    apt_upgrade docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+        docker-ce-rootless-extras uidmap slirp4netns || return 1
+    if [ "${no_config}" -eq 1 ]; then
+        echo "${APP_NAME}: not moving to rootless Docker (--no-config)" 1>&2
+        return 0
     fi
+    docker_rootless_setup || return 1
+    local status=0
+    docker_rootful_migrate || status=$?
+    [ "${status}" -eq 1 ] && return 1
+    # lxd is not used; its group is root as well
+    group_leave lxd || return 1
+    # root's daemon keeps running until its volumes are copied
+    [ "${status}" -eq 2 ] && return 0
+    docker_rootful_retire || return 1
+    docker_rootless_activate || return 1
+    group_leave docker
 }
 software-056-vault@dev() {
     apt_add_with_repo "vault" "https://apt.releases.hashicorp.com" "${OS_RELEASE_VERSION_CODENAME}" "main" \
