@@ -1738,14 +1738,15 @@ Downloads a release artifact from a GitHub or GitLab project (resolving reposito
 | `-h, --help` | Display help and exit. |
 | `-p, --pattern PATTERN` | Glob pattern for the release artifact; repeatable. `{arch}` stands for each name of the architecture (e.g. `amd64`, `x86_64`, `x64`, or `armhf`, `armv7l`, `armv7`, ... on a 32-bit Raspberry Pi), one pattern per name. Defaults to Linux builds for the architecture. |
 | `-a, --arch ARCH` | Architecture to install for: a Debian name (`amd64`, `arm64`, `armhf`, `armel`, `i386`, ...) or another name of one from the table in the script, such as `armv7l` or `i686` (default: the userland's, from `dpkg --print-architecture`, else `uname -m`, so a 32-bit Raspberry Pi OS on a 64-bit kernel gets `armhf` builds). Builds for other architectures are never chosen; on `armhf`, ARMv7 builds win over ARMv6 ones, which serve as fallback. |
-| `-b, --binary PATTERN` | Pattern of the binary to install from within the artifact. |
-| `-n, --name NAME` | Name to install the final binary as (default: original binary name). |
+| `-b, --binary PATTERN` | Pattern of the file to take as the binary: a file of the archive, by its path or name, or the downloaded file when it is the binary itself. It selects only; `--name` sets the installed name. |
+| `-n, --name NAME` | Name to install the binary as, whatever the name of the file `--binary` selects (default: the name of the selected file). |
 | `-i, --install-path PATH` | Path to install the binary (default: `/usr/local/bin`). |
 | `--bundle` | Install the archive as a bundled app rather than a single binary. |
 | `--bundle-path PATH` | Path to install bundled app contents (default: `/usr/local/share`). |
 | `-c, --post-install CMD` | Command to run after a successful install (in the unpacked dir); repeatable. Receives env vars `INSTALL_PATH`, `BINARY_NAME`, `BINARY_PATH`, `ARTIFACT`, `UNPACK_DIR`, and `SUDO` (`sudo` when `INSTALL_PATH` is not writable, else empty); the function `sudo_for_path PATH` prints `sudo` when another path cannot be created or written. |
 | `-y, --yes` | Answer yes to all prompts (non-interactive). |
 | `-d, --dry-run` | Trial run: download and inspect but make no changes. |
+| `--no-cache` | Ignore the cached artifact pattern of the project. |
 | `--bash-completion` | Output shell-completion candidates; release tags are offered when `PROJECT` is an explicit repository. |
 
 **Examples:**
@@ -1756,6 +1757,8 @@ install-git-release -p '*linux_{arch}.tar.gz' -b 'mytool' -n mt my/project
 install-git-release --arch arm64 --dry-run https://github.com/junegunn/fzf
 install-git-release -c 'sudo setcap cap_net_raw+ep "$BINARY_PATH"' some/network-tool
 ```
+
+After an install, the name of the installed artifact is cached as a pattern without its version, per project, architecture and patterns, in `${XDG_CACHE_HOME:-~/.cache}/install-git-release/patterns`. Later runs download only what that pattern matches, and fall back to the regular patterns when it matches nothing. An artifact chosen at the prompt is cached at once, also in a dry run and when the install fails afterwards, so the next run (also one with `--yes`) does not ask again; `--no-cache` asks again and caches the new choice.
 
 Exit status `4` means the release has no build for the architecture: nothing matched, but the patterns pick an asset for another architecture, or only builds for other architectures matched. `updater` skips such a software instead of failing.
 
