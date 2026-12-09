@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import time
@@ -105,12 +106,21 @@ def test_code_mode_command_approval_resolves_with_its_own_output(tmp_path):
     assert live_status(tmp_path, records) == ('working', None)
 
 
-def session_choices(running, in_tmux, can_send=False):
+def session_question(running, in_tmux, can_send=False, tmux=False, environment=None):
+    """The command the question of the selected session is asked with."""
     namespace = Live.load_codex.__globals__
     asked = []
-    with patch.dict(namespace, {'tty_run': lambda command: asked.append(command)}):
+    with patch.dict(namespace, {'tty_run': lambda command: asked.append(command),
+                                'which': lambda command: '/usr/bin/tmux' if tmux else None}), \
+            patch.dict(os.environ, environment or {}, clear=True):
         namespace['ask_session_action'](running, in_tmux, can_send)
-    return [entry.split('=', 1)[1] for entry in asked[0] if '=' in entry]
+    return asked[0]
+
+
+def session_choices(running, in_tmux, can_send=False, tmux=False, environment=None):
+    return [entry.split('=', 1)[1]
+            for entry in session_question(running, in_tmux, can_send, tmux, environment)
+            if '=' in entry]
 
 
 def test_session_actions_order():
@@ -123,6 +133,126 @@ def test_session_actions_order():
     assert session_choices(True, True, True) == ['Focus terminal', 'Connect', 'Send message',
                                                  'Fork', 'Take over', 'Terminate'] + tail
     assert session_choices(False, False, True) == ['Resume', 'Fork'] + tail
+
+
+def test_starting_actions_share_their_row_with_a_tmux_variant():
+    tail = ['Copy', 'Copy last message', 'Copy session ID', 'Print', 'Print last message']
+    # each right after the action it is the variant of, which the row starts with
+    assert session_choices(False, False, tmux=True) == [
+        'Resume', 'Resume with tmux', 'Fork', 'Fork with tmux'] + tail
+    assert session_choices(True, True, True, tmux=True) == [
+        'Focus terminal', 'Connect', 'Send message', 'Fork', 'Fork with tmux', 'Take over',
+        'Take over with tmux', 'Terminate'] + tail
+
+    def cycles(command):
+        return [command[position + 1] for position, part in enumerate(command) if part == '--cycle']
+
+    assert cycles(session_question(False, False, tmux=True))[:2] == [
+        'resume|resume-tmux', 'fork|fork-tmux']
+    assert cycles(session_question(True, False, tmux=True))[:2] == [
+        'fork|fork-tmux', 'takeover|takeover-tmux']
+    # without tmux there is no variant, and no row to walk
+    assert cycles(session_question(False, False)) == [
+        'clipboard|clipboard-last|clipboard-id', 'print|print-last']
+    # over ssh the agent would end with the connection: the rows start with tmux
+    ssh = {'SSH_CONNECTION': '10.0.0.1 50000 10.0.0.2 22'}
+    assert session_choices(False, False, tmux=True, environment=ssh) == [
+        'Resume with tmux', 'Resume', 'Fork with tmux', 'Fork'] + tail
+    assert cycles(session_question(True, False, tmux=True, environment=ssh))[:2] == [
+        'fork-tmux|fork', 'takeover-tmux|takeover']
+    # inside tmux it outlives the connection as it is, and without tmux there is none
+    inside = dict(ssh, TMUX='/tmp/tmux-1000/default,1,0')
+    assert session_choices(False, False, tmux=True, environment=inside)[:2] == [
+        'Resume', 'Resume with tmux']
+    assert session_choices(False, False, environment=ssh) == ['Resume', 'Fork'] + tail
+
+
+def test_tmux_session_is_named_after_the_agent_and_the_project(tmp_path):
+    name = NAMESPACE['tmux_session_name']
+    repository = tmp_path / 'my.project'
+    (repository / '.git').mkdir(parents=True)
+    (repository / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    (repository / 'src').mkdir()
+    plain = tmp_path / 'some notes'
+    plain.mkdir()
+    free = lambda candidate: False
+    # the repository the folder lies in; no dot, which tmux takes for a window
+    assert name('claude', str(repository / 'src'), free) == 'claude-my-project'
+    assert name('codex', str(plain), free) == 'codex-some-notes'
+    assert name('claude', '/', free) == 'claude-root'
+    # a number behind it while sessions of that name are there
+    taken = {'claude-my-project', 'claude-my-project-2'}
+    assert name('claude', str(repository), taken.__contains__) == 'claude-my-project-3'
+
+
+def test_tmux_starts_the_agent_in_a_named_session(tmp_path):
+    started = []
+
+    class Started(Exception):
+        pass
+
+    def exec_on_tty(command, cwd=None):
+        started.append((command, cwd))
+        raise Started
+
+    def run(command, **_):
+        started.append((command, 'run'))
+        return subprocess.CompletedProcess(command, 0)
+
+    folder = str(tmp_path / 'project')
+    os.mkdir(folder)
+    patches = {'exec_on_tty': exec_on_tty, 'require': lambda command: command,
+               'tmux_has_session': lambda name: False, 'muted': lambda message: None}
+    launch = NAMESPACE['launch']
+    with patch.dict(NAMESPACE, patches), patch.object(subprocess, 'run', run):
+        # as it is, on this terminal
+        with patch.dict(os.environ, {}, clear=True):
+            try:
+                launch('claude', ['claude', '--resume', 'id'], folder)
+            except Started:
+                pass
+            assert started.pop() == (['claude', '--resume', 'id'], folder)
+            # in a session of its own, this terminal attached to it
+            try:
+                launch('claude', ['claude', '--resume', 'id'], folder, True)
+            except Started:
+                pass
+            assert started == [(['tmux', 'new-session', '-s', 'claude-project', '-c', folder, '--',
+                                 'claude', '--resume', 'id'], folder)]
+        # inside tmux the session is made beside this one, and the client switched
+        del started[:]
+        with patch.dict(os.environ, {'TMUX': '/tmp/tmux-1000/default,1,0'}):
+            try:
+                launch('codex', ['codex', 'resume', 'id'], folder, True)
+            except Started:
+                pass
+        assert started == [
+            (['tmux', 'new-session', '-d', '-s', 'codex-project', '-c', folder, '--',
+              'codex', 'resume', 'id'], 'run'),
+            (['tmux', 'switch-client', '-t', '=codex-project'], None)]
+
+
+def test_context_of_a_fork_is_read_inside_the_tmux_session(tmp_path):
+    wrapped = NAMESPACE['context_in_tmux']
+    marker = tmp_path / 'arguments'
+    # stands in for the agent: notes what it was started with
+    agent = tmp_path / 'agent'
+    agent.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {marker}\n')
+    agent.chmod(0o755)
+    # the transcript is the prompt: read from the file, which is gone before the agent runs
+    context = tmp_path / 'context.md'
+    context.write_text("the transcript, with 'quotes' and $signs\n")
+    command = wrapped([str(agent), '--prompt', 'the whole transcript'], str(context), True)
+    assert 'the whole transcript' not in command
+    subprocess.run(command, check=True)
+    assert marker.read_text() == "--prompt\nthe transcript, with 'quotes' and $signs\n"
+    assert not context.exists()
+    # the agent reads the file itself: it is there while the agent runs, gone after it
+    context.write_text('context')
+    agent.write_text(f'#!/bin/sh\ncat -- {context} > {marker}\nexit 3\n')
+    command = wrapped([str(agent), 'read the file'], str(context), False)
+    assert subprocess.run(command).returncode == 3
+    assert marker.read_text() == 'context' and not context.exists()
 
 
 def test_tmux_pane_requires_pane_ancestor():
@@ -298,7 +428,7 @@ def test_review_sessions_are_those_codex_exec_starts_in_review_mode(tmp_path):
 
 
 def test_recent_lists_the_open_sessions_and_those_of_the_last_hours(tmp_path):
-    sessions = {'new': (WORK, 1), 'open': (WORK, 100), 'old': (WORK, 9), 'review': (REVIEW, 2),
+    sessions = {'new': (WORK, 1), 'open': (WORK, 100), 'old': (WORK, 30), 'review': (REVIEW, 2),
                 'open-review': (REVIEW, 3)}
     live = ('open', 'new', 'open-review')
     assert listed(tmp_path, sessions, live, show='recent') == ['new', 'open']
@@ -315,16 +445,27 @@ def test_recent_lists_the_open_sessions_and_those_of_the_last_hours(tmp_path):
 
 
 def test_tab_walks_what_is_listed_and_the_age_window_is_the_one_of_all(tmp_path):
-    options = NAMESPACE['Options']()
-    options.settle('recent')
-    state_file = str(tmp_path / 'state')
-    seen = []
-    for action in ('cycle-show', 'cycle-show', 'cycle-show', 'cycle-days'):
-        NAMESPACE['picker_state_action'](options, state_file, action, [])
+    def walk(folder):
         options = NAMESPACE['Options']()
-        options.read_state(state_file)
-        seen.append((options.show, options.days))
-    assert seen == [('all', 7), ('open', 7), ('recent', 7), ('all', 30)]
+        options.launch_directory = options.current_directory = str(folder)
+        options.settle('recent')
+        state_file = str(tmp_path / 'state')
+        seen = []
+        for action in ('cycle-show', 'cycle-show', 'cycle-show', 'cycle-show', 'cycle-days'):
+            NAMESPACE['picker_state_action'](options, state_file, action, [])
+            options = NAMESPACE['Options']()
+            options.read_state(state_file)
+            seen.append((options.show, options.days))
+        return seen
+
+    plain = tmp_path / 'plain'
+    plain.mkdir()
+    assert walk(plain) == [('all', 7), ('open', 7), ('recent', 7), ('all', 7), ('all', 30)]
+    # inside a repository its sessions come after the recent ones
+    repository = tmp_path / 'repository'
+    (repository / '.git').mkdir(parents=True)
+    (repository / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    assert walk(repository) == [('repo', 7), ('all', 7), ('open', 7), ('recent', 7), ('all', 30)]
 
 
 def test_prompt_names_what_is_listed():
@@ -434,3 +575,425 @@ def test_preview_is_not_shown_for_a_row_that_is_no_session(tmp_path):
         (('folder', '/home'), '', 'result'),   # the folders view, its preview hidden
         (A, '', 'result'),                     # back: started again, the window with it
     ) == [True, False, True]
+
+
+def claude_session(directory):
+    return [{'type': 'user', 'cwd': directory, 'message': {'role': 'user', 'content': 'hello'}}]
+
+
+def test_recent_lists_the_last_older_sessions_of_the_current_folder(tmp_path):
+    projects = tmp_path / 'projects'
+    now = time.time()
+    # the hours ago each session was last written to, by its folder
+    sessions = {'/work/here': {'new': 1, 'day': 30, 'week': 200, 'month': 700, 'year': 9000},
+                '/work/other': {'elsewhere': 2, 'elsewhere-old': 30}}
+    for directory, ages in sessions.items():
+        folder = Path(NAMESPACE['claude_project_folder'](directory).replace(
+            NAMESPACE['CLAUDE_PROJECTS'], str(projects)))
+        folder.mkdir(parents=True)
+        for name, hours in ages.items():
+            path = folder / f'{name}.jsonl'
+            path.write_text(''.join(json.dumps(record, separators=(',', ':')) + '\n'
+                                    for record in claude_session(directory)))
+            os.utime(path, (now - hours * 3600, now - hours * 3600))
+    cache = tmp_path / 'cache'
+
+    def recent(**settings):
+        options = NAMESPACE['Options']()
+        options.agents = ['claude']
+        options.show = 'recent'
+        options.launch_directory = '/work/here'
+        for name, value in settings.items():
+            setattr(options, name, value)
+        return [row['id'] for row in NAMESPACE['collect'](options, OpenSessions(),
+                                                           NAMESPACE['Index']())]
+
+    with patch.dict(NAMESPACE, {'CLAUDE_PROJECTS': str(projects), 'CACHE_FOLDER': str(cache),
+                                'INDEX_FILE': str(cache / 'index.sqlite')}):
+        # the three newest of the older ones of the folder, none of another folder
+        assert recent() == ['new', 'elsewhere', 'day', 'week', 'month']
+        # held to another folder, its older sessions are the ones
+        assert recent(current_directory='/work/other', current_directory_only=True) == [
+            'elsewhere', 'elsewhere-old']
+        # the folders view lists every folder, with the older sessions of the one held to
+        held = NAMESPACE['Options']()
+        held.agents = ['claude']
+        held.show = 'recent'
+        held.launch_directory = '/work/here'
+        held.current_directory = '/work/other'
+        held.current_directory_only = True
+        assert [row['id'] for row in NAMESPACE['collect'](
+            held, OpenSessions(), NAMESPACE['Index'](), all_directories=True)] == [
+                'new', 'elsewhere', 'elsewhere-old']
+        # a count asked for holds for the older ones as well
+        limited = NAMESPACE['Options']()
+        limited.agents = ['claude']
+        limited.show = 'recent'
+        limited.launch_directory = '/work/here'
+        assert [row['id'] for row in NAMESPACE['collect'](
+            limited, OpenSessions(), NAMESPACE['Index'](), limit=3)] == ['new', 'elsewhere', 'day']
+        # and they come before a session that is open, but was last active longer ago
+        year = Path(NAMESPACE['claude_project_folder']('/work/here').replace(
+            NAMESPACE['CLAUDE_PROJECTS'], str(projects))) / 'year.jsonl'
+        still_open = OpenSessions()
+        still_open.files = lambda agents: [NAMESPACE['file_candidate']('claude', str(year))]
+        assert [row['id'] for row in NAMESPACE['collect'](
+            limited, still_open, NAMESPACE['Index'](), limit=3)] == ['new', 'elsewhere', 'day']
+        assert [row['id'] for row in NAMESPACE['collect'](
+            limited, still_open, NAMESPACE['Index']())] == [
+                'new', 'elsewhere', 'day', 'week', 'month', 'year']
+        # all sessions are those of the age window, wherever they ran
+        assert recent(show='all', days=2) == ['new', 'elsewhere', 'day', 'elsewhere-old']
+        # the sessions of the current folder stand out by their directory
+        options = NAMESPACE['Options']()
+        options.agents = ['claude']
+        options.show = 'recent'
+        options.launch_directory = '/work/here'
+        rows = NAMESPACE['collect'](options, OpenSessions(), NAMESPACE['Index']())
+        lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
+        here = [NAMESPACE['C_DIRECTORY_HERE'] in line for line in lines[1:]]
+        assert here == [row['cwd'] == '/work/here' for row in rows] == [
+            True, False, True, True, True]
+
+
+def test_directory_is_the_name_of_its_git_repository(tmp_path):
+    def git_dir(path, common=None):
+        path.mkdir(parents=True)
+        (path / 'HEAD').write_text('ref: refs/heads/main\n')
+        if common:
+            (path / 'commondir').write_text(common + '\n')
+
+    main = tmp_path / 'workspace' / 'project'
+    git_dir(main / '.git')
+    (main / 'src' / 'deep').mkdir(parents=True)
+    # a linked worktree, in a folder named after its branch
+    linked = tmp_path / 'worktrees' / 'project' / 'fix' / 'bug'
+    (linked / 'lib').mkdir(parents=True)
+    git_dir(main / '.git' / 'worktrees' / 'bug', '../..')
+    (linked / '.git').write_text(f"gitdir: {main / '.git' / 'worktrees' / 'bug'}\n")
+    # a submodule, its git dir in the one of its parent
+    module = main / 'vendor' / 'module'
+    module.mkdir(parents=True)
+    git_dir(main / '.git' / 'modules' / 'module')
+    (module / '.git').write_text('gitdir: ../../.git/modules/module\n')
+    plain = tmp_path / 'notes'
+    plain.mkdir()
+
+    project = NAMESPACE['git_project']
+    assert project(str(main)) == ('project', False)
+    assert project(str(main / 'src' / 'deep')) == ('project', False)
+    assert project(str(linked)) == ('project', True)
+    assert project(str(linked / 'lib')) == ('project', True)
+    assert project(str(module)) == ('module', False)
+    assert project(str(plain)) == (None, False)
+    assert project(str(tmp_path / 'gone' / 'folder')) == (None, False)
+    # a folder of a repository that is gone has the repository it lay in
+    assert project(str(main / 'gone' / 'folder')) == ('project', False)
+    # a link into a repository is where it leads to
+    (tmp_path / 'link').symlink_to(main / 'src')
+    (tmp_path / 'root-link').symlink_to(main)
+    assert project(str(tmp_path / 'link')) == ('project', False)
+    assert project(str(tmp_path / 'root-link' / 'src')) == ('project', False)
+    assert project(str(tmp_path / 'root-link')) == ('project', False)
+    cwd = NAMESPACE['format_cwd']
+    assert cwd(str(main / 'src')) == 'project'
+    assert cwd(str(linked)) == 'project*'
+    assert cwd(str(plain)) == NAMESPACE['shorten_path'](NAMESPACE['display_path'](str(plain)), 35)
+
+
+def test_picker_shortens_a_long_title(tmp_path):
+    long_title = 'a title that goes on and on, far beyond what the list has room for'
+    row = {'agent': 'claude', 'id': 'one', 'cwd': '/work/here', 'mtime': time.time() - 120,
+           'display_title': long_title, 'prompt': 'hello'}
+    options = NAMESPACE['Options']()
+    lines, _ = NAMESPACE['format_rows']([row], Live([]), options)
+    title = NAMESPACE['shorten'](long_title, NAMESPACE['FZF_TITLE_MAX_WIDTH'])
+    assert len(title) == 36 and title.endswith('...')
+    assert title in lines[1] and long_title not in lines[1]
+    # the directory follows the title after two blanks
+    assert lines[0].index('DIRECTORY') == lines[0].index('TITLE') + 36 + 2
+
+
+def fitted(width, titles, **settings):
+    """The lines of the picker for a list of this width, colors taken out."""
+    rows = [{'agent': 'claude', 'id': str(number), 'cwd': f'/work/folder-{number}',
+             'mtime': time.time() - 120, 'display_title': title, 'prompt': 'hello'}
+            for number, title in enumerate(titles)]
+    options = NAMESPACE['Options']()
+    options.width = width
+    for name, value in settings.items():
+        setattr(options, name, value)
+    lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
+    return [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in lines]
+
+
+def test_title_takes_the_room_the_list_has_left():
+    long_title = 'a title that goes on and on, far beyond what a narrow list has room for'
+    titles = ['short', long_title]
+    # a narrow list: every row ends where the list does, the long title cut
+    lines = fitted(60, titles)
+    assert [len(line) for line in lines[1:]] == [60, 60]
+    assert '...  /work/folder-1' in lines[2] and 'short ' in lines[1]
+    assert lines[0].index('DIRECTORY') == lines[1].index('/work/folder-0')
+    # it grows with the list
+    wider = fitted(80, titles)
+    assert [len(line) for line in wider[1:]] == [80, 80]
+    assert len(wider[2].split('...')[0]) == len(lines[2].split('...')[0]) + 20
+    # up to the longest title, and no further
+    assert fitted(200, titles) == fitted(300, titles)
+    assert long_title + '  /work/folder-1' in fitted(200, titles)[2]
+    # a list too narrow for all columns leaves the title a few words
+    narrow = fitted(20, titles)
+    assert 'a title t...  /work/folder-1' in narrow[2]
+    # the prompt column takes its share first
+    with_prompt = fitted(80, titles, prompt_column=True)
+    assert [len(line) for line in with_prompt[1:]] == [80, 80]
+    # without a width the title has its fixed limit, and --print its own
+    assert fitted(None, titles) == fitted(0, titles)
+    assert fitted(60, titles, print=True) == fitted(None, titles, print=True)
+
+
+def test_list_is_made_again_for_another_width(tmp_path):
+    state_file = str(tmp_path / 'state')
+    command = NAMESPACE['list_fit'](state_file, 'reload(list)')
+    script = command[len('transform') + 1:-1]
+
+    def fit(columns, preview=None):
+        environment = {'PATH': os.environ['PATH'], 'FZF_COLUMNS': columns}
+        if preview is not None:
+            environment['FZF_PREVIEW_COLUMNS'] = preview
+        output = subprocess.run(['sh', '-c', script], capture_output=True, text=True,
+                                check=True, env=environment).stdout.strip()
+        with patch.dict(os.environ, environment, clear=True):
+            # the list command measures the same width as the fit
+            assert NAMESPACE['measured_width']() == (NAMESPACE['read_width'](state_file)
+                                                     if columns != '0' else None)
+        return output, NAMESPACE['read_width'](state_file)
+
+    # fzf has no size while it starts: nothing is noted, nothing is done
+    assert fit('0') == ('', None)
+    assert fit('200', '116') == ('reload(list)', 78)
+    # the same width again: the list stays
+    assert fit('200', '116') == ('', 78)
+    # the preview wider, hidden, and the terminal resized
+    assert fit('200', '136') == ('reload(list)', 58)
+    assert fit('200') == ('reload(list)', 198)
+    assert fit('160') == ('reload(list)', 158)
+    assert fit('160') == ('', 158)
+    # a list command notes the width it made its list for, so the fit that
+    # follows finds nothing to do
+    with patch.dict(os.environ, {'FZF_COLUMNS': '150', 'FZF_PREVIEW_COLUMNS': '86'}):
+        assert NAMESPACE['list_width'](state_file) == 58
+    assert fit('150', '86') == ('', 58)
+    # outside of fzf - the watcher - the width is the one noted
+    with patch.dict(os.environ, {}, clear=True):
+        assert NAMESPACE['list_width'](state_file) == 58
+
+
+def test_list_made_again_searches_for_the_query_typed_by_now(tmp_path, capsys):
+    sessions = {'bug': (WORK, 1),
+                'docs': ([session_meta('cli'), user_message('write the docs')], 2)}
+    state_file = str(tmp_path / 'state')
+    refit = NAMESPACE['list_command'](NAMESPACE['Options'](), state_file, refit=True)
+    assert '--fzf-refit-list' in refit and refit.endswith(' --')
+    with patch.dict(NAMESPACE, codex_sessions(tmp_path, sessions)), \
+            patch.dict(os.environ, {'FZF_COLUMNS': '120'}):
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        options.show = 'all'
+        options.view = 'search'
+        # the search still waited for the typing to pause when the list got
+        # another width: the state has the search before it
+        options.igrep = 'bug'
+        options.write_state(state_file)
+        NAMESPACE['picker_state_action'](options, state_file, 'refit-list', ['docs'])
+        found = capsys.readouterr().out
+        assert 'write the docs' in found and 'fix the bug' not in found
+        latest = NAMESPACE['Options']()
+        latest.read_state(state_file)
+        assert latest.igrep == 'docs'
+        # in the sessions the query only filters what is listed
+        options.view = 'sessions'
+        options.igrep = ''
+        options.write_state(state_file)
+        NAMESPACE['picker_state_action'](options, state_file, 'refit-list', ['docs'])
+        found = capsys.readouterr().out
+        assert 'write the docs' in found and 'fix the bug' in found
+
+
+def test_sessions_of_the_current_folder_have_a_background_over_the_whole_row():
+    rows = [{'agent': 'claude', 'id': str(number), 'cwd': cwd, 'mtime': time.time() - 120,
+             'display_title': title, 'prompt': 'hello'}
+            for number, (cwd, title) in enumerate((
+                ('/work/here', 'short'), ('/work/somewhere/else', 'a longer title than that')))]
+    options = NAMESPACE['Options']()
+    options.launch_directory = '/work/here'
+    background, reset = NAMESPACE['C_ROW_HERE'], NAMESPACE['C_RESET']
+    plain = lambda line: re.sub(r'\x1b\[[0-9;]*m', '', line)
+    for width, expected in ((None, None), (70, 70)):
+        options.width = width
+        header, here, other = NAMESPACE['format_rows'](rows, Live([]), options)[0]
+        assert background not in other and background not in header
+        # from the first column to the last one of the list, or of the longest row
+        assert here.startswith(background) and here.endswith(reset)
+        assert len(plain(here)) == (expected or len(plain(other)))
+        # no color of the row ends the background before the row does
+        assert all(part.startswith(background) for part in here[:-len(reset)].split(reset)[1:])
+
+
+def test_repo_lists_the_sessions_of_the_repository_and_its_worktrees(tmp_path):
+    workspace = tmp_path / 'workspace'
+    mirror = tmp_path / 'workspace.worktree'
+    projects = tmp_path / 'projects'
+    main = workspace / 'team' / 'project'
+    (main / '.git' / 'worktrees' / 'geo').mkdir(parents=True)
+    (main / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    (main / 'src').mkdir()
+    # a worktree where git-worktree puts them, its branch with a slash
+    linked = mirror / 'team' / 'project' / 'feat' / 'geo'
+    linked.mkdir(parents=True)
+    (main / '.git' / 'worktrees' / 'geo' / 'HEAD').write_text('ref: refs/heads/feat/geo\n')
+    (main / '.git' / 'worktrees' / 'geo' / 'commondir').write_text('../..\n')
+    (main / '.git' / 'worktrees' / 'geo' / 'gitdir').write_text(f"{linked / '.git'}\n")
+    (linked / '.git').write_text(f"gitdir: {main / '.git' / 'worktrees' / 'geo'}\n")
+    # one that was removed since, and one git knows somewhere else
+    removed = mirror / 'team' / 'project' / 'fix' / 'gone'
+    elsewhere = tmp_path / 'elsewhere' / 'tree'
+    elsewhere.mkdir(parents=True)
+    (main / '.git' / 'worktrees' / 'tree').mkdir()
+    (main / '.git' / 'worktrees' / 'tree' / 'HEAD').write_text('ref: refs/heads/tree\n')
+    (main / '.git' / 'worktrees' / 'tree' / 'commondir').write_text('../..\n')
+    (main / '.git' / 'worktrees' / 'tree' / 'gitdir').write_text(f"{elsewhere / '.git'}\n")
+    (elsewhere / '.git').write_text(f"gitdir: {main / '.git' / 'worktrees' / 'tree'}\n")
+    # another repository whose name starts the same, and one of another name
+    for other in ('project-two', 'other'):
+        (workspace / 'team' / other / '.git').mkdir(parents=True)
+        (workspace / 'team' / other / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    sessions = {'main': main, 'sub': main / 'src', 'linked': linked, 'removed': removed,
+                'removed-sub': removed / 'web', 'elsewhere': elsewhere,
+                'two': workspace / 'team' / 'project-two', 'other': workspace / 'team' / 'other'}
+    patches = {'WORKSPACE': str(workspace), 'WORKSPACE_WORKTREE': str(mirror), 'HOME': str(tmp_path),
+               'CLAUDE_PROJECTS': str(projects), 'CACHE_FOLDER': str(tmp_path / 'cache'),
+               'INDEX_FILE': str(tmp_path / 'cache' / 'index.sqlite'), '_git_locations': {}}
+    now = time.time()
+    with patch.dict(NAMESPACE, patches):
+        for age, (name, directory) in enumerate(sessions.items(), start=1):
+            folder = Path(NAMESPACE['claude_project_folder'](str(directory)))
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f'{name}.jsonl'
+            path.write_text(''.join(json.dumps(record, separators=(',', ':')) + '\n'
+                                    for record in claude_session(str(directory))))
+            # years ago: there is no limit of age
+            os.utime(path, (now - age * 9000 * 3600, now - age * 9000 * 3600))
+
+        def listing(folder, **settings):
+            options = NAMESPACE['Options']()
+            options.agents = ['claude']
+            options.show = 'repo'
+            options.launch_directory = str(folder)
+            for name, value in settings.items():
+                setattr(options, name, value)
+            rows = NAMESPACE['collect'](options, OpenSessions(), NAMESPACE['Index']())
+            lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
+            return [row['id'] for row in rows], [
+                re.sub(r'\x1b\[[0-9;]*m', '', line).split()[-1] for line in lines[1:]]
+
+        location = NAMESPACE['git_location']
+        assert (location(str(removed)).root, location(str(removed)).worktree) == (str(main), 'fix/gone')
+        assert location(str(removed / 'web')).worktree == 'fix/gone/web'
+        assert location(str(linked)).worktree == 'feat/geo'
+        assert location(str(elsewhere)).worktree == 'tree'
+        expected = ['main', 'sub', 'linked', 'removed', 'removed-sub', 'elsewhere']
+        names = ['project', 'project', 'feat/geo*', 'fix/gone*', 'fix/gone/web*', 'tree*']
+        # from the main tree, from a folder in it, from a worktree: the same sessions
+        for folder in (main, main / 'src', linked, elsewhere):
+            assert listing(folder) == (expected, names)
+        # a session of a folder entered through a link is found once it was read
+        (tmp_path / 'link').symlink_to(main)
+        folder = Path(NAMESPACE['claude_project_folder'](str(tmp_path / 'link')))
+        folder.mkdir(parents=True)
+        (folder / 'linked-in.jsonl').write_text(json.dumps(
+            claude_session(str(tmp_path / 'link'))[0], separators=(',', ':')) + '\n')
+        os.utime(folder / 'linked-in.jsonl', (now - 99000 * 3600, now - 99000 * 3600))
+        assert listing(main)[0] == expected
+        NAMESPACE['Index']().ensure(NAMESPACE['file_candidate']('claude', str(folder / 'linked-in.jsonl')))
+        assert listing(main)[0] == expected + ['linked-in']
+        (folder / 'linked-in.jsonl').unlink()
+        # the worktrees of a bare repository are those of one repository
+        bare = tmp_path / 'bare.git'
+        trees = [tmp_path / 'trees' / name for name in ('one', 'two')]
+        for tree in trees:
+            git_dir = bare / 'worktrees' / tree.name
+            git_dir.mkdir(parents=True)
+            tree.mkdir(parents=True)
+            (git_dir / 'HEAD').write_text('ref: refs/heads/main\n')
+            (git_dir / 'commondir').write_text('../..\n')
+            (git_dir / 'gitdir').write_text(f"{tree / '.git'}\n")
+            (tree / '.git').write_text(f'gitdir: {git_dir}\n')
+            folder = Path(NAMESPACE['claude_project_folder'](str(tree)))
+            folder.mkdir(parents=True)
+            (folder / f'bare-{tree.name}.jsonl').write_text(json.dumps(
+                claude_session(str(tree))[0], separators=(',', ':')) + '\n')
+        assert sorted(listing(trees[0])[0]) == ['bare-one', 'bare-two']
+        assert NAMESPACE['git_project'](str(trees[1])) == ('two', True)
+        # a submodule and a worktree of it share its git dir in the modules
+        modules = main / '.git' / 'modules' / 'vendor'
+        checkouts = [main / 'vendor', tmp_path / 'vendor-tree']
+        for checkout, git_dir, common in ((checkouts[0], modules, None),
+                                          (checkouts[1], modules / 'worktrees' / 'tree', '../..')):
+            git_dir.mkdir(parents=True)
+            checkout.mkdir(parents=True)
+            (git_dir / 'HEAD').write_text('ref: refs/heads/main\n')
+            if common:
+                (git_dir / 'commondir').write_text(common + '\n')
+                (git_dir / 'gitdir').write_text(f"{checkout / '.git'}\n")
+            (checkout / '.git').write_text(f'gitdir: {git_dir}\n')
+            folder = Path(NAMESPACE['claude_project_folder'](str(checkout)))
+            folder.mkdir(parents=True)
+            (folder / f'module-{checkout.name}.jsonl').write_text(json.dumps(
+                claude_session(str(checkout))[0], separators=(',', ':')) + '\n')
+        # from its worktree first, nothing read yet: the git dir names the main checkout
+        (modules / 'config').write_text('[core]\n\tbare = false\n\tworktree = ../../../vendor\n')
+        assert sorted(listing(checkouts[1])[0]) == ['module-vendor', 'module-vendor-tree']
+        assert sorted(listing(checkouts[0])[0]) == ['module-vendor', 'module-vendor-tree']
+        # and its sessions are none of the repository around it
+        assert listing(main)[0] == expected
+        # held to a folder of another repository, the sessions are the ones of that
+        assert listing(main, current_directory=str(workspace / 'team' / 'other'),
+                       current_directory_only=True)[0] == ['other']
+        # outside of a repository there are none
+        assert listing(tmp_path)[0] == []
+        # elsewhere a removed worktree has the name of its repository
+        assert NAMESPACE['format_cwd'](str(removed)) == 'project*'
+        # the rows of the listing of a repository have no background
+        options = NAMESPACE['Options']()
+        options.agents = ['claude']
+        options.launch_directory = str(main)
+        for show, marked in (('repo', False), ('all', True)):
+            options.show = show
+            options.days = None
+            rows = NAMESPACE['collect'](options, OpenSessions(), NAMESPACE['Index']())
+            lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
+            assert any(NAMESPACE['C_ROW_HERE'] in line for line in lines) == marked
+
+
+def test_codex_sessions_without_a_thread_are_found_once_read(tmp_path):
+    # no database of codex here: a rollout is only known by its file
+    here = [session_meta('cli'), user_message('fix the bug')]
+    for record in here:
+        if record.get('type') == 'session_meta':
+            record['payload']['cwd'] = '/work/here'
+    sessions = {'old': (here, 9000)}
+    with patch.dict(NAMESPACE, codex_sessions(tmp_path, sessions)):
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        options.show = 'recent'
+        options.launch_directory = '/work/here'
+        collect = lambda: [row['id'] for row in NAMESPACE['collect'](
+            options, OpenSessions(), NAMESPACE['Index']())]
+        # not read yet, where it ran is not known
+        assert collect() == []
+        rollout = tmp_path / 'codex' / 'sessions' / 'rollout-old.jsonl'
+        row = NAMESPACE['Index']().ensure(NAMESPACE['file_candidate']('codex', str(rollout)))
+        assert row['cwd'] == '/work/here'
+        assert len(collect()) == 1

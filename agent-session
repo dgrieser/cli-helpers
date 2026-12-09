@@ -53,9 +53,12 @@ DEFAULT_DAYS = 7
 DAYS_STEPS = (7, 30, 90, 365)
 # the recent sessions are the open ones and those last written to within this
 # many hours: what the picker starts with
-RECENT_HOURS = 8
+RECENT_HOURS = 24
+# with them come the last sessions of the folder the picker was started in,
+# however long ago they ran: this many
+RECENT_FOLDER_SESSIONS = 3
 # what tab walks through, starting over after the last one
-SHOW_STEPS = ('recent', 'all', 'open')
+SHOW_STEPS = ('recent', 'repo', 'all', 'open')
 INITIAL_BATCH = 20
 REFRESH_SECONDS = 5
 # how long a take over waits for the agent to exit after SIGTERM, and after SIGKILL
@@ -63,8 +66,19 @@ TERMINATE_WAIT_SECONDS = 10
 KILL_WAIT_SECONDS = 5
 DIRECTORY_MAX_WIDTH = 35
 FZF_TEXT_MAX_WIDTH = 30
-# without the prompt column the title gets the width the prompt would have used
-FZF_TITLE_MAX_WIDTH = 50
+# the title of the picker takes the room its list has left beside the other
+# columns, see format_rows; this is what it gets where that room is not known,
+# and the least it gets where the list is too narrow for all of them
+FZF_TITLE_MAX_WIDTH = 36
+FZF_TITLE_MIN_WIDTH = 12
+# the share of the terminal the preview of the picker starts with, in percent
+PREVIEW_PERCENT = 60
+# what fzf keeps of its columns beside the text of a row: the pointer in front
+# of it - one column, as the picker has no marker, see browse - and the
+# scrollbar behind it, and next to a preview its border and the space around
+# that as well; measured with fzf 0.67
+LIST_MARGIN = 2
+LIST_PREVIEW_MARGIN = 6
 PRINT_TITLE_MAX_WIDTH = 50
 PRINT_PROMPT_MAX_WIDTH = 60
 FORK_PROMPT_MAX_BYTES = 100000
@@ -128,6 +142,12 @@ AGENT_LABELS = {'opencode': 'opcode'}
 C_AGE_SHORT = '\033[38;5;40;3m'
 C_AGE_LONG = '\033[38;5;245m'
 C_DIRECTORY = '\033[38;5;33m'
+# a session that ran in the folder the listing was started in: its directory,
+# and the background of its whole row - a muted blue where the terminal has
+# 24-bit color, apart from the gray of the row under the cursor, else a gray
+C_DIRECTORY_HERE = '\033[1;38;5;81m'
+C_ROW_HERE = '\033[48;2;44;58;84m' if os.environ.get('COLORTERM') in ('truecolor', '24bit') \
+    else '\033[48;5;237m'
 C_TITLE = '\033[38;5;250m'
 C_PROMPT = '\033[38;5;110m'
 C_MUTED = '\033[90m'
@@ -137,7 +157,7 @@ C_LIVE_WORKING = '\033[38;5;45m'
 C_LIVE_WAITING = '\033[38;5;208;5m'
 C_LIVE_OPEN = '\033[38;5;40m'
 # what the prompt of the picker names the open and the recent sessions in
-C_SHOW = {'open': C_LIVE_OPEN, 'recent': C_AGE_SHORT}
+C_SHOW = {'open': C_LIVE_OPEN, 'recent': C_AGE_SHORT, 'repo': '\033[38;5;81m'}
 # The marker of a session that is open in a running agent: what it is doing
 # decides its symbol and its color. The glyphs are drawn at different widths,
 # the keyboard two columns wide, so the narrow ones are led by a space and all
@@ -184,9 +204,14 @@ Options:
     -A, --all-directories
                         List sessions from all directories (the default)
     -o, --open          Only list the sessions open in a running agent
-    -R, --recent        Only list the open sessions and those active within
-                        the last {RECENT_HOURS} hours; the picker starts with them,
-                        without -c over every folder
+    -R, --recent        Only list the open sessions, those active within the
+                        last {RECENT_HOURS} hours and the last {RECENT_FOLDER_SESSIONS} older ones of the current
+                        folder; the picker starts with them, without -c over
+                        every folder
+    --repo              Only list the sessions of the repository the current
+                        folder lies in, whenever they ran: those of its main
+                        tree, of what lies in it and of all of its worktrees,
+                        the removed ones included
     --reviews           List the review sessions of codex-review among the open
                         and the recent sessions as well
     -p, --print         Print the session table instead of opening the picker
@@ -216,10 +241,21 @@ A session that is open in a running agent carries a marker next to its agent:
     ⌨︎   waiting for you: a question, a permission, a plan to confirm
     ✔   open, with nothing to do
 
+In the picker the title column takes the room the list has left: it grows
+and shrinks with the list as the preview gets another width (ctrl-g), is put
+away (ctrl-p) or the terminal is resized.
+
+The directory of a session inside a git repository is the name of the
+repository alone, as in the prompt, with a * behind it for a linked worktree;
+elsewhere it is the path. A session that ran in the current folder has a
+muted background over its whole row, and its directory in bold, in a lighter
+blue.
+
 A review session is a session of codex exec that starts in review mode, which
 is what codex-review runs. These are left out of the recent and the open
-sessions and listed among all of them; a search (/, --grep, --igrep) finds
-them wherever it looks, and --reviews lists them everywhere.
+sessions and of those of the repository, and listed among all of them; a
+search (/, --grep, --igrep) finds them wherever it looks, and --reviews lists
+them everywhere.
 
 The picker filters fuzzily over the shown line; / switches to a full-text
 search over every message instead, run {SEARCH_DELAY_SECONDS} seconds after the typing stopped.
@@ -237,9 +273,11 @@ Interactive keys:
                         listed before, the cursor on the one it was on
     enter               Use the session: asks what is to happen with it
     tab                 Walk what is listed: the recent sessions (the start:
-                        the open ones and those active within the last {RECENT_HOURS}
-                        hours), all of the last {DEFAULT_DAYS} days by default, the open
-                        ones only
+                        the open ones, those active within the last {RECENT_HOURS} hours
+                        and the last {RECENT_FOLDER_SESSIONS} older ones of the current folder), the
+                        sessions of the repository of the current folder and of
+                        its worktrees (inside of one), all of the last {DEFAULT_DAYS} days
+                        by default, the open ones only
     shift-tab, ctrl-o   Widen the age window: {', '.join(f'{d}d' for d in DAYS_STEPS)}, then back
     ctrl-space          Show the folders of the listed sessions to pick the scope
                         from, <all> first, the cursor on the folder of the
@@ -287,7 +325,13 @@ the first one into the picker again:
                         start with the session ID
 
 Copy shares its row with a last message and a session ID variant, Print with
-a last message variant, tab (shift-tab backwards) walking over them.
+a last message variant, tab (shift-tab backwards) walking over them. Resume,
+Fork and Take over share theirs with a "with tmux" variant, where tmux is
+installed: it starts the agent in a new tmux session named after the agent
+and the project (claude-cli-helpers, with -2, -3 for more of them) and
+attaches this terminal to it, or switches the client inside tmux. The rows
+start without tmux; over ssh, outside of tmux, they start with it, and ctrl-t
+resumes in a tmux session as well.
 Take over and Terminate ask first, no going back to the question before."""
 
 verbose_enabled = False
@@ -426,7 +470,169 @@ def display_path(path):
     return path
 
 
-def format_cwd(cwd):
+# where git-worktree of dev-helpers puts the worktrees of a repository: one
+# below WORKSPACE has them at WORKSPACE_WORKTREE/<path below WORKSPACE>/<branch>,
+# one elsewhere below HOME at WORKSPACE_WORKTREE/home.dir/<path below HOME>/<branch>
+WORKSPACE = os.environ.get('WORKSPACE') or os.path.join(HOME, 'workspace')
+WORKSPACE_WORKTREE = os.environ.get('WORKSPACE_WORKTREE') or os.path.join(HOME, 'workspace.worktree')
+HOME_MIRROR_DIR = 'home.dir'
+
+
+class GitLocation:
+    """Where a directory lies in git: the name of its repository, the main
+    tree of that as far as it is known, whether the directory lies in a
+    linked worktree and what that worktree is called, and the common git dir,
+    which is what every worktree of a repository shares - wherever it is: in
+    the main tree, in the modules of another repository, on its own."""
+
+    def __init__(self, name=None, root=None, linked=False, worktree=None, repository=None):
+        self.name = name
+        self.root = root
+        self.linked = linked
+        self.worktree = worktree
+        self.repository = repository
+
+
+_git_locations = {}
+
+
+def git_location(cwd):
+    """The repository a directory lies in. The rules are those of the prompt
+    (lib/cli-helpers/powerline-shell/segments/cwd_git.py): the name comes
+    from the common git dir, so a linked worktree has the name of its main
+    tree and not the one of its branch folder, and a submodule, whose git dir
+    lies in .git/modules of its parent, has its own folder name. The prompt
+    asks git; a listing has hundreds of directories and no time to run git
+    for each, so the same is read from the files git keeps. A directory that
+    is gone, where git has no answer, has the repository it lay in: the one
+    around it or, for a worktree that was removed, the one its path mirrors."""
+    if cwd not in _git_locations:
+        _git_locations[cwd] = find_git_location(cwd)
+    return _git_locations[cwd]
+
+
+def git_project(cwd):
+    """The name of the repository of a directory and whether it lies in a
+    linked worktree of it; (None, False) outside one."""
+    location = git_location(cwd)
+    return location.name, location.linked
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip('/') + '/')
+
+
+def worktree_mirror(root):
+    """The folder git-worktree puts the worktrees of a main tree in, None for
+    one that is neither below WORKSPACE nor below HOME."""
+    if inside(root, WORKSPACE_WORKTREE):
+        return None
+    if inside(root, WORKSPACE):
+        return os.path.join(WORKSPACE_WORKTREE, os.path.relpath(root, WORKSPACE))
+    if HOME != '/' and inside(root, HOME):
+        return os.path.normpath(os.path.join(WORKSPACE_WORKTREE, HOME_MIRROR_DIR,
+                                             os.path.relpath(root, HOME)))
+    return None
+
+
+def mirrored_main_tree(path):
+    """The main tree a path below WORKSPACE_WORKTREE is a worktree of, and the
+    path below the folder of its worktrees; None for any other path. A branch
+    may hold slashes, so the deepest path with a repository wins, down to the
+    root itself, as a repository of dotfiles at HOME has its worktrees right
+    below home.dir - as __dh_mirrored_main_tree of dev-helpers does it."""
+    home_mirror = os.path.join(WORKSPACE_WORKTREE, HOME_MIRROR_DIR)
+    if inside(path, home_mirror) and path != home_mirror:
+        source, relative = HOME, os.path.relpath(path, home_mirror)
+    elif inside(path, WORKSPACE_WORKTREE) and path != WORKSPACE_WORKTREE:
+        source, relative = WORKSPACE, os.path.relpath(path, WORKSPACE_WORKTREE)
+    else:
+        return None
+    parts = relative.split('/')
+    for depth in range(len(parts), -1, -1):
+        root = os.path.join(source, *parts[:depth])
+        if os.path.isdir(os.path.join(root, '.git')):
+            return root, '/'.join(parts[depth:])
+    return None
+
+
+def find_git_location(cwd):
+    # git works where the directory really is, whatever link led there
+    folder = os.path.realpath(cwd)
+    while True:
+        entry = os.path.join(folder, '.git')
+        if os.path.isfile(os.path.join(entry, 'HEAD')):
+            # the main tree: its git dir is the common one
+            return GitLocation(os.path.basename(folder) or None, folder, repository=entry)
+        if os.path.isfile(entry):
+            break
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return mirrored_location(cwd)
+        folder = parent
+    # a linked worktree or a submodule: the file names the git dir, which
+    # names the common one where it is not the common one itself
+    try:
+        with open(entry) as handle:
+            line = handle.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return GitLocation()
+    if not line.startswith('gitdir:'):
+        return GitLocation()
+    git_dir = os.path.normpath(os.path.join(folder, line[len('gitdir:'):].strip()))
+    common_dir = git_dir
+    try:
+        with open(os.path.join(git_dir, 'commondir')) as handle:
+            common_dir = os.path.normpath(os.path.join(git_dir, handle.readline().strip()))
+    except (OSError, UnicodeDecodeError):
+        pass
+    if not os.path.isfile(os.path.join(git_dir, 'HEAD')):
+        # the worktree was removed and its folder left behind
+        return mirrored_location(cwd)
+    repository = os.path.realpath(common_dir)
+    if os.path.basename(common_dir) != '.git':
+        # a submodule, a repository with its git dir elsewhere, a worktree of
+        # one of them or of a bare repository: each has the name of its folder
+        linked = git_dir != common_dir
+        return GitLocation(os.path.basename(folder) or None, folder, linked,
+                           os.path.basename(folder) if linked else None, repository)
+    root = os.path.dirname(common_dir)
+    if git_dir == common_dir:
+        return GitLocation(os.path.basename(root) or None, root, repository=repository)
+    # a linked worktree is called by its path below the folder of the
+    # worktrees of its repository, which is its branch there, else by its folder
+    mirror = worktree_mirror(root)
+    worktree = os.path.relpath(folder, mirror) if mirror and inside(folder, mirror) \
+        and folder != mirror else os.path.basename(folder)
+    return GitLocation(os.path.basename(root) or None, root, True, worktree, repository)
+
+
+def mirrored_location(cwd):
+    """A directory no repository is around any more: a worktree that was
+    removed still says by its path which repository it was one of."""
+    for path in dict.fromkeys((os.path.normpath(cwd), os.path.realpath(cwd))):
+        found = mirrored_main_tree(path)
+        if found:
+            root, worktree = found
+            return GitLocation(os.path.basename(root) or None, root, True, worktree or None,
+                               os.path.realpath(os.path.join(root, '.git')))
+    return GitLocation()
+
+
+# behind the name of a repository where the directory is a linked worktree of it
+WORKTREE_MARK = '*'
+
+
+def format_cwd(cwd, worktrees=False):
+    """The directory as a listing shows it: inside a git repository the name
+    of the repository alone, as the prompt does, else the path. Where the
+    listing is of one repository, its worktrees are told apart by what they
+    are called instead."""
+    location = git_location(cwd)
+    if location.name:
+        name = location.worktree if worktrees and location.worktree else location.name
+        return shorten_path(name, DIRECTORY_MAX_WIDTH - len(WORKTREE_MARK)) + (
+            WORKTREE_MARK if location.linked else '')
     return shorten_path(display_path(cwd), DIRECTORY_MAX_WIDTH)
 
 
@@ -1034,6 +1240,16 @@ class Index:
         row = self.db.execute('SELECT * FROM sessions WHERE key = ?', (key,)).fetchone()
         return dict(row) if row else None
 
+    def directories(self, agent):
+        """Every directory a session of the agent that was read ran in."""
+        return [row[0] for row in self.db.execute(
+            "SELECT DISTINCT cwd FROM sessions WHERE agent = ? AND cwd != ''", (agent,))]
+
+    def files(self, agent):
+        """The file and the directory of every session of the agent that was read."""
+        return [(row[0], row[1]) for row in self.db.execute(
+            "SELECT path, cwd FROM sessions WHERE agent = ? AND cwd != ''", (agent,))]
+
     def ensure(self, candidate):
         """The row of a session, read again where its file changed since."""
         row = self.get(candidate.key)
@@ -1608,7 +1824,7 @@ class Options:
         self.current_directory_only = False
         self.current_directory = os.path.realpath(os.getcwd())
         self.launch_directory = self.current_directory
-        # 'open', 'recent' or 'all'; None until asked for, or settled
+        # 'open', 'recent', 'repo' or 'all'; None until asked for, or settled
         self.show = None
         # the review sessions are listed among the open and the recent ones too
         self.reviews = False
@@ -1622,6 +1838,9 @@ class Options:
         self.session_focus = ''
         self.prompt_column = False
         self.print = False
+        # the columns the list of the picker has for a row; None where that
+        # is not known, and for --print
+        self.width = None
 
     STATE_FIELDS = ('agents', 'days', 'current_directory_only', 'current_directory',
                     'launch_directory', 'show', 'reviews', 'grep', 'igrep', 'view',
@@ -1667,15 +1886,191 @@ def claude_project_folder(directory):
     return os.path.join(CLAUDE_PROJECTS, re.sub(r'[^A-Za-z0-9]', '-', directory))
 
 
-def listed_candidates(options, live):
+def read_codex_candidates(index, member):
+    """The codex sessions read so far that ran in a directory member takes
+    and that the database of codex has no thread for: a rollout of a time
+    before the database, or without one, is only known by its file, and where
+    it ran only once it was read. What the database has a thread for is asked
+    of it, which also knows what was archived."""
+    known = {row[1] for row in codex_thread_rows()}
+    candidates = []
+    for path, directory in index.files('codex'):
+        if path in known or not member(directory):
+            continue
+        candidate = file_candidate('codex', path)
+        if candidate:
+            candidates.append(candidate)
+    return candidates
+
+
+def folder_candidates(agents, directory, before, index):
+    """The sessions of a folder last written to before a time, newest first,
+    found where their agents keep them by folder, so nothing else is looked
+    at: the project folder of claude, the databases of codex and opencode.
+    The databases name a folder by the path it was entered with, so every
+    path they have for it is asked for. All of them are returned: which are
+    listed - no review, say - only shows once they are read, and a folder
+    reviewed often has hundreds of reviews before the next session."""
+    candidates = []
+    if 'claude' in agents:
+        try:
+            entries = list(os.scandir(claude_project_folder(directory)))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.endswith('.jsonl'):
+                continue
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < before:
+                candidates.append(Candidate(entry.path, 'claude', entry.name[:-len('.jsonl')],
+                                            entry.path, stat.st_mtime, stat.st_size))
+    if 'codex' in agents:
+        paths = [row[2] for row in codex_thread_rows('GROUP BY cwd') if in_directory(row[2], directory)]
+        for row in codex_thread_rows(
+                f"WHERE cwd IN ({','.join('?' * len(paths))}) AND updated_at < ? AND archived = 0"
+                " AND source NOT LIKE '%subagent%'", paths + [int(before)]) if paths else ():
+            candidate = file_candidate('codex', row[1], codex_extra(*row[2:7]))
+            if candidate and candidate.mtime < before:
+                candidate.id = row[0]
+                candidates.append(candidate)
+        candidates += [candidate for candidate in read_codex_candidates(
+            index, lambda cwd: in_directory(cwd, directory)) if candidate.mtime < before]
+    if 'opencode' in agents:
+        paths = [row[1] for row in opencode_rows('GROUP BY directory') if in_directory(row[1], directory)]
+        for row in opencode_rows(
+                f"AND directory IN ({','.join('?' * len(paths))}) AND time_updated < ?",
+                paths + [int(before * 1000)]) if paths else ():
+            candidates.append(opencode_candidate(row))
+    candidates.sort(key=lambda candidate: candidate.mtime, reverse=True)
+    return candidates
+
+
+def scope_folder(options):
+    """The folder a listing is about: the one it is held to, else the one it
+    was started in."""
+    return options.current_directory if options.current_directory_only else options.launch_directory
+
+
+def configured_worktree(repository):
+    """The main checkout a git dir names in its configuration (core.worktree),
+    as the git dir of a submodule and one set apart from its checkout do;
+    None where it names none."""
+    section = None
+    for line in (read_file(os.path.join(repository, 'config')) or '').splitlines():
+        line = line.strip()
+        if line.startswith('['):
+            section = line.strip('[]').strip().lower()
+        elif section == 'core':
+            name, _, value = line.partition('=')
+            if name.strip().lower() == 'worktree' and value.strip():
+                return os.path.realpath(os.path.join(repository, value.strip().strip('"')))
+    return None
+
+
+def repository_folders(location):
+    """The folders the sessions of a repository ran in or below: its main
+    tree, the folder git-worktree puts its worktrees in - which names those
+    that were removed as well - and the worktrees git knows elsewhere."""
+    folders = [location.root]
+    # seen from a worktree of a submodule, the main checkout is another folder
+    main = configured_worktree(location.repository)
+    if main:
+        folders.append(main)
+    mirror = worktree_mirror(location.root)
+    if mirror:
+        folders.append(mirror)
+    try:
+        entries = list(os.scandir(os.path.join(location.repository, 'worktrees')))
+    except OSError:
+        entries = []
+    for entry in entries:
+        # the file names the .git of the worktree
+        path = (read_file(os.path.join(entry.path, 'gitdir')) or '').strip()
+        if os.path.basename(path) == '.git':
+            folders.append(os.path.dirname(path))
+    return [folder for folder in dict.fromkeys(folders)
+            if not any(other != folder and inside(folder, other) for other in folders)]
+
+
+def repository_candidates(agents, location, index):
+    """The sessions that may be those of a repository, newest first, found
+    where their agents keep them by folder, as folder_candidates does it. The
+    databases of codex and opencode name the folder of every session, so the
+    sessions of the folders that lie in the repository are asked for. claude
+    has a folder for each directory, whose name does not give the directory
+    back: the ones named after a folder of the repository or something below
+    it are looked in - another repository whose name starts the same is among
+    them, and which session is one of the repository shows once it is read -
+    and so are those of the sessions read so far that ran in the repository,
+    which finds a directory entered through a link."""
+    def member(directory):
+        return bool(directory) and git_location(directory).repository == location.repository
+
+    candidates = []
+    if 'claude' in agents:
+        names = {os.path.basename(claude_project_folder(folder))
+                 for folder in repository_folders(location)}
+        exact = {os.path.basename(claude_project_folder(directory))
+                 for directory in index.directories('claude') if member(directory)}
+        try:
+            projects = [project for project in os.scandir(CLAUDE_PROJECTS) if project.is_dir() and (
+                project.name in exact or any(
+                    project.name == name or project.name.startswith(name + '-') for name in names))]
+        except OSError:
+            projects = []
+        for project in projects:
+            try:
+                entries = list(os.scandir(project.path))
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.name.endswith('.jsonl'):
+                    continue
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                candidates.append(Candidate(entry.path, 'claude', entry.name[:-len('.jsonl')],
+                                            entry.path, stat.st_mtime, stat.st_size))
+    if 'codex' in agents:
+        paths = [row[2] for row in codex_thread_rows('GROUP BY cwd') if member(row[2])]
+        # a query takes a limited number of values
+        for position in range(0, len(paths), 500):
+            chunk = paths[position:position + 500]
+            for row in codex_thread_rows(
+                    f"WHERE cwd IN ({','.join('?' * len(chunk))}) AND archived = 0"
+                    " AND source NOT LIKE '%subagent%'", chunk):
+                candidate = file_candidate('codex', row[1], codex_extra(*row[2:7]))
+                if candidate:
+                    candidate.id = row[0]
+                    candidates.append(candidate)
+        candidates += read_codex_candidates(index, member)
+    if 'opencode' in agents:
+        paths = [row[1] for row in opencode_rows('GROUP BY directory') if member(row[1])]
+        for position in range(0, len(paths), 500):
+            chunk = paths[position:position + 500]
+            for row in opencode_rows(f"AND directory IN ({','.join('?' * len(chunk))})", chunk):
+                candidates.append(opencode_candidate(row))
+    candidates.sort(key=lambda candidate: candidate.mtime, reverse=True)
+    return candidates
+
+
+def listed_candidates(options, live, recent, index):
     """The sessions a listing is made from, newest first: the open ones as the
-    agents name them, the recent ones - those last written to within a few
-    hours, and the open ones however long ago that was - or all of the age
-    window."""
+    agents name them, the recent ones - those last written to since `recent`,
+    and the open ones however long ago that was - those of the repository of
+    the folder, whenever they ran, or all of the age window."""
     if options.show == 'open':
         return live.files(options.agents)
+    if options.show == 'repo':
+        location = git_location(scope_folder(options))
+        return repository_candidates(options.agents, location, index) \
+            if location.repository else []
     if options.show == 'recent':
-        candidates = discover(options.agents, time.time() - RECENT_HOURS * 3600)
+        candidates = discover(options.agents, recent)
         seen = {candidate.key for candidate in candidates}
         seen.update((candidate.agent, candidate.id) for candidate in candidates)
         candidates.extend(
@@ -1691,15 +2086,23 @@ def collect(options, live, index, limit=None, all_directories=False):
     """The rows of the listing, newest first, each read again where its
     session changed since the index last saw it."""
     options.settle()
-    candidates = listed_candidates(options, live)
+    recent = time.time() - RECENT_HOURS * 3600
+    candidates = listed_candidates(options, live, recent, index)
     directory = None
     claude_folder = None
-    if options.current_directory_only and not all_directories:
+    # the sessions of a repository are those of all of its folders: the main
+    # tree, what lies in it, every worktree
+    repository = git_location(scope_folder(options)).repository if options.show == 'repo' else None
+    if options.current_directory_only and not all_directories and not repository:
         directory = options.current_directory
         folder = claude_project_folder(directory)
         if os.path.isdir(folder):
             claude_folder = folder + os.sep
     pattern = options.grep or options.igrep
+    # among the open and the recent sessions a review that runs or has just
+    # ended is in the way, unless asked for; all of them have it, and so has
+    # a search
+    reviews = options.show == 'all' or options.reviews or bool(pattern)
     rows = []
     for candidate in candidates:
         if candidate.extra.get('hidden'):
@@ -1715,20 +2118,41 @@ def collect(options, live, index, limit=None, all_directories=False):
         view = session_view(row, candidate)
         if view['hidden'] or (directory and not in_directory(view['cwd'], directory)):
             continue
-        # among the open and the recent sessions a review that runs or has
-        # just ended is in the way, unless asked for; all of them have it, and
-        # so has a search
-        if view['review'] and options.show != 'all' and not options.reviews and not pattern:
+        if repository and not (view['cwd'] and git_location(view['cwd']).repository == repository):
+            continue
+        if view['review'] and not reviews:
             continue
         rows.append(view)
         if limit and not pattern and len(rows) >= limit:
             break
+    if options.show == 'recent':
+        # the last sessions of the folder the picker was started in - of the
+        # one it is held to, where it is - are what one comes back for there,
+        # however long ago they ran
+        folder = scope_folder(options)
+        listed = {row['key'] for row in rows}
+        listed.update((row['agent'], row['id']) for row in rows)
+        older = 0
+        for candidate in folder_candidates(options.agents, folder, recent, index):
+            if older >= RECENT_FOLDER_SESSIONS:
+                break
+            if candidate.extra.get('hidden') or candidate.key in listed \
+                    or (candidate.agent, candidate.id) in listed:
+                continue
+            row = index.ensure(candidate)
+            if row is None:
+                continue
+            view = session_view(row, candidate)
+            if view['hidden'] or not in_directory(view['cwd'], folder) \
+                    or (view['review'] and not reviews):
+                continue
+            rows.append(view)
+            older += 1
+        rows.sort(key=lambda row: row['mtime'], reverse=True)
     if pattern:
         found = index.search(pattern, bool(options.igrep), {row['key'] for row in rows})
         rows = [row for row in rows if row['key'] in found]
-        if limit:
-            rows = rows[:limit]
-    return rows
+    return rows[:limit] if limit else rows
 
 
 def format_rows(rows, live, options):
@@ -1743,6 +2167,11 @@ def format_rows(rows, live, options):
     else:
         title_max = FZF_TITLE_MAX_WIDTH
         prompt_max = FZF_TEXT_MAX_WIDTH
+    # The picker knows the columns its list has for a row, and the title gets
+    # what the other columns leave of them: the rows fill the list and end in
+    # it, whatever the preview beside it takes. The title grows with the list
+    # up to the longest one, and shrinks with it down to a few words.
+    fit = None if options.print else options.width
     # The picker counts ages in minutes: its list is only loaded again when a
     # row changed, and an age in seconds would change every row every second.
     age_options = dict(AGE_OPTIONS)
@@ -1753,30 +2182,59 @@ def format_rows(rows, live, options):
     for row in rows:
         marker, words = live.marker(row['agent'], row['id'])
         if row['cwd'] not in directories:
-            directories[row['cwd']] = format_cwd(row['cwd']) if row['cwd'] else '-'
-        cells.append((
+            # a session of the folder the listing was started in stands out
+            here = in_directory(row['cwd'], options.launch_directory)
+            directories[row['cwd']] = (C_DIRECTORY_HERE if here else C_DIRECTORY) + (
+                format_cwd(row['cwd'], options.show == 'repo') if row['cwd'] else '-') + C_RESET, here
+        cells.append([
             row['agent'], marker, words,
             toage.format_span(now - row['mtime'], **age_options),
-            shorten(row['display_title'], title_max),
+            row['display_title'] if fit else shorten(row['display_title'], title_max),
             shorten(row['prompt'] or '-', prompt_max) if options.prompt_column else '',
-            directories[row['cwd']],
-        ))
+            *directories[row['cwd']],
+        ])
     agent_width = AGENT_WIDTH
     age_width = max([len('AGE')] + [visible_width(cell[3]) for cell in cells])
     title_width = max([len('TITLE')] + [text_width(cell[4]) for cell in cells])
     prompt_width = max([len('PROMPT')] + [text_width(cell[5]) for cell in cells])
-    header = f"{pad('AGENT', agent_width)} {LIVE_EMPTY}  {pad('AGE', age_width)}  {pad('TITLE', title_width)}  "
+    lead = f"{pad('AGENT', agent_width)} {LIVE_EMPTY}  {pad('AGE', age_width)}  "
+    if fit:
+        # everything but the title: what stands before it, the two blanks
+        # after each column, the prompt, the widest directory
+        others = visible_width(lead) + 2 + max(
+            [len('DIRECTORY')] + [visible_width(cell[6]) for cell in cells])
+        if options.prompt_column:
+            others += prompt_width + 2
+        title_width = min(title_width, max(fit - others, FZF_TITLE_MIN_WIDTH))
+        for cell in cells:
+            cell[4] = shorten(cell[4], title_width)
+    header = f"{lead}{pad('TITLE', title_width)}  "
     if options.prompt_column:
         header += f"{pad('PROMPT', prompt_width)}  "
     lines = [header + 'DIRECTORY']
     states = []
-    for agent, marker, words, age, title, prompt, cwd in cells:
+    rows_here = []
+    for agent, marker, words, age, title, prompt, cwd, here in cells:
         line = (f'{C_AGENTS.get(agent, C_AGENT_OTHER)}{pad(AGENT_LABELS.get(agent, agent[:AGENT_WIDTH]), agent_width)}{C_RESET} {marker}  '
                 f'{pad(age, age_width)}  {C_TITLE}{pad(title, title_width)}{C_RESET}  ')
         if options.prompt_column:
             line += f'{C_PROMPT}{pad(prompt, prompt_width)}{C_RESET}  '
-        lines.append(line + f'{C_DIRECTORY}{cwd}{C_RESET}')
+        if here:
+            rows_here.append(len(lines))
+        lines.append(line + cwd)
         states.append(words)
+    if rows_here and options.show != 'repo':
+        # where the listing is of one repository most rows are of its folder,
+        # and the directory alone tells them apart; elsewhere
+        # the background of these rows goes from edge to edge: to the end of
+        # the list where the picker knows it, else to the end of the longest
+        # row; each color of a row ends with a reset, which takes the
+        # background along, so it is set again after every one of them
+        width = max([fit or 0] + [visible_width(line) for line in lines])
+        for position in rows_here:
+            line = lines[position]
+            lines[position] = (C_ROW_HERE + line.replace(C_RESET, C_RESET + C_ROW_HERE)
+                               + ' ' * (width - visible_width(line)) + C_RESET)
     return lines, states
 
 
@@ -2068,6 +2526,20 @@ def ask_create_directory(directory):
     return True
 
 
+def terminal_path():
+    """The terminal of this process by its own name, where one of its streams
+    is still on it, else /dev/tty: tmux takes no client whose terminal is only
+    known as /dev/tty."""
+    for descriptor in (2, 0, 1):
+        try:
+            path = os.ttyname(descriptor)
+        except OSError:
+            continue
+        if path != '/dev/tty':
+            return path
+    return '/dev/tty'
+
+
 def exec_on_tty(command, cwd=None):
     """Replaces this process with the agent, on the terminal: the picker that
     started it handed its own input and output over to fzf."""
@@ -2079,13 +2551,66 @@ def exec_on_tty(command, cwd=None):
             os.chdir(cwd)
         except OSError:
             fail(f'Cannot enter directory: {cwd}')
-    descriptor = os.open('/dev/tty', os.O_RDWR)
+    descriptor = os.open(terminal_path(), os.O_RDWR)
     for target in (0, 1, 2):
         os.dup2(descriptor, target)
     try:
         os.execvp(command[0], command)
     except OSError as exception:
         fail(f'Cannot start {command[0]}: {exception}')
+
+
+def tmux_session_name(agent, cwd, taken):
+    """The name of the tmux session an agent is started in: the agent and the
+    project - the repository the folder lies in, else the folder itself - and
+    a number behind them where sessions of that name are there already. tmux
+    takes no dot and no colon in a name, so only letters, digits, - and _
+    stay."""
+    project = git_project(cwd)[0] or os.path.basename(cwd.rstrip('/')) or 'root'
+    base = re.sub(r'[^A-Za-z0-9_-]+', '-', f'{agent}-{project}').strip('-')
+    name = base
+    number = 1
+    while taken(name):
+        number += 1
+        name = f'{base}-{number}'
+    return name
+
+
+def tmux_has_session(name):
+    try:
+        return subprocess.run(['tmux', 'has-session', '-t', f'={name}'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def exec_in_tmux(agent, command, cwd):
+    """Replaces this process with tmux, attached to a new session of it that
+    has a name and runs the agent in the folder: the agent goes on when the
+    terminal is closed, and the picker connects to it again. Inside tmux the
+    session is made beside the one the picker runs in and the client switched
+    to it, as attaching there would nest tmux."""
+    require('tmux')
+    name = tmux_session_name(agent, cwd, tmux_has_session)
+    create = ['-s', name, '-c', cwd, '--'] + command
+    if os.environ.get('TMUX'):
+        muted(shlex.join(['tmux', 'new-session', '-d'] + create))
+        try:
+            started = subprocess.run(['tmux', 'new-session', '-d'] + create).returncode == 0
+        except OSError:
+            started = False
+        if not started:
+            fail(f'Cannot start the tmux session {name}')
+        exec_on_tty(['tmux', 'switch-client', '-t', f'={name}'])
+    exec_on_tty(['tmux', 'new-session'] + create, cwd)
+
+
+def launch(agent, command, cwd, tmux=False):
+    """Starts the agent on this terminal, in place of this process: as it is,
+    or in a tmux session of its own."""
+    if tmux:
+        exec_in_tmux(agent, command, cwd)
+    exec_on_tty(command, cwd)
 
 
 def resume_command(agent, session_id, cwd):
@@ -2096,7 +2621,7 @@ def resume_command(agent, session_id, cwd):
     return ['opencode', '--session', session_id]
 
 
-def resume_session(agent, key):
+def resume_session(agent, key, tmux=False):
     _, _, view = ensured_session(agent, key)
     cwd = view['cwd']
     if not cwd:
@@ -2104,10 +2629,23 @@ def resume_session(agent, key):
     if not ask_create_directory(cwd):
         fail(f'Session directory not found: {cwd}')
     require(agent)
-    exec_on_tty(resume_command(agent, view['id'], cwd), cwd)
+    launch(agent, resume_command(agent, view['id'], cwd), cwd, tmux)
 
 
-def continue_with_context(agent, target_agent, key, directory):
+def context_in_tmux(command, path, inline):
+    """The command of a fresh session with context for a tmux session. tmux
+    takes no command as long as a transcript, and the file of it has to be
+    there until the agent has read it, which is after this process is gone:
+    so a shell in the tmux session reads the prompt from the file and removes
+    the file - before it starts the agent where the prompt is the transcript,
+    after the agent where the agent reads the file itself."""
+    if inline:
+        return ['sh', '-c', 'prompt=$(cat -- "$0") && rm -f -- "$0" && exec "$@" "$prompt"',
+                path] + command[:-1]
+    return ['sh', '-c', '"$@"; status=$?; rm -f -- "$0"; exit "$status"', path] + command
+
+
+def continue_with_context(agent, target_agent, key, directory, tmux=False):
     """A fresh session of the target agent with the conversation handed over
     as its first prompt: how a fork into another agent works, and one into a
     folder the agent would not look the session up in. A transcript too large
@@ -2133,6 +2671,9 @@ def continue_with_context(agent, target_agent, key, directory):
             'codex': ['codex', '-C', directory, prompt],
             'opencode': ['opencode', '--prompt', prompt],
         }[target_agent]
+        if tmux:
+            # the file is removed there; here only where the start failed
+            exec_in_tmux(target_agent, context_in_tmux(command, handle.name, inline), directory)
         # the transcript itself is shown as the file it is read from
         shown = shlex.join(command)
         if inline:
@@ -2145,7 +2686,7 @@ def continue_with_context(agent, target_agent, key, directory):
         os.unlink(handle.name)
 
 
-def fork_session(agent, key, target_agent, directory):
+def fork_session(agent, key, target_agent, directory, tmux=False):
     """Continues the session in the chosen folder the shortest way the CLIs
     allow: codex takes the working root as an argument and forks natively
     anywhere, claude and opencode look a session up by the folder they run in
@@ -2160,12 +2701,12 @@ def fork_session(agent, key, target_agent, directory):
     if target_agent == agent:
         same_folder = view['cwd'] and resolve_directory(view['cwd']) == resolve_directory(directory)
         if agent == 'codex':
-            exec_on_tty(['codex', 'fork', '-C', directory, view['id']], directory)
+            launch(agent, ['codex', 'fork', '-C', directory, view['id']], directory, tmux)
         if agent == 'claude' and same_folder:
-            exec_on_tty(['claude', '--resume', view['id'], '--fork-session'], directory)
+            launch(agent, ['claude', '--resume', view['id'], '--fork-session'], directory, tmux)
         if agent == 'opencode' and same_folder:
-            exec_on_tty(['opencode', '--session', view['id'], '--fork'], directory)
-    continue_with_context(agent, target_agent, key, directory)
+            launch(agent, ['opencode', '--session', view['id'], '--fork'], directory, tmux)
+    continue_with_context(agent, target_agent, key, directory, tmux)
 
 
 def connect_session(agent, key):
@@ -2428,6 +2969,18 @@ def send_message(agent, key, text):
     muted(f'Sent the message to claude (PID {pid}) with claude --model {SEND_FALLBACK_MODEL}')
 
 
+# behind the action of the question that starts its agent in a tmux session
+TMUX_SUFFIX = '-tmux'
+
+
+def tmux_by_default():
+    """Whether an agent is started in a tmux session unless asked otherwise:
+    over ssh, where it ends with the connection without one. Inside tmux it
+    outlives the connection as it is, and without tmux there is no choice."""
+    return bool(any(os.environ.get(name) for name in ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'))
+                and not os.environ.get('TMUX') and which('tmux'))
+
+
 def ask_message():
     """The message to send, over as many lines as it needs; None where it
     was not given."""
@@ -2442,18 +2995,32 @@ def ask_session_action(running, in_tmux=False, can_send=False):
     copying also as the session ID alone, that share a row, tab walking over
     them; a session open in a running agent is resumed already, so focusing
     its terminal, or connecting to its tmux session, takes the place of
-    resuming."""
+    resuming. What starts an agent - resuming, forking, taking over - shares
+    its row with a variant that starts it in a tmux session of its own, where
+    there is a tmux; the row starts with the one that is the default."""
+    plain = ['fork=Fork', 'takeover=Take over'] if running else ['resume=Resume', 'fork=Fork']
+    starting = []
+    cycles = []
+    for choice in plain:
+        action, title = choice.split('=', 1)
+        variants = [choice]
+        if which('tmux'):
+            variants.append(f'{action}{TMUX_SUFFIX}={title} with tmux')
+            if tmux_by_default():
+                variants.reverse()
+            cycles += ['--cycle', '|'.join(variant.split('=', 1)[0] for variant in variants)]
+        starting += variants
     if not running:
-        choices = ['resume=Resume', 'fork=Fork']
+        choices = starting
     else:
         choices = ['focus=Focus terminal'] + (['connect=Connect'] if in_tmux else [])
-        choices += (['send=Send message'] if can_send else []) + ['fork=Fork', 'takeover=Take over', 'terminate=Terminate']
+        choices += (['send=Send message'] if can_send else []) + starting + ['terminate=Terminate']
     choices += ['clipboard=Copy', 'clipboard-last=Copy last message',
                'clipboard-id=Copy session ID',
                'print=Print', 'print-last=Print last message']
-    return tty_run(['prompt-select', '--prompt', 'Continue session:', '--no-abort-message',
-                    '--cycle', 'clipboard|clipboard-last|clipboard-id',
-                    '--cycle', 'print|print-last'] + choices)
+    return tty_run(['prompt-select', '--prompt', 'Continue session:', '--no-abort-message']
+                   + cycles + ['--cycle', 'clipboard|clipboard-last|clipboard-id',
+                               '--cycle', 'print|print-last'] + choices)
 
 
 def ask_fork_directory(session_directory, current_directory):
@@ -2522,11 +3089,16 @@ def session_ask(agent, key, answer_file, current_directory):
     in_tmux = bool(pid and tmux_pane(pid))
     step = 'action'
     action = directory = target_agent = print_format = None
+    tmux = False
     while True:
         if step == 'action':
             action = ask_session_action(bool(pid), in_tmux, can_send=agent == 'claude')
             if action is None:
                 return
+            # the variant of an action that starts the agent in a tmux session
+            tmux = action.endswith(TMUX_SUFFIX)
+            if tmux:
+                action = action[:-len(TMUX_SUFFIX)]
             if action == 'resume':
                 if ask_create_directory(view['cwd']):
                     break
@@ -2582,7 +3154,7 @@ def session_ask(agent, key, answer_file, current_directory):
             step = 'action'
     with open(answer_file, 'w') as handle:
         json.dump({'action': action, 'format': print_format, 'directory': directory,
-                   'agent': target_agent}, handle)
+                   'agent': target_agent, 'tmux': tmux}, handle)
 
 
 def read_answers(answer_file):
@@ -2598,12 +3170,15 @@ def session_run(agent, key, answer_file):
     if not answers:
         return
     action = answers.get('action')
-    if action in ('resume', 'connect', 'clipboard', 'clipboard-last', 'clipboard-id'):
+    tmux = bool(answers.get('tmux'))
+    if action == 'resume':
+        resume_session(agent, key, tmux)
+    elif action in ('connect', 'clipboard', 'clipboard-last', 'clipboard-id'):
         session_action(action, agent, key)
     elif action in ('print', 'print-last'):
         session_action(answers.get('format') + action[len('print'):], agent, key)
     elif action == 'fork':
-        fork_session(agent, key, answers.get('agent'), answers.get('directory'))
+        fork_session(agent, key, answers.get('agent'), answers.get('directory'), tmux)
     else:
         fail(f'Unknown session action: {action}')
 
@@ -2680,7 +3255,7 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
         open(answer_file, 'w').close()
         if confirm_terminate(agent, key, 'Take over') and take_over(agent, key):
             with open(answer_file, 'w') as handle:
-                json.dump({'action': 'resume'}, handle)
+                json.dump({'action': 'resume', 'tmux': tmux_by_default()}, handle)
     elif action == 'resume':
         resume_session(agent, key)
     elif action == 'connect':
@@ -2732,6 +3307,74 @@ def preview_marker(state_file):
     rendered for and the session, nothing while it shows none, and that it
     was put away by the user."""
     return state_file + '.previewed'
+
+
+def width_file(state_file):
+    """Where the picker notes the columns its list has for a row: what its
+    lists are made for."""
+    return state_file + '.width'
+
+
+def measured_width():
+    """The columns the list of the picker this command runs in has for a row,
+    from what fzf says of its size; None outside one, and while fzf starts,
+    when it has no size yet."""
+    try:
+        columns = int(os.environ.get('FZF_COLUMNS') or 0)
+        preview = os.environ.get('FZF_PREVIEW_COLUMNS')
+        if columns <= 0:
+            return None
+        if preview:
+            return columns - int(preview) - LIST_PREVIEW_MARGIN
+        return columns - LIST_MARGIN
+    except ValueError:
+        return None
+
+
+def read_width(state_file):
+    try:
+        return int(read_file(width_file(state_file)) or 0) or None
+    except ValueError:
+        return None
+
+
+def write_width(state_file, width):
+    path = width_file(state_file)
+    with open(path + '.tmp', 'w') as handle:
+        handle.write(f'{width}\n')
+    os.replace(path + '.tmp', path)
+
+
+def list_width(state_file):
+    """The width a list command of the picker makes its list for: the one fzf
+    has now, noted for the watcher, which makes lists outside of fzf, and for
+    the fit, which tells a list made for another width by it."""
+    width = measured_width()
+    if width is None:
+        return read_width(state_file)
+    if width != read_width(state_file):
+        write_width(state_file, width)
+    return width
+
+
+def list_fit(state_file, list_action):
+    """The action that makes the list again where it was made for another
+    width than its room has now: after the preview got another size or was
+    put away, after a resize, and after a list is in that something else
+    made. It is a few lines of shell, as it runs on each of these and finds
+    nothing to do on nearly all of them; the arithmetic is the one of
+    measured_width."""
+    path = shlex.quote(width_file(state_file))
+    command = '; '.join((
+        f'f={path}', 'c=${FZF_COLUMNS:-0}', '[ "$c" -gt 0 ] || exit 0',
+        f'if [ -n "$FZF_PREVIEW_COLUMNS" ]; then w=$((c - FZF_PREVIEW_COLUMNS - {LIST_PREVIEW_MARGIN})); '
+        f'else w=$((c - {LIST_MARGIN})); fi',
+        'read -r o 2>/dev/null < "$f"',
+        '[ "$w" != "$o" ] || exit 0',
+        'echo "$w" > "$f.tmp" && mv -f -- "$f.tmp" "$f"',
+        f'echo {shlex.quote(list_action)}',
+    ))
+    return fzf_action('transform', command)
 
 
 def preview_check(state_file):
@@ -2837,9 +3480,10 @@ def fzf_prompt(options):
     return prompt + ' > '
 
 
-def list_command(options, state_file, batch=False, search=False):
+def list_command(options, state_file, batch=False, search=False, refit=False):
     """The command that lists for the picker; with search, the one of the
-    search view, which takes the query as its last argument."""
+    search view, which takes the query as its last argument, and so does the
+    one of refit, which lists again whatever view is open."""
     command = [SCRIPT_PATH, '--fzf-list', '--fzf-state', state_file]
     if batch:
         command += ['--fzf-batch', str(INITIAL_BATCH)]
@@ -2847,8 +3491,8 @@ def list_command(options, state_file, batch=False, search=False):
         command += ['--limit', str(options.limit)]
     if options.prompt_column:
         command.append('--prompt-column')
-    if search:
-        command[1] = '--fzf-search-list'
+    if search or refit:
+        command[1] = '--fzf-search-list' if search else '--fzf-refit-list'
         command.append('--')
     return quoted(*command)
 
@@ -2892,6 +3536,14 @@ def browse(options, query):
     # and -R keep it to the open and the recent ones there
     options.settle('all' if options.current_directory_only else 'recent')
     options.write_state(state_file)
+    # fzf has no size yet when it asks for its first list, so that one is made
+    # for the size the terminal has now, with the preview beside it
+    import shutil
+    columns = shutil.get_terminal_size().columns
+    # the preview takes its share with its border, which fzf does not count
+    # among its columns
+    preview = columns * PREVIEW_PERCENT // 100 - 4
+    write_width(state_file, columns - preview - LIST_PREVIEW_MARGIN)
     spawn_indexer(options)
     port = free_port()
     watcher = None
@@ -2918,6 +3570,11 @@ def browse(options, query):
         track = shlex.quote(track_file)
         track_command = f'[ -z {{q}} ] && cat -- {track} 2>/dev/null; rm -f -- {track}'
         check = preview_check(state_file)
+        # the query goes along for the search view, where it is the search:
+        # one typed a moment ago is not searched for yet, and the reload ends
+        # the command that waits to do so; fzf puts it in when the action runs
+        refit = list_command(options, state_file, refit=True) + ' \\{q}'
+        fit = list_fit(state_file, f'reload({refit})')
         answers = shlex.quote(answer_file)
         enter_command = (f'{state_command} --fzf-answers {answers} --fzf-enter {reload_quoted}'
                          ' {2} {3}')
@@ -2925,7 +3582,7 @@ def browse(options, query):
         # reloads the list with a command that waits for the typing to pause
         # and searches then; fzf ends a reload still running for the next one
         search_command = list_command(options, state_file, search=True) + ' {q}'
-        keys = ('/:search,enter:use,tab:recent/all/open,shift-tab:older,ctrl-space:folders,'
+        keys = ('/:search,enter:use,tab:recent/repo/all/open,shift-tab:older,ctrl-space:folders,'
                 'ctrl-s:session folder,ctrl-f:focus,ctrl-t:take over,ctrl-x:terminate,ctrl-a:agent,'
                 'ctrl-r:refresh,esc:clear search or exit,ctrl-c:exit')
         command = [
@@ -2935,18 +3592,22 @@ def browse(options, query):
             '--filter-columns', '1',
             '--delimiter', '\t',
             '--key-descriptions', keys,
-            '--preview-action', f'{preview_toggle(state_file)}+{check}',
+            '--preview-action', f'{preview_toggle(state_file)}+{check}+{fit}',
             '--',
             f'--listen=127.0.0.1:{port}',
             '--no-multi',
+            # nothing is marked where one row is picked, and without the
+            # column of the marker a row starts right after the pointer: the
+            # background of a row of the current folder has no gap in front
+            '--marker', '',
             '--prompt', fzf_prompt(options),
             # the preview is started by the check alone, see there; the empty
             # command still tells fzf-with-header that there is a preview
             '--preview', '',
-            '--preview-window', 'right,60%,wrap,follow',
+            '--preview-window', f'right,{PREVIEW_PERCENT}%,wrap,follow',
             '--bind', f'load:reload-sync({full})+unbind(load)',
             '--bind', f"result:{fzf_action('transform', track_command)}"
-                      f'+{preview_clear(state_file)}+{check}',
+                      f'+{preview_clear(state_file)}+{check}+{fit}',
             '--bind', f'focus:{check}',
             '--bind', f'/:transform:{state_command} --fzf-search {reload_quoted}',
             '--bind', 'start:unbind(change)+preview(:)',
@@ -2979,7 +3640,6 @@ def browse(options, query):
     finally:
         if watcher:
             watcher.terminate()
-        import shutil
         shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -3007,7 +3667,9 @@ def picker_state_action(options, state_file, action, arguments):
             options.write_state(state_file)
             sys.stdout.write(arguments[0])
     elif action == 'cycle-show':
-        steps = list(SHOW_STEPS)
+        # no sessions of the repository outside of one
+        steps = [step for step in SHOW_STEPS
+                 if step != 'repo' or git_location(scope_folder(options)).repository]
         options.show = steps[(steps.index(options.show) + 1) % len(steps)] \
             if options.show in steps else steps[0]
         options.write_state(state_file)
@@ -3061,12 +3723,21 @@ def picker_state_action(options, state_file, action, arguments):
         if options.igrep:
             actions.append(fzf_action('change-query', options.igrep))
         sys.stdout.write('+'.join(actions))
-    elif action == 'search-list':
+    elif action == 'refit-list' and options.view != 'search':
+        # the list made again for another width: the one that is shown, with
+        # the cursor on the row it is on
+        _, key = picker_current()
+        list_for_picker(options, state_file, None,
+                        key if key and options.view == 'sessions' else None)
+    elif action in ('search-list', 'refit-list'):
         # the list of the search view, made anew for every change of its query:
-        # it waits for the typing to pause first, and fzf ends it for the next
+        # it waits for the typing to pause first, and fzf ends it for the next.
+        # Made again for another width it searches at once, for the query as
+        # it is typed by now.
         if options.view != 'search':
             return
-        time.sleep(SEARCH_DELAY_SECONDS)
+        if action == 'search-list':
+            time.sleep(SEARCH_DELAY_SECONDS)
         options.grep = ''
         options.igrep = arguments[0].strip()
         options.write_state(state_file)
@@ -3287,7 +3958,7 @@ def watch_picker(options, state_file, port):
     picker = os.getppid()
     preview_file = state_file + '.preview'
     own_files = {state_file + suffix for suffix in ('.list', '.list.tmp', '.signature', '.track',
-                                                     '.previewed')}
+                                                     '.previewed', '.width', '.width.tmp')}
     # fzf has just loaded the list
     listed = time.time()
     previewed = 0.0
@@ -3374,8 +4045,13 @@ def watch_picker(options, state_file, port):
         # the search view lists what its search found, once that is done
         if fresh.view == 'search':
             continue
+        fresh.width = read_width(state_file)
         # in the folders view the preview is away and names no row
         text, found = picker_output(fresh, None, key if fresh.view != 'folders' else None)
+        if read_width(state_file) != fresh.width:
+            # the list got another width meanwhile, and fzf a list made for it
+            list_due = True
+            continue
         signature = list_signature(text)
         if signature == read_file(state_file + '.signature'):
             continue
@@ -3485,7 +4161,7 @@ def completion(arguments):
             agents = [arguments[position + 1]]
     if previous not in ('--resume', '--fork', '--send'):
         print('-h --help -a --agent -l --last -n --limit -d --days -A --all-directories '
-              '-c --current-directory -o --open -R --recent --reviews -p --print '
+              '-c --current-directory -o --open -R --recent --repo --reviews -p --print '
               '-P --prompt-column -g --grep -i --igrep -r --raw --resume --fork --send '
               '-m --message --index --verbose')
     for candidate in discover(agents, 0):
@@ -3566,10 +4242,10 @@ def main(argv):
         elif argument in ('--fzf-prompt', '--fzf-search', '--fzf-cycle-show',
                           '--fzf-cycle-agent', '--fzf-cycle-days'):
             picker_action = argument[len('--fzf-'):]
-        elif argument == '--fzf-search-list':
-            picker_action = 'search-list'
+        elif argument in ('--fzf-search-list', '--fzf-refit-list'):
+            picker_action = argument[len('--fzf-'):]
             picker_arguments = ['']
-        elif argument == '--' and picker_action == 'search-list':
+        elif argument == '--' and picker_action in ('search-list', 'refit-list'):
             # the query of the search view, whatever it starts with
             picker_arguments = [argv.pop(0) if argv else '']
         elif argument in ('--fzf-escape', '--fzf-toggle-view'):
@@ -3612,6 +4288,8 @@ def main(argv):
             options.show = 'open'
         elif argument in ('-R', '--recent'):
             options.show = 'recent'
+        elif argument == '--repo':
+            options.show = 'repo'
         elif argument == '--reviews':
             options.reviews = True
         elif argument in ('-p', '--print'):
@@ -3648,6 +4326,9 @@ def main(argv):
 
     if limit_explicit and days_explicit:
         fail('--limit and --days cannot be used together')
+    if options.show == 'repo' and not state_file \
+            and not git_location(scope_folder(options)).repository:
+        fail(f'Not in a git repository: {display_path(scope_folder(options))}')
     if limit_explicit:
         options.days = None
 
@@ -3656,6 +4337,11 @@ def main(argv):
     if state_file:
         options.read_state(state_file)
         options.settle()
+        # a list is made for the width fzf has for it now; everything else
+        # leaves the note of that width alone, which says what the list shown
+        # was made for
+        if fzf_list or picker_action in ('search-list', 'refit-list'):
+            options.width = list_width(state_file)
         if picker_action:
             if picker_action == 'enter':
                 picker_arguments.append(answer_file or '')
