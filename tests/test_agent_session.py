@@ -1,9 +1,13 @@
 import json
+import os
 from pathlib import Path
 import runpy
+import time
 from unittest.mock import patch
 
 Live = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'agent-session'))['Live']
+# what the functions of agent-session look their names up in: runpy hands out a copy
+NAMESPACE = Live.load_codex.__globals__
 
 
 def event(kind, **payload):
@@ -213,3 +217,124 @@ def test_claude_message_lines_counts_utf16_units():
     namespace['claude_message_lines']('ab' * 16, '\U0001F600' * (limit // 4))
     with pytest.raises(SystemExit):
         namespace['claude_message_lines']('ab' * 16, '\U0001F600' * (limit // 2))
+
+
+def session_meta(source='exec'):
+    return {'type': 'session_meta', 'payload': {'cwd': '/work', 'source': source}}
+
+
+def user_message(text):
+    return message('UserMessage', content=[{'type': 'text', 'text': text}])
+
+
+def codex_sessions(tmp_path, sessions):
+    """Writes codex sessions, each a name with its records and its age in
+    hours, and returns what agent-session is to be patched with to see them."""
+    folder = tmp_path / 'codex' / 'sessions'
+    folder.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for name, (records, hours) in sessions.items():
+        rollout = folder / f'rollout-{name}.jsonl'
+        rollout.write_text(''.join(json.dumps(record, separators=(',', ':')) + '\n'
+                                   for record in records))
+        os.utime(rollout, (now - hours * 3600, now - hours * 3600))
+    cache = tmp_path / 'cache'
+    return {'CODEX_HOME': str(tmp_path / 'codex'), 'CODEX_SESSIONS': str(folder),
+            'CACHE_FOLDER': str(cache), 'INDEX_FILE': str(cache / 'index.sqlite')}
+
+
+class OpenSessions:
+    """Stands in for Live: the sessions open in a running agent."""
+
+    def __init__(self, *paths):
+        self.paths = paths
+
+    def files(self, agents):
+        return [NAMESPACE['file_candidate']('codex', str(path)) for path in self.paths]
+
+
+def listed(tmp_path, sessions, live=(), **settings):
+    with patch.dict(NAMESPACE, codex_sessions(tmp_path, sessions)):
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        for name, value in settings.items():
+            setattr(options, name, value)
+        folder = tmp_path / 'codex' / 'sessions'
+        rows = NAMESPACE['collect'](
+            options, OpenSessions(*(folder / f'rollout-{name}.jsonl' for name in live)),
+            NAMESPACE['Index']())
+    return [row['id'] for row in rows]
+
+
+REVIEW_MODE = message('EnteredReviewMode', target={'type': 'uncommittedChanges'})
+REVIEW = [session_meta(), REVIEW_MODE, user_message('Review the current code changes')]
+# the event of older versions, after the context as an item for the model
+REVIEW_OLD = [session_meta(),
+              response('message', role='user', content=[
+                  {'type': 'input_text', 'text': '<environment_context>'}]),
+              event('entered_review_mode', target={'type': 'uncommittedChanges'}),
+              event('user_message', message='Review the current code changes')]
+WORK = [session_meta('cli'), user_message('fix the bug')]
+# a review in the interactive codex, and one asked for after something was said
+# - as an event or, in the first shape of all, as an item for the model - are
+# parts of a session to work in
+INTERACTIVE = [session_meta('cli'), REVIEW_MODE, user_message('now fix what you found')]
+REVIEWED = [session_meta(), user_message('fix the bug'), REVIEW_MODE]
+REVIEWED_ITEMS = [session_meta(),
+                  response('message', role='user', content=[
+                      {'type': 'input_text', 'text': 'fix the bug'}]),
+                  event('entered_review_mode', target={'type': 'uncommittedChanges'})]
+
+
+def test_review_sessions_are_those_codex_exec_starts_in_review_mode(tmp_path):
+    sessions = {'review': (REVIEW, 1), 'old': (REVIEW_OLD, 2), 'work': (WORK, 3),
+                'interactive': (INTERACTIVE, 4), 'reviewed': (REVIEWED, 5),
+                'items': (REVIEWED_ITEMS, 6)}
+    assert listed(tmp_path, sessions, show='all') == [
+        'review', 'old', 'work', 'interactive', 'reviewed', 'items']
+    assert listed(tmp_path, sessions, show='recent') == [
+        'work', 'interactive', 'reviewed', 'items']
+
+
+def test_recent_lists_the_open_sessions_and_those_of_the_last_hours(tmp_path):
+    sessions = {'new': (WORK, 1), 'open': (WORK, 100), 'old': (WORK, 9), 'review': (REVIEW, 2),
+                'open-review': (REVIEW, 3)}
+    live = ('open', 'new', 'open-review')
+    assert listed(tmp_path, sessions, live, show='recent') == ['new', 'open']
+    assert listed(tmp_path, sessions, live, show='open') == ['open', 'new']
+    assert listed(tmp_path, sessions, live, show='recent', reviews=True) == [
+        'new', 'review', 'open-review', 'open']
+    assert listed(tmp_path, sessions, live, show='open', reviews=True) == [
+        'open', 'new', 'open-review']
+    # a search finds the review sessions as well
+    assert listed(tmp_path, sessions, live, show='recent', igrep='review the') == [
+        'review', 'open-review']
+    assert listed(tmp_path, sessions, live, show='open', grep='code changes') == ['open-review']
+    assert listed(tmp_path, sessions, live) == ['new', 'review', 'open-review', 'old', 'open']
+
+
+def test_tab_walks_what_is_listed_and_the_age_window_is_the_one_of_all(tmp_path):
+    options = NAMESPACE['Options']()
+    options.settle('recent')
+    state_file = str(tmp_path / 'state')
+    seen = []
+    for action in ('cycle-show', 'cycle-show', 'cycle-show', 'cycle-days'):
+        NAMESPACE['picker_state_action'](options, state_file, action, [])
+        options = NAMESPACE['Options']()
+        options.read_state(state_file)
+        seen.append((options.show, options.days))
+    assert seen == [('all', 7), ('open', 7), ('recent', 7), ('all', 30)]
+
+
+def test_prompt_names_what_is_listed():
+    def prompt(show, reviews=False):
+        options = NAMESPACE['Options']()
+        options.show = show
+        options.reviews = reviews
+        return NAMESPACE['ANSI_PATTERN'].sub('', NAMESPACE['fzf_prompt'](options))
+
+    assert prompt('recent') == 'recent all > '
+    assert prompt('open') == 'open all > '
+    assert prompt('all') == 'all 7d > '
+    assert prompt('recent', True) == 'recent +reviews all > '
+    assert prompt('all', True) == 'all 7d > '
