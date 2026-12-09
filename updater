@@ -34,6 +34,7 @@ declare -A software_arches=(
     [threema]="amd64"
     [zoom]="amd64"
     [aws]="amd64 arm64"
+    [chatgpt]="amd64 arm64"
     [claude]="amd64 arm64"
     [ollama]="amd64 arm64"
     [opencode]="amd64 arm64"
@@ -3205,6 +3206,62 @@ codex_caveman_update() {
     fi
     verbose "${npx_cmd[*]} skills add JuliusBrussee/caveman -a codex -g -y"
     (cd /tmp && "${npx_cmd[@]}" skills add JuliusBrussee/caveman -a codex -g -y)
+}
+# the ChatGPT desktop app (with Codex); its package adds the apt repo of OpenAI
+# on install, but names only amd64 there, so the latest package is compared and
+# installed here on every architecture
+software-435-chatgpt@agents@gui() {
+    needs packages curl || return $(( $? == 3 ? 0 : 1 ))
+    require_cmd curl dpkg dpkg-deb apt-get || return 1
+    local chatgpt_package_name="chatgpt"
+    local chatgpt_deb_url="https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_${PLATFORM}.deb"
+    local chatgpt_head_file_path
+    local chatgpt_deb_file_path
+    local version
+    local installed_version
+
+    # no version endpoint: the control part at the start of the package names it;
+    # --max-filesize stops a server that ignores the range and sends all of it
+    chatgpt_head_file_path="$(mktemp --suffix ".deb")" || return 1
+    trap 'rm -f "${chatgpt_head_file_path}" "${chatgpt_deb_file_path}"; trap - RETURN' RETURN
+    if ! curl -fsSL -r 0-262143 --max-filesize 1048576 "${chatgpt_deb_url}" -o "${chatgpt_head_file_path}"; then
+        error "Failed to get latest version of ChatGPT from ${chatgpt_deb_url}"
+        return 1
+    fi
+    if [ "$(dpkg-deb -f "${chatgpt_head_file_path}" Package 2>/dev/null)" = "${chatgpt_package_name}" ]; then
+        version="$(dpkg-deb -f "${chatgpt_head_file_path}" Version 2>/dev/null)"
+    fi
+    if [[ ! "${version}" =~ ^[0-9][0-9A-Za-z\.+~:-]*$ ]]; then
+        error "Failed to get latest version of ChatGPT from ${chatgpt_deb_url}"
+        return 1
+    fi
+
+    installed_version="$(dpkg-query -W -f '${db:Status-Status} ${Version}' "${chatgpt_package_name}" 2>/dev/null \
+        | awk '$1 == "installed" { print $2 }')"
+    [ -z "${installed_version}" ] && installed_version="<unknown>"
+    if [ "${version}" = "${installed_version}" ]; then
+        echo "${APP_NAME}: ChatGPT ${installed_version} is up to date" 1>&2
+    elif [ "${installed_version}" != "<unknown>" ] && dpkg --compare-versions "${installed_version}" gt "${version}"; then
+        # the apt repo the package adds may be ahead of the latest download
+        echo "${APP_NAME}: ChatGPT ${installed_version} is newer than the latest download ${version}" 1>&2
+    elif [ "${dry_run}" -eq 1 ]; then
+        echo "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}" 1>&2
+        echo -e "NAME\tCURRENT\tUPDATE\nChatGPT\t${installed_version}\t${version}" | column -t -s $'\t'
+    else
+        echo "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}" 1>&2
+        chatgpt_deb_file_path="$(mktemp --suffix ".deb")" || return 1
+        if ! curl -fL "${chatgpt_deb_url}" -o "${chatgpt_deb_file_path}"; then
+            error "Failed to download latest version of ChatGPT from ${chatgpt_deb_url}"
+            return 1
+        fi
+        if [ "$(dpkg-deb -f "${chatgpt_deb_file_path}" Package 2>/dev/null)" != "${chatgpt_package_name}" ]; then
+            error "${chatgpt_deb_url} is no ${chatgpt_package_name} package"
+            return 1
+        fi
+        # readable by _apt, which apt-get install drops to for a local file
+        chmod 644 "${chatgpt_deb_file_path}"
+        apt_get_noninteractive install "${chatgpt_deb_file_path}" || return 1
+    fi
 }
 software-440-kilocode@dev@agents() {
     npm_update @kilocode/cli --allow-scripts=@kilocode/cli || return 1

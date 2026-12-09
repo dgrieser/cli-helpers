@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import time
 from unittest.mock import patch
 
@@ -338,3 +339,98 @@ def test_prompt_names_what_is_listed():
     assert prompt('all') == 'all 7d > '
     assert prompt('recent', True) == 'recent +reviews all > '
     assert prompt('all', True) == 'all 7d > '
+
+
+def preview_checks(tmp_path, *events):
+    """Runs the check of the preview the way fzf does, an event after the
+    other: the row under the cursor (None: nothing is listed, and fzf runs no
+    command that names a field), the width of the preview window and whether
+    the event is the key that toggles the preview. Returns whether each of
+    them started a preview."""
+    state_file = str(tmp_path / 'state')
+    started = []
+    for row, columns, kind in events:
+        environment = {'PATH': os.environ['PATH'], 'FZF_PREVIEW_COLUMNS': columns}
+        output = ''
+        if kind in ('toggle', 'width', 'resize'):
+            # the keys of the preview and a resize run the toggle first; a
+            # resize that follows the toggle still names its action, but no key
+            action = {'toggle': 'toggle-preview', 'width': 'change-preview-window',
+                      'resize': 'toggle-preview'}[kind]
+            subprocess.run(
+                ['sh', '-c', NAMESPACE['preview_toggle_command'](state_file)], check=True,
+                env={**environment, 'FZF_ACTION': action, 'FZF_KEY': '' if kind == 'resize' else 'k'})
+        if row:
+            # fzf puts the fields in, quoted, and leaves the escaped ones alone
+            script = NAMESPACE['preview_check_command'](state_file).replace('\\{', '\0') \
+                .replace('{2}', f"'{row[0]}'").replace('{3}', f"'{row[1]}'").replace('\0', '{')
+            output = subprocess.run(
+                ['sh', '-c', script], capture_output=True, text=True, check=True,
+                env={**environment, 'FZF_ACTION': 'transform', 'FZF_KEY': 'k'}).stdout
+            if output and columns:
+                # the preview that was started notes the width of its window
+                with patch.dict(os.environ, {'FZF_PREVIEW_COLUMNS': columns}):
+                    NAMESPACE['note_preview_width'](state_file, row[1])
+        started.append(output.startswith('preview(') and '{2} {3}' in output)
+        assert output == '' or started[-1]
+    return started
+
+
+A = ('claude', '/a b')
+C = ('codex', '/c')
+
+
+def test_preview_is_started_for_another_session_or_width_only(tmp_path):
+    assert preview_checks(
+        tmp_path,
+        (A, '56', 'focus'),       # the first row
+        (A, '56', 'result'),      # the list was loaded again
+        (C, '56', 'focus'),       # the cursor moved
+        (A, '56', 'focus'),
+        (A, '70', 'width'),       # the window got another width
+        (A, '70', 'result'),
+        (A, '60', 'resize'),
+    ) == [True, False, True, True, True, False, True]
+
+
+def test_preview_put_away_stays_away_until_its_key_brings_it_back(tmp_path):
+    assert preview_checks(
+        tmp_path,
+        (A, '56', 'focus'),
+        (A, '', 'toggle'),        # put away
+        (C, '', 'focus'),         # the cursor moved
+        (C, '', 'resize'),
+        (C, '', 'toggle'),        # asked for again: started before its window is there
+        (C, '56', 'result'),      # the window it got is no other width
+        (C, '70', 'width'),       # but this is
+    ) == [True, False, False, False, True, False, True]
+
+
+def test_preview_brought_back_notes_its_width_for_the_next_change(tmp_path):
+    state_file = str(tmp_path / 'state')
+    assert preview_checks(tmp_path, (A, '56', 'focus'), (A, '', 'toggle'),
+                          (A, '', 'toggle')) == [True, False, True]
+    with patch.dict(os.environ, {'FZF_PREVIEW_COLUMNS': '56'}):
+        NAMESPACE['note_preview_width'](state_file, A[1])
+    # the width changes before anything else happens
+    assert preview_checks(tmp_path, (A, '70', 'width')) == [True]
+
+
+def test_preview_put_away_with_nothing_listed_stays_away(tmp_path):
+    assert preview_checks(
+        tmp_path,
+        (A, '56', 'focus'),
+        (None, '56', 'toggle'),   # nothing matches the query: put away
+        (A, '', 'result'),        # the query was cleared
+        (None, '', 'toggle'),     # asked for again with nothing listed
+        (A, '', 'result'),
+    ) == [True, False, False, False, True]
+
+
+def test_preview_is_not_shown_for_a_row_that_is_no_session(tmp_path):
+    assert preview_checks(
+        tmp_path,
+        (A, '56', 'focus'),
+        (('folder', '/home'), '', 'result'),   # the folders view, its preview hidden
+        (A, '', 'result'),                     # back: started again, the window with it
+    ) == [True, False, True]

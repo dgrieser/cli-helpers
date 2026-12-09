@@ -28,6 +28,7 @@ Options:
 ```
 
 - Always respond in english, even when working on german repos, or repos with german labels.
+- Always write references to PRs, MRs, pipelines/CI runs/jobs, issues, commits, and GitHub/GitLab repos as clickable Markdown links to their full URL, e.g. [owner/repo#123](https://github.com/owner/repo/pull/123), never as a bare number, SHA, or `owner/repo` name. Resolve the URL from the git remote, `gh`, or `glab` when you do not have it yet.
 
 # Remote hosts (sshush)
 
