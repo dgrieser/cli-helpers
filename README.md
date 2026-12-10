@@ -525,11 +525,11 @@ Keeps a history of copied text and puts entries back into the clipboard, by comm
 
 The history is one file per text in `~/.local/share/cli-helpers/clip-history` (or `CLIP_HISTORY_DIR`), named after the text's sha1. The folder is `0700` and the files are `0600`. The same text copied again only moves to the top, and there is no limit on the number of entries. Text that is only whitespace is not recorded.
 
-The picker and `list` (on a terminal) color their columns like `agent-session`: ages under an hour are green and italic, older ones faded, and sizes grey. Ages come from one `toage` call, with the same precision as in `agent-session`. Every entry also gets a type, guessed quickly from its first 40 lines by the first rule that fits. The text is colored by its type, and plain text keeps the color of the terminal. In the picker, `^TYPE` (for example `^json`) searches by type, because only the type and the text are searched.
+The picker and `list` (on a terminal) color their columns like `agent-session`: ages under an hour are green and italic, older ones faded, and sizes grey. Ages come from one `toage` call, each in a single unit (`45s`, `12m`, `3h`, `6d`, `2w`), sizes take at most four characters (`999B`, `9.9K`, `10K`, `1.2M`), and each column is as wide as its widest value, one space from the next. Every entry also gets a type, guessed quickly from its first 40 lines by the first rule that fits. The text is colored by its type, and plain text keeps the color of the terminal. The picker shows the type right-aligned in three letters at most (`sec`, `dif`, `url`, `pth`, `uid`, `hsh`, `ver`, `num`, `jsn`, `htm`, `xml`, `md`, `yml`, `tsv`, `csv`, `sh`, `cod`, `txt`), `list` in full. In the picker, `^` and the short type (for example `^jsn`) searches by type, because only the type and the text are searched.
 
 | Type | Detected by | Preview |
 |---|---|---|
-| `secret` | A private key, a token of a known service (`ghp_`, `glpat-`, `xox?-`, `sk-`, `AKIA…`, JWT), a bearer token, a value assigned to a key such as `password` or `token`, or a single word with letters, digits and signs that looks like a password or a random key | A warning above the text |
+| `secret` | A private key, a token of a known service (`ghp_`, `glpat-`, `xox?-`, `sk-`, `AKIA…`, JWT), a bearer token, a value assigned to a key such as `password` or `token`, or a single word with letters, digits and signs that looks like a password or a random key: either with a sign names do not have, or 24 characters or more of letters, digits and `+/=_.-` that switch between lower case, upper case and digits as often as random text does (at two of five characters) and hold fewer runs of lower case letters than a name in camel case (`UserService2Impl`) | In the picker `******` and a note, `ctrl-s` shows it with a warning above (and hides it again); elsewhere the warning above the text |
 | `diff` | `diff`, `Index:`, `@@` or `---`/`+++` at the start | Highlighted by `glow` |
 | `url` | Every line a URL (`scheme://…` or `mailto:`) | Text |
 | `path` | Every line an absolute, `~/` or `./` path without spaces | Text and `ls -la` when it is a single path that exists |
@@ -540,9 +540,11 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 | `md` | Two points of Markdown: fences, sub-headings and tables give two, and a heading, a list, a quote, a link, bold, emphasis or a code span give one each | Rendered by `glow` |
 | `yaml` | Lines of `key:`, list items and indented continuations, at least two | Highlighted by `glow` |
 | `tsv`, `csv` | The same number of tabs in every line; a header row of names and the same number of `,` (or `;`) in every line | Aligned by `column` |
-| `shell` | A shell shebang, `$ ` or `sudo`, or a known command at the start (a command that is also an English word, such as `make` or `find`, needs options, a pipe or a path after it) | Highlighted by `glow` |
+| `shell` | A shell shebang, `$ ` or `sudo`, or a known command at the start, also after `! ` (the bash mode of agent CLIs such as Claude Code) (a command that is also an English word, such as `make` or `find`, needs options, a pipe or a path after it) | Highlighted by `glow` |
 | `code` | At least a third of the lines look like code: they end with `;`, `{` or `}`, start with a keyword, or hold `=>`, `->`, `::` or `==` | Highlighted by `glow`, with a guessed language |
 | `text` | Anything else | Text |
+
+`app-shortcut clip-history` opens the picker in a window of its own in the launcher's look ([popup-terminal](#popup-terminal) `Clip-History`), bound to `<Shift><Control>h`. The window closes once an entry is picked or the picker is left with `esc`.
 
 **Usage:** `clip-history [select [QUERY] | list [-n N] [--raw] | show ENTRY | restore ENTRY | delete ENTRY... | clear [-y] | add [FILE] | watch | path]`
 
@@ -550,7 +552,7 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 
 | Command / Flag | Description |
 |---|---|
-| `select [QUERY]` | Pick an entry with fzf and copy it into the clipboard and the primary selection (the default command). The preview shows the whole text, rendered by its type. |
+| `select [QUERY]` | Pick an entry and copy it into the clipboard and the primary selection (the default command). The picker is [fzf-with-header](#fzf-with-header), like the other pickers of cli-helpers: the newest entry at the bottom next to the query, a header row (age, size, type, text) in the terminal's faded color (palette color 8, so a colored background like the launcher's keeps it readable), no marker and no gutter in front of the rows, secrets as `******` (their text lies 1000 columns to the right of the stars, where the list neither scrolls nor wraps, so typing still finds them), the selection over the whole row, the keys listed at the top (`enter` copy, `alt-enter` print, `ctrl-d` delete, `ctrl-s` show secret, `esc` exit), and the preview on the right (60 % of the width), with the whole text rendered by its type (`ctrl-p` hides it, `ctrl-g` gives it more room); it is rendered in Python with `rich` (`python3-rich`, through `$(LIBDIR)/clip-preview`): Markdown with headings on the left the way `glow` shows them, code highlighted by `pygments` on the background of the terminal, JSON pretty-printed, CSV and TSV as a table, with no margins or padding, so the text starts at the edge of the preview. Without `rich`, `glow` (with its dark style without margins, `$(LIBDIR)/clip-history/glow-preview.json`, unless `GLOW_STYLE` names another), `jq` and `column` render it. |
 | `-p, --print` | `select`: print the entry instead of copying it. |
 | `list` | List the entries, newest first: index, age, size, type, and the start of the text, with `↵` for line breaks. |
 | `-n, --limit N` | `list`: only the newest `N` entries. |
@@ -2825,7 +2827,7 @@ remapkeys
 ### `launcher-terminal`
 Opens a quick-launch window in the default terminal (`xdg-terminal-exec`, `~/.config/xdg-terminals.list`): always on top, with a short prompt (` ❯ `, from the theme), and left where GNOME places new windows. It closes after 3 idle seconds without focus, stays open while a command runs and 5 seconds after, and refocuses the existing window instead of opening a second one.
 
-The look of the launcher window is the same in Ptyxis and Terminator and comes from one theme, `$(LIBDIR)/launcher/theme`: `font` (a Pango font description), `prompt` (the prompt of bash, followed by a space; bash's escapes like `\w` work, and a [color-parse](#color-parse) spec in braces colors it from there on, `{fg=green:bold}\w {end}❯`), `foreground`, `background`, `cursor`, `cursor-text`, `opacity` (0 to 1, 1 is opaque), `padding` (the space around the text in pixels, 1 to 4 numbers like in CSS, `4 0` for 4 px above and below; only in Ptyxis), `color0` to `color15` (the 16 ANSI colors), `columns` and `rows` (the size of the terminal grid in characters, integers from 1 to 65535), one `key = value` per line, colors as `#rrggbb`, a value in double quotes keeps the spaces at its ends (`prompt = " ❯"`). By default that is the Material palette as Ptyxis ships it with white text (`#ffffff`) on an indigo background (`#282259`) that sets the launcher apart from other terminal windows, a violet cursor (`#b388ff`), the prompt ` ❯` (with a space in front) in bold magenta, Ptyxis' padding above and below (7 px and 4 px) and none left and right, 0xProto Launcher 11 and a terminal grid 110 columns wide by 8 rows high. 0xProto Launcher is a copy of 0xProto Nerd Font Mono whose line is 1.25 times the font size instead of 1.56, so rows and the block cursor are less tall (VTE can make lines taller, not shorter); updater makes it in `~/.local/share/fonts` with `$(LIBDIR)/font-line-height` (Python and fontTools) when it installs the Nerd Fonts, and again whenever the original is newer. A `~/.config/cli-helpers/launcher-terminal/theme` is read on top of it, so it needs only the keys it changes:
+The look of the launcher window is the same in Ptyxis and Terminator and comes from one theme, `$(LIBDIR)/launcher/theme`: `font` (a Pango font description), `prompt` (the prompt of bash, followed by a space; bash's escapes like `\w` work, and a [color-parse](#color-parse) spec in braces colors it from there on, `{fg=green:bold}\w {end}❯`), `foreground`, `background`, `cursor`, `cursor-text`, `selection` (the background of the selected row in pickers run in the window, given to them as `COLOR_SELECTION_BACKGROUND`, which `fzf-with-header` and `prompt` read; Ptyxis and Terminator only), `opacity` (0 to 1, 1 is opaque), `padding` (the space around the text in pixels, 1 to 4 numbers like in CSS, `4 0` for 4 px above and below; only in Ptyxis), `color0` to `color15` (the 16 ANSI colors), `columns` and `rows` (the size of the terminal grid in characters, integers from 1 to 65535), one `key = value` per line, colors as `#rrggbb`, a value in double quotes keeps the spaces at its ends (`prompt = " ❯"`). By default that is white text (`#ffffff`) on an indigo background (`#282259`) with the Dracula palette as Ptyxis ships it (but magenta `#ff2490`, the prompt's) that sets the launcher apart from other terminal windows, a violet cursor (`#b388ff`), a lighter indigo for the selection (`#3e3680`), the prompt ` ❯` (with a space in front) in bold magenta, a padding of 7 px above and below, 10 px on the right and none on the left, 0xProto Launcher 11 and a terminal grid 110 columns wide by 8 rows high. 0xProto Launcher is a copy of 0xProto Nerd Font Mono whose line is 1.25 times the font size instead of 1.56, so rows and the block cursor are less tall (VTE can make lines taller, not shorter); updater makes it in `~/.local/share/fonts` with `$(LIBDIR)/font-line-height` (Python and fontTools) when it installs the Nerd Fonts, and again whenever the original is newer. A `~/.config/cli-helpers/launcher-terminal/theme` is read on top of it, so it needs only the keys it changes:
 
 ```
 background = #1e1e2e
@@ -2860,6 +2862,28 @@ The desktop entry is installed by `make install-desktop`; `app-shortcut launcher
 ```bash
 launcher-terminal
 alias lcmd='lastcmd | to_clip && launcher-terminal --exit'
+```
+
+### `popup-terminal`
+Runs a command in a window in the look of [launcher-terminal](#launcher-terminal): in Ptyxis without its header bar, in Terminator borderless, always on top, with the launcher's theme, its font and colors. The window closes when the command ends. Starting a window whose name is already open focuses that window instead of opening a second one. `app-shortcut clip-history` uses it for the picker of [clip-history](#clip-history), bound to `<Shift><Control>h`.
+
+The name is the window's title and names its theme, so it is one word of letters, digits and dashes (`Clip-History`). The keys of these files apply on top of the launcher's theme (`$(LIBDIR)/launcher/theme` and `~/.config/cli-helpers/launcher-terminal/theme`), in this order, so a window can get its own size or colors: `$(LIBDIR)/launcher/popup/<name>/theme`, shipped with cli-helpers (`Clip-History` is 140 columns by 30 rows), then `~/.config/cli-helpers/popup-terminal/<name>/theme`. The window uses the launcher's Ptyxis and Terminator files, its generated files go to `$XDG_RUNTIME_DIR/popup-terminal/<name>` (without a runtime folder to `/tmp/popup-terminal-<uid>/<name>`, a folder of your own with mode `0700`), and the command gets your real config and data directories. `launcher-terminal` and `popup-terminal` share this setup through `$(LIBDIR)/lib-launcher`.
+
+The command runs without a shell around it, so it gets no prompt and no `~/.bashrc`. With `--keep`, the window waits for Enter after the command, so you can still read the last output and an exit status other than 0.
+
+**Usage:** `popup-terminal [-k] NAME [--] COMMAND [ARGS...]`
+
+| Argument / Flag | Description |
+|---|---|
+| `NAME` | Title of the window and name of its theme: one word of letters, digits and dashes. |
+| `COMMAND [ARGS...]` | The command run in the window; the window closes when it ends. |
+| `-k, --keep` | Wait for Enter before the window closes. |
+| `-h, --help` | Show the help message. |
+
+**Examples:**
+```bash
+popup-terminal Clip-History clip-history select
+popup-terminal --keep Disk-Usage -- df -h
 ```
 
 ### `cron-to-ical`
@@ -3005,7 +3029,7 @@ find:
   name: 'Outlook*'
 ```
 
-Shipped apps: `chrome`, `chrome-new`, `files`, `launcher-terminal`, `mic-toggle`, `outlook`, `screenshot`, `slack`, `teams`, `terminal`, `wallpaper`, `zed`.
+Shipped apps: `chrome`, `chrome-new`, `clip-history`, `files`, `launcher-terminal`, `mic-toggle`, `outlook`, `screenshot`, `slack`, `teams`, `terminal`, `wallpaper`, `zed`.
 
 **Usage:** `app-shortcut [-l] [-p] [-e] [-b] [-n] [APP]`
 

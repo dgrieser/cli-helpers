@@ -1,0 +1,5 @@
+# popup-terminal Clip-History: the window of clip-history select (app-shortcut
+# clip-history), read on top of the launcher's theme. Big enough for the list and
+# the preview below it, which takes half of the rows.
+columns = 140
+rows = 30

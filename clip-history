@@ -62,7 +62,8 @@ ENTRY is an index of list (0 is the newest) or the start of an entry's hash.
 The type of an entry is guessed from its first lines: secret, diff, url, path,
 uuid, hash, semver, num, json, xml, html, md, yaml, tsv, csv, shell, code, or
 text. Each type has its own color, and the preview of select renders md with
-glow, highlights code and pretty-prints json. Search a type with ^TYPE.
+glow, highlights code and pretty-prints json. select shows the type in three
+letters at most (sec, jsn, sh, txt, ...); search it with ^ and those (^jsn).
 
 Options:
   -p, --print           select: print the entry instead of copying it
@@ -75,6 +76,9 @@ Keys of select:
   enter                 Copy the entry
   alt-enter             Print the entry
   ctrl-d                Remove the entry
+  ctrl-s                Show the secret in the preview, or hide it again
+                        (secrets show as ****** in the list, typing still
+                        finds them)
   esc                   Exit
 
 Environment:
@@ -139,10 +143,15 @@ function trim(s) {
     return s
 }
 
-function size(bytes) {
-    if (bytes < 1024) return bytes "B"
-    if (bytes < 1048576) return sprintf("%.1fK", bytes / 1024)
-    return sprintf("%.1fM", bytes / 1048576)
+# at most four characters: a decimal only below 10
+function size(bytes,   value) {
+    if (bytes < 1000) return bytes "B"
+    value = bytes / 1024
+    if (value < 9.95) return sprintf("%.1fK", value)
+    if (value < 999.5) return sprintf("%dK", value + 0.5)
+    value = bytes / 1048576
+    if (value < 9.95) return sprintf("%.1fM", value)
+    return sprintf("%dM", value + 0.5)
 }
 
 function paint(color, s) {
@@ -154,6 +163,21 @@ function pad(s, width,   plain) {
     plain = s
     gsub(/\033\[[0-9;]*m/, "", plain)
     return s sprintf("%" (length(plain) < width ? width - length(plain) : 0) "s", "")
+}
+
+# a secret in the picker: stars in its place, and the text itself far to the
+# right of them, where fzf never shows it, but still matches what is typed
+# against it: fzf cannot search a hidden field. That needs neither horizontal
+# scrolling nor wrapping (fzf-with-header turns the one off, select the other),
+# and a list narrower than 1000 columns
+function masked(s) {
+    return paint(color["secret"], "******") sprintf("%1000s", "") s
+}
+
+# the type in its column: right-aligned in the picker, where it is short, after
+# its name in a list
+function typecell(s, width) {
+    return format == "fzf" ? sprintf("%" width "s", s) : pad(s, width)
 }
 
 # whether every scanned line is matched by the pattern PATTERN
@@ -183,8 +207,9 @@ function secret_line(s,   value) {
 
 # whether the single word S looks like a password or a key: all kinds of
 # characters, and either a sign among them that names do not have, or long and
-# random the way base64 is, without the runs of lower-case letters of a name
-function secret_token(s,   copy, digits, uppers, lowers) {
+# random the way base64 is (dots allowed, as tokens join parts with them),
+# without the runs of lower-case letters of a name
+function secret_token(s,   copy, digits, uppers, lowers, i, c, class, last, changes, count, words) {
     if (s ~ /[ \t]/ || s ~ /:\/\// || s ~ /^[~.\/]/ || length(s) < 10 || length(s) > 128)
         return 0
     if (s !~ /[a-z]/ || s !~ /[A-Z]/ || s !~ /[0-9]/)
@@ -193,12 +218,35 @@ function secret_token(s,   copy, digits, uppers, lowers) {
         return 0
     if (s ~ /[!#$%&*+:;<=>?@^|~,\[\]{}]/ && s !~ /\(.*\)/)
         return 1
-    if (length(s) < 24 || s !~ /^[A-Za-z0-9+\/=_-]+$/ || s ~ /[a-z]{7}/)
+    if (length(s) < 24 || s !~ /^[A-Za-z0-9+\/=_.-]+$/ || s ~ /[a-z]{7}/)
         return 0
     copy = s; digits = gsub(/[0-9]/, "", copy)
     copy = s; uppers = gsub(/[A-Z]/, "", copy)
     copy = s; lowers = gsub(/[a-z]/, "", copy)
-    return digits >= 2 && uppers >= 2 && lowers >= 2
+    if (digits < 2 || uppers < 2 || lowers < 2)
+        return 0
+    # random text changes between lower case, upper case and digits at about
+    # two of three letters and digits, words joined into a name
+    # (My.Project.Version2) at far fewer; signs between them do not count. Two
+    # of five keeps 99 % of random tokens. Names in camel case
+    # (UserService2Impl) change as often, but hold a run of three or more lower
+    # case letters for every word, where random text has one in about 20
+    # characters
+    changes = count = 0
+    last = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        class = c ~ /[a-z]/ ? "l" : c ~ /[A-Z]/ ? "u" : c ~ /[0-9]/ ? "d" : ""
+        if (class == "")
+            continue
+        count++
+        if (last != "" && class != last)
+            changes++
+        last = class
+    }
+    copy = s
+    words = gsub(/[a-z][a-z][a-z]+/, "", copy)
+    return changes * 5 >= count * 2 && words * 6 < count
 }
 
 # the type of the entry whose first lines are L[1..n]; eof tells whether that is
@@ -332,6 +380,8 @@ function detect(   i, j, m, t, first, single, low, word, rest, words, copy, coun
         t = trim(T[i])
         if (t ~ /^(\$|sudo)[ \t]/)
             return "shell"
+        # "! command", the bash mode of agent CLIs (Claude Code), is the command
+        sub(/^![ \t]+/, "", t)
         word = t
         sub(/[ \t].*/, "", word)
         rest = substr(t, length(word) + 1)
@@ -359,12 +409,18 @@ function detect(   i, j, m, t, first, single, low, word, rest, words, copy, coun
 }
 
 BEGIN {
+    split("secret=sec diff=dif url=url path=pth uuid=uid hash=hsh semver=ver num=num json=jsn " \
+          "html=htm xml=xml md=md yaml=yml tsv=tsv csv=csv shell=sh code=cod text=txt", pairs, " ")
+    for (i in pairs) {
+        split(pairs[i], pair, "=")
+        short[pair[1]] = pair[2]
+    }
     count = split(palette, pairs, " ")
     for (i = 1; i <= count; i++) {
         split(pairs[i], pair, "=")
         color[pair[1]] = pair[2]
     }
-    split("git gh glab docker podman kubectl helm ssh scp sftp rsync curl wget apt apt-get dpkg snap flatpak systemctl journalctl npm npx yarn pnpm pip pip3 cargo terraform ansible ansible-playbook sudo chmod chown mkdir rmdir tar unzip pkill htop jq yq xargs dig nslookup openssl gpg composer brew mw clip clip-history", words, " ")
+    split("git gh glab docker podman kubectl helm ssh scp sftp rsync curl wget apt apt-get dpkg snap flatpak systemctl journalctl npm npx yarn pnpm pip pip3 cargo terraform ansible ansible-playbook sudo chmod chown mkdir rmdir tar unzip pkill htop jq yq xargs dig nslookup openssl gpg composer brew mw clip clip-history bash zsh", words, " ")
     for (i in words)
         commands[words[i]] = 1
     split("cd ls cat less grep rg find sed awk echo printf export source rm cp mv ln zip ps kill top df du mount umount tail head watch env ping host make go node python python3 php vim nano code ip nc", words, " ")
@@ -402,13 +458,46 @@ BEGIN {
         printf "%s\t%d\t%d\t%s\t%s\t%s\t%s\n", $4, $2, $3, $1, size($3), type, text
         next
     }
-    cells = pad($1, 5) "  " paint(size_color, sprintf("%5s", size($3))) \
-        "  " paint(type in color ? color[type] : size_color, sprintf("%-6s", type)) \
-        "  " paint(type in color ? color[type] : "", text)
-    if (format == "fzf")
-        printf "%s\t%s\t%s\n", $4, type, cells
-    else
-        printf "%-4d %s\n", NR - 1, cells
+    # kept for END, which knows how wide each column has to be
+    rows++
+    R_hash[rows] = $4
+    R_age[rows] = $1
+    R_size[rows] = size($3)
+    R_type[rows] = type
+    # the picker shows the type in three letters at most
+    shown = format == "fzf" ? short[type] : type
+    R_shown[rows] = shown
+    R_text[rows] = text
+    plain = $1
+    gsub(/\033\[[0-9;]*m/, "", plain)
+    if (length(plain) > age_width) age_width = length(plain)
+    if (length(R_size[rows]) > size_width) size_width = length(R_size[rows])
+    if (length(shown) > type_width) type_width = length(shown)
+}
+
+# the columns as wide as their widest value (or their heading), one space apart;
+# in the picker a no-break space, the delimiter that tells fzf the columns apart
+END {
+    if (format == "raw")
+        exit
+    sep = format == "fzf" ? "\302\240" : " "
+    if (header) {
+        if (age_width < 3) age_width = 3
+        if (size_width < 4) size_width = 4
+        if (type_width < 3) type_width = 3
+        printf "HASH\tTYPE\t%s%s%" size_width "s%s%s%s%s\n", pad("AGE", age_width), sep, "SIZE", sep, \
+            sprintf("%" type_width "s", "TYP"), sep, "TEXT"
+    }
+    for (i = 1; i <= rows; i++) {
+        type = R_type[i]
+        cells = pad(R_age[i], age_width) sep paint(size_color, sprintf("%" size_width "s", R_size[i])) \
+            sep paint(type in color ? color[type] : size_color, typecell(R_shown[i], type_width)) \
+            sep (format == "fzf" && type == "secret" ? masked(R_text[i]) : paint(type in color ? color[type] : "", R_text[i]))
+        if (format == "fzf")
+            printf "%s\t%s\t%s\n", R_hash[i], type, cells
+        else
+            printf "%-4d %s\n", i - 1, cells
+    }
 }
 AWK
 
@@ -427,7 +516,10 @@ format_entries() {
     local now
 
     entries="$(cat)"
-    [ -n "${entries}" ] || return 0
+    if [ -z "${entries}" ]; then
+        [ "${header}" -eq 1 ] && printf 'HASH\tTYPE\tAGE\u00a0SIZE\u00a0TYP\u00a0TEXT\n'
+        return 0
+    fi
     if [ "${format}" = "fzf" ] || { [ "${format}" = "list" ] && [ -t 1 ]; }; then
         colors=1
         age_colors=(--color "1h=${C_AGE_SHORT}" --color "${C_AGE_LONG}")
@@ -436,19 +528,17 @@ format_entries() {
         done
     fi
     if [ "${format}" = "list" ] && [ -t 1 ]; then
-        width="$(( $(tput cols 2>/dev/null || echo 120) - 27 ))"
+        width="$(( $(tput cols 2>/dev/null || echo 120) - 23 ))"
         [ "${width}" -lt 20 ] && width=20
     fi
     printf -v now '%(%s)T' -1
-    # all ages from one toage call and against one reference point, with the
-    # precision of agent-session: seconds only below a minute, minutes below two
-    # hours, hours below two days
+    # all ages from one toage call and against one reference point, in a single
+    # unit each (45s, 12m, 3h, 6d, 2w)
     cut -d' ' -f1 <<< "${entries}" \
-        | toage --lines --units wdhms --min 1s \
-              --drop-seconds 1m --drop-minutes 2h --drop-hours 2d \
+        | toage --lines --units wdhms --max-units 1 --min 1s \
               "${age_colors[@]}" --now "${now}" \
         | paste -d' ' - <(printf '%s\n' "${entries}") \
-        | awk -v dir="${dir}" -v width="${width}" -v format="${format}" -v colors="${colors}" \
+        | awk -v dir="${dir}" -v width="${width}" -v format="${format}" -v colors="${colors}" -v header="${header}" \
               -v palette="${palette}" -v size_color="${C_SIZE}" -v reset="${C_RESET}" \
               "${FORMAT_ENTRIES_AWK}"
 }
@@ -538,48 +628,123 @@ add_entry() {
     cli_helpers_clip_history_add "${STAGE_FILE}" || fail "Cannot record the text"
 }
 
-select_entry() {
-    local query="${1}"
-    local script
-    local selection
+# the list of select for fzf-with-header: the header row first, then the entries,
+# newest first, which fzf shows at the bottom, next to the query; the hash and the
+# type lead each row hidden, like in the rows below
+fzf_list() {
+    header=1 format=fzf list_entries
+}
+
+# fzf_key PRINT PAYLOAD: what a key of select does, called by fzf-with-header with
+# the key on the first line of PAYLOAD and the row below it. Exit 1 ends the
+# picker, 255 ends it as failed; the exit code of ctrl-d, a key handled inside the
+# picker, does not count
+fzf_key() {
+    local print="${1}"
     local key
     local line
     local hash
 
-    cli_helpers_require_command fzf || exit 1
-    [ -n "$(cli_helpers_clip_history_list | head -n 1)" ] || fail "The clipboard history is empty"
-    printf -v script '%q' "${SCRIPT_PATH}"
-    # the hash and the type lead each line, hidden, separated by tabs; the
-    # columns after them are separated by runs of spaces, which a tab would
-    # stretch to the next tab stop. Only the type and the text are searched.
-    selection="$(format=fzf list_entries | fzf \
-        --ansi \
-        --delimiter '\t| {2,}' \
-        --with-nth 3.. \
-        --nth 3.. \
-        --no-sort \
-        --query "${query}" \
-        --expect alt-enter \
-        --header 'enter: copy, alt-enter: print, ctrl-d: delete, esc: exit' \
-        --preview "${script} --fzf-preview {1} {2}" \
-        --preview-window 'down,50%,wrap' \
-        --bind "ctrl-d:execute-silent(${script} delete {1})+reload(${script} --fzf-list)" \
-        --color "bg+:${COLOR_SELECTION_BACKGROUND:-238},header:${COLOR_TABLE_HEADER:-238}:italic")" || abort
-    { read -r key; IFS= read -r line; } <<< "${selection}"
+    { IFS= read -r key; IFS= read -r line; } <<< "${2}"
     hash="${line%%$'\t'*}"
-    [ -n "${hash}" ] || abort
-    if [ "${print}" -eq 1 ] || [ "${key}" = "alt-enter" ]; then
-        cat "$(history_dir)/${hash}"
-    else
-        restore_hash "${hash}"
-    fi
+    [ -n "${hash}" ] || exit 255
+    case "${key}" in
+        ctrl-d)
+            cli_helpers_clip_history_remove "${hash}" || fail "Cannot remove entry ${hash}"
+            ;;
+        alt-enter)
+            cat "$(history_dir)/${hash}" || exit 255
+            exit 1
+            ;;
+        *)
+            if [ "${print}" -eq 1 ]; then
+                cat "$(history_dir)/${hash}" || exit 255
+            else
+                ( restore_hash "${hash}" ) || exit 255
+            fi
+            exit 1
+            ;;
+    esac
+}
+
+# fzf_supports OPTION...: whether the installed fzf takes these options
+fzf_supports() {
+    FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= fzf "${@}" --filter '' <<< probe >/dev/null 2>&1
+}
+
+select_entry() {
+    local query="${1}"
+    local script
+    local quoted
+    local status
+    local look
+    local reveal
+
+    cli_helpers_require_command fzf && cli_helpers_require_command fzf-with-header cli-helpers || exit 1
+    [ -n "$(cli_helpers_clip_history_list | head -n 1)" ] || fail "The clipboard history is empty"
+    # fzf-with-header splits its key command into words without a shell, so no
+    # quoting gets a path with spaces through to it
+    script="${SCRIPT_PATH}"
+    [[ "${script}" =~ [[:space:]] ]] && fail "Cannot run the picker from a path with spaces: ${script}"
+    # the list and the preview run through a shell
+    printf -v quoted '%q' "${script}"
+    # the options of newer fzf versions (a blank gutter: 0.62, the selection
+    # over the whole row: 0.53), left out where fzf does not know them
+    look=()
+    fzf_supports --gutter ' ' && look+=(--gutter ' ')
+    fzf_supports --highlight-line && look+=(--highlight-line)
+    # wrapped rows would bring the text of a secret into view (FZF_DEFAULT_OPTS
+    # may ask for them, from fzf 0.54 on)
+    fzf_supports --no-wrap && look+=(--no-wrap)
+    # a secret shows in the preview only while this file names its hash:
+    # ctrl-s writes it, and empties it again on the same entry
+    CLIP_HISTORY_REVEAL="$(cli_helpers_clip_runtime_dir)/reveal.$$" || fail "Cannot create the runtime folder"
+    export CLIP_HISTORY_REVEAL
+    rm -f "${CLIP_HISTORY_REVEAL}"
+    trap 'rm -f "${CLIP_HISTORY_REVEAL}"' EXIT
+    printf -v reveal '%q' "${CLIP_HISTORY_REVEAL}"
+    # the hidden columns end in tabs, the shown ones in no-break spaces, which
+    # take one column where a tab would stretch to the next tab stop; only the
+    # type and the text are searched. No marker and a blank gutter: one entry is
+    # picked, the pointer alone shows which, and the selection spans the row.
+    # The header row in the theme's faded color (8) instead of a fixed gray,
+    # which a colored background can swallow
+    fzf-with-header \
+        --command "${quoted} --fzf-list" \
+        --key-command "${script} --fzf-key ${print}" \
+        --reload-keys ctrl-d \
+        --key-descriptions "enter:copy,alt-enter:print,ctrl-d:delete,ctrl-s:show secret,esc:exit" \
+        --delimiter $'\t|\u00a0' \
+        --columns '3..' \
+        --filter-columns '3..' \
+        -- \
+        --query "${query}" \
+        --ansi \
+        --no-sort \
+        --no-multi \
+        --marker '' \
+        "${look[@]}" \
+        --color 'header:8:italic' \
+        --preview "${quoted} --fzf-preview {1} {2}" \
+        --preview-window 'right,60%,wrap' \
+        --bind "ctrl-s:execute-silent([ \"\$(cat ${reveal} 2>/dev/null)\" = {1} ] && : > ${reveal} || echo {1} > ${reveal})+refresh-preview" \
+        --expect enter,alt-enter
+    status=$?
+    [ "${status}" -eq 0 ] || abort
 }
 
 # renders the Markdown on stdin for the preview of select, with the colors glow
-# leaves out when it writes into a pipe
+# leaves out when it writes into a pipe. The style is glow's dark one without its
+# margins, which would indent every line in the preview (clip-history/
+# glow-preview.json next to lib-clipboard); glow pads each line to its width
+# with spaces, which are taken off again, so fzf wraps no line into an empty one
 render_markdown() {
+    local style="${GLOW_STYLE:-$(cli_helpers_repo_dir)/clip-history/glow-preview.json}"
+
+    [ -n "${GLOW_STYLE}" ] || [ -f "${style}" ] || style=dark
     COLORTERM=truecolor CLICOLOR_FORCE=1 \
-        glow --style "${GLOW_STYLE:-dark}" --width "${FZF_PREVIEW_COLUMNS:-80}" 2>/dev/null
+        glow --style "${style}" --width "${FZF_PREVIEW_COLUMNS:-80}" 2>/dev/null \
+        | sed -E $'s/(\033\\[[0-9;]*m| )+$/\033[0m/'
 }
 
 # render_code LANGUAGE FILE: renders FILE as a code block that glow highlights as
@@ -637,6 +802,18 @@ fzf_preview() {
 
     cli_helpers_clip_history_has "${hash}" || exit 0
     file="$(history_dir)/${hash}" || exit 1
+    # rendered in Python with rich where it is there (clip-preview next to
+    # lib-clipboard); glow, jq and column only without it
+    case "${type}" in
+        md | yaml | xml | html | diff | shell | code | json | tsv | csv)
+            if output="$("$(cli_helpers_repo_dir)/clip-preview" "${type}" "${file}" \
+                "$([ "${type}" = "code" ] && guess_language "${file}")" 2>/dev/null)" && [ -n "${output}" ]; then
+                printf '%s\n' "${output}"
+                return 0
+            fi
+            output=""
+            ;;
+    esac
     # the output is only printed once it is complete, so that a renderer that
     # fails halfway does not leave half of the text ahead of all of it
     case "${type}" in
@@ -669,7 +846,19 @@ fzf_preview() {
             output="$(column -t -s "${separator}" -o '  │  ' < "${file}" 2>/dev/null)" || output=""
             ;;
         secret)
-            printf '%sThis looks like a secret, ctrl-d removes it%s\n\n' "${type_colors[secret]}" "${C_RESET}"
+            # hidden in the picker until ctrl-s shows it: the picker notes the
+            # hash of the entry shown in CLIP_HISTORY_REVEAL, so another entry
+            # stays hidden
+            if [ -n "${CLIP_HISTORY_REVEAL}" ] && [ "$(cat "${CLIP_HISTORY_REVEAL}" 2>/dev/null)" = "${hash}" ]; then
+                printf '%sThis looks like a secret, ctrl-s hides it, ctrl-d removes it%s\n\n' \
+                    "${type_colors[secret]}" "${C_RESET}"
+            elif [ -n "${CLIP_HISTORY_REVEAL}" ]; then
+                printf '%s******%s\n\n%sThis looks like a secret, ctrl-s shows it, ctrl-d removes it%s\n' \
+                    "${type_colors[secret]}" "${C_RESET}" "${C_AGE_LONG}" "${C_RESET}"
+                return 0
+            else
+                printf '%sThis looks like a secret%s\n\n' "${type_colors[secret]}" "${C_RESET}"
+            fi
             ;;
         path)
             IFS= read -r path < "${file}"
@@ -696,6 +885,8 @@ arguments=()
 print=0
 yes=0
 format="list"
+# whether format_entries leads with the header row of the picker
+header=0
 limit=""
 while [ "${#}" -gt 0 ]; do
     case "${1}" in
@@ -721,6 +912,12 @@ while [ "${#}" -gt 0 ]; do
         # the parts of select that fzf calls back
         --fzf-list)
             command="${1}"
+            ;;
+        --fzf-key)
+            [ "${#}" -ge 3 ] || fail "Missing arguments for --fzf-key"
+            command="${1}"
+            arguments=("${2}" "${3}")
+            shift 2
             ;;
         --fzf-preview)
             [ "${#}" -ge 3 ] || fail "Missing arguments for --fzf-preview"
@@ -793,7 +990,10 @@ case "${command}" in
         history_dir
         ;;
     --fzf-list)
-        format=fzf list_entries
+        fzf_list
+        ;;
+    --fzf-key)
+        fzf_key "${arguments[@]}"
         ;;
     --fzf-preview)
         fzf_preview "${arguments[@]}"

@@ -1,0 +1,126 @@
+#!/bin/bash
+# the real location: linked into $(BINDIR) by make install-links, it uses the
+# shared files of the checkout it comes from, like launcher-terminal
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${0}")")" && pwd)"
+if [ -f "${SCRIPT_DIR}/lib/cli-helpers/lib-launcher" ]; then
+    . "${SCRIPT_DIR}/lib/cli-helpers/lib-launcher"
+elif [ -f "${SCRIPT_DIR}/lib-launcher" ]; then
+    . "${SCRIPT_DIR}/lib-launcher"
+else
+    . "${CLI_HELPERS_LIBDIR:-/usr/local/lib/cli-helpers}/lib-launcher"
+fi
+APP_NAME="$(basename "${0}")"
+
+usage() {
+    cat <<EOF 1>&2
+usage: ${APP_NAME} [OPTIONS] NAME [--] COMMAND [ARGS...]
+
+Runs COMMAND in a window in the look of launcher-terminal: Ptyxis without its
+header bar or a borderless Terminator, always on top, in the launcher's theme.
+The window closes when COMMAND ends. A window of the same NAME that is already
+open gets the focus instead of a second one.
+
+NAME is the window's title and names its theme: one word of letters, digits and
+dashes (Clip-History). On top of the launcher's theme, the keys of these files
+apply, in this order, so a window can have its own size or colors:
+  \$(LIBDIR)/launcher/popup/NAME/theme              (shipped with cli-helpers)
+  ~/.config/cli-helpers/popup-terminal/NAME/theme
+
+Options:
+  -k, --keep            wait for Enter before closing the window, to read
+                        what COMMAND printed last
+  -h, --help            Show this help message and exit
+
+Examples:
+  ${APP_NAME} Clip-History clip-history select
+  ${APP_NAME} --keep Disk-Usage -- df -h
+EOF
+}
+
+# inside the terminal window: runs the command as a child and exits cleanly after
+# it, which closes the window (Ptyxis keeps a window open whose process died from
+# a signal)
+if [ "${1}" = "--run" ]; then
+    echo "$$" > "${2}"
+    keep="${3}"
+    shift 4
+    # Ctrl+C stops the command only: the wrapper lives on to keep the window
+    # (--keep) or to exit cleanly; a trapped signal is back to its default in the
+    # command
+    trap : INT
+    "${@}"
+    status=$?
+    if [ "${keep}" -eq 1 ]; then
+        [ "${status}" -eq 0 ] || echo "${APP_NAME}: ${1} exited with status ${status}" 1>&2
+        read -rsp "Press Enter to close" _
+    fi
+    exit 0
+fi
+
+keep=0
+while [ "${#}" -gt 0 ]; do
+    case "${1}" in
+        -k | --keep) keep=1 ;;
+        -h | --help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) echo "ERROR: unknown option ${1}" 1>&2; usage; exit 1 ;;
+        *) break ;;
+    esac
+    shift
+done
+name="${1}"
+shift
+[ "${1}" = "--" ] && shift
+if [ -z "${name}" ] || [ "${#}" -eq 0 ]; then
+    usage
+    exit 1
+fi
+# one word, so window-by-title also finds it on X11 (it compares wmctrl's first
+# title word); also a folder name
+if ! [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+    echo "ERROR: NAME is one word of letters, digits and dashes, not ${name}" 1>&2
+    exit 1
+fi
+
+launcher_name="${name}"
+# the generated files and the lock: in the runtime folder of the session, else in
+# a folder of the user's own in /tmp, never one someone else created there before
+if [ -n "${XDG_RUNTIME_DIR}" ] && [ -d "${XDG_RUNTIME_DIR}" ] && [ -w "${XDG_RUNTIME_DIR}" ]; then
+    runtime_base="${XDG_RUNTIME_DIR}/${APP_NAME}"
+else
+    runtime_base="/tmp/${APP_NAME}-$(id -u)"
+    mkdir -m 700 -p "${runtime_base}" 2>/dev/null
+    if [ -L "${runtime_base}" ] || [ ! -O "${runtime_base}" ]; then
+        echo "ERROR: ${runtime_base} is not a folder of your own" 1>&2
+        exit 1
+    fi
+    chmod 700 "${runtime_base}" || exit 1
+fi
+launcher_runtime_dir="${runtime_base}/${name}"
+launcher_themes=("${launcher_config_dir}/theme" "${launcher_lib_dir}/launcher/popup/${name}/theme"
+    "${launcher_real_config}/cli-helpers/${APP_NAME}/${name}/theme")
+
+# one window per name: the lock is held while the window is open
+mkdir -p "${launcher_runtime_dir}" || exit 1
+exec {lock}> "${launcher_runtime_dir}/lock" || exit 1
+if ! flock -n "${lock}"; then
+    window-focus-by-title "${name}" >/dev/null 2>&1
+    echo "Focus on ${name}" 1>&2
+    exit 0
+fi
+
+PID_FILE="${launcher_runtime_dir}/pid"
+rm -f "${PID_FILE}"
+trap 'rm -f "${PID_FILE}"' EXIT
+
+launcher_terminal_command || exit 1
+# the lock stays with this process, not with the window's
+run_cmd=("${launcher_shell_env[@]}" "${SCRIPT_DIR}/${APP_NAME}" --run "${PID_FILE}" "${keep}" -- "${@}")
+echo "+ ${launcher_terminal_cmd[*]} ${run_cmd[*]}" 1>&2
+"${launcher_terminal_cmd[@]}" "${run_cmd[@]}" {lock}>&- &
+launcher_window_raise
+
+pid="$(launcher_wait_pid "${PID_FILE}")" || exit 1
+while kill -0 "${pid}" 2>/dev/null; do
+    sleep 0.5
+done

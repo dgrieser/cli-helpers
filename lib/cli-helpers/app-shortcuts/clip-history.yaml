@@ -1,0 +1,7 @@
+# the picker of clip-history in a window in the launcher's look
+description: Clipboard history
+bindings: ['<Shift><Control>h']
+focus:
+  title: Clip-History
+launch:
+  command: [popup-terminal, Clip-History, clip-history, select]

@@ -39,10 +39,11 @@ EXTENSION_UUIDS := cli-helpers-window-bridge@dgrieser.de cli-helpers-overview-ti
 EXTENSION_ZIPDIR ?= /tmp
 SHAREDDIR := lib/cli-helpers
 SHARED := lib-desktop lib-clipboard gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config pip-packages chrome-profile browser-audio-record.js \
-	terminal-cell-size ptyxis-window font-line-height
+	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview
 # the app definitions of app-shortcut, one YAML file per app
 APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
-# the data folders: the Ptyxis and Terminator files of launcher-terminal, and what
+# the data folders: the Ptyxis and Terminator files of launcher-terminal, the glow
+# style of the preview of clip-history, and what
 # updater installs,
 # the configs merged into the user's config dirs (yazi with its local plugins,
 # powerline-shell, claude, codex, opencode, zed, terminator, gradia, gimp, vim,
@@ -50,7 +51,7 @@ APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
 # teamviewer, spotify, himalaya, wireplumber, glow, sublime-text, jq, qwen), the dconf
 # settings of extensions and apps, the Chrome settings and search engines,
 # systemd user units, a cron file and the Files extension of gnome-apply-settings
-CONFIGDIRS := launcher yazi powerline-shell claude codex opencode zed terminator gradia gimp vim rquickshare \
+CONFIGDIRS := launcher clip-history yazi powerline-shell claude codex opencode zed terminator gradia gimp vim rquickshare \
 	cam-settings screen-color git streamdown mimeapps zoom teamviewer spotify spotify-user himalaya \
 	wireplumber wireplumber-radeon glow sublime-text jq qwen dconf chrome systemd-user cron nautilus-python
 # a shell pipe, not a list: config file names can hold spaces (Sublime Text's)

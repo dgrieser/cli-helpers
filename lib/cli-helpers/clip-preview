@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Render an entry of clip-history for the preview of its picker, with rich.
+
+Usage: clip-preview TYPE FILE [LANGUAGE]
+
+TYPE is the type clip-history detected: md is rendered as Markdown, json is
+pretty-printed and highlighted, tsv and csv become a table, and yaml, xml,
+html, diff, shell and code are highlighted (code as LANGUAGE, else as a guess
+of pygments). The width is fzf's (FZF_PREVIEW_COLUMNS). Nothing indents the
+text: no margins, no padding around code, no backgrounds of a code theme, and
+no spaces at the ends of the lines, which fzf would wrap into empty ones.
+
+Exits with 2 when rich is missing or the type is not one of these, and with 1
+when the entry cannot be rendered, so the caller can show it another way.
+"""
+import csv
+import io
+import json
+import os
+import re
+import sys
+
+try:
+    from rich import box
+    from rich.console import Console
+    from rich.markdown import CodeBlock, Heading, Markdown
+    from rich.text import Text
+    from rich.syntax import Syntax
+    from rich.table import Table
+    from rich.theme import Theme
+except ImportError:
+    sys.exit(2)
+
+CODE_THEME = 'monokai'
+LEXERS = {'yaml': 'yaml', 'xml': 'xml', 'html': 'html', 'diff': 'diff', 'shell': 'bash'}
+# rich puts code on black; here it takes the colors of glow's dark style
+THEME = Theme({
+    'markdown.code': 'color(203)',
+    'markdown.code_block': 'color(251)',
+    'markdown.h1': 'bold color(228) on color(63)',
+    'markdown.h2': 'bold color(39)',
+    'markdown.h3': 'bold color(39)',
+    'markdown.h4': 'bold color(39)',
+    'markdown.h5': 'bold color(39)',
+    'markdown.h6': 'color(35)',
+    'markdown.link': 'color(35) bold',
+    'markdown.link_url': 'color(30) underline',
+})
+TRAILING = re.compile(r'(?:\x1b\[[0-9;]*m| )+$')
+BLANK = re.compile(r'^(?:\x1b\[[0-9;]*m|\s)*$')
+# a bigger entry is left to the caller, which prints it as it is
+MAX_BYTES = 200_000
+
+
+def syntax(code, lexer):
+    """Highlighted code on the background of the terminal, without padding."""
+    return Syntax(code, lexer, theme=CODE_THEME, background_color='default', word_wrap=True,
+                  padding=0)
+
+
+class PlainCodeBlock(CodeBlock):
+    """A fenced block of Markdown without the padding and background rich gives it."""
+
+    def __rich_console__(self, console, options):
+        yield syntax(str(self.text).rstrip(), self.lexer_name)
+
+
+class PlainHeading(Heading):
+    """A heading on the left, as glow shows it: the first level on a bar of its
+    color, the others behind their hashes, instead of centered (and boxed)."""
+
+    def __rich_console__(self, console, options):
+        level = int(self.tag[1:])
+        if level == 1:
+            yield Text.assemble(' ', self.text, ' ', style=self.style_name)
+        else:
+            yield Text.assemble('#' * level + ' ', self.text, style=self.style_name)
+
+
+class PreviewMarkdown(Markdown):
+    elements = {**Markdown.elements, 'fence': PlainCodeBlock, 'code_block': PlainCodeBlock,
+                'heading_open': PlainHeading}
+
+
+def table(text, delimiter):
+    rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    if not rows:
+        return None
+    result = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False, header_style='bold')
+    width = max(len(row) for row in rows)
+    # cells as Text: what looks like markup of rich ([red]) is text here
+    for name in rows[0] + [''] * (width - len(rows[0])):
+        result.add_column(Text(name), overflow='fold')
+    for row in rows[1:]:
+        result.add_row(*(Text(cell) for cell in row + [''] * (width - len(row))))
+    return result
+
+
+def renderable(kind, text, language):
+    if kind == 'md':
+        return PreviewMarkdown(text, code_theme=CODE_THEME, hyperlinks=False)
+    if kind == 'json':
+        try:
+            text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+        except ValueError:
+            pass
+        return syntax(text, 'json')
+    if kind in ('tsv', 'csv'):
+        delimiter = '\t'
+        if kind == 'csv':
+            first = text.split('\n', 1)[0]
+            delimiter = ',' if ',' in first else ';'
+        return table(text, delimiter)
+    if kind == 'code':
+        if language:
+            return syntax(text, language)
+        try:
+            from pygments.lexers import guess_lexer
+            return syntax(text, guess_lexer(text).aliases[0])
+        except Exception:  # pygments raises ClassNotFound or fails on odd text
+            return syntax(text, 'text')
+    if kind in LEXERS:
+        return syntax(text, LEXERS[kind])
+    return None
+
+
+def tidy(output):
+    """No spaces at the ends of the lines, one empty line where rich puts runs
+    of them, none at either end."""
+    lines = []
+    for line in output.split('\n'):
+        line = TRAILING.sub('\x1b[0m', line) if TRAILING.search(line) else line
+        if not BLANK.match(line):
+            lines.append(line)
+        elif lines and lines[-1]:
+            lines.append('')
+    while lines and not lines[-1]:
+        lines.pop()
+    return '\n'.join(lines) + '\n' if lines else ''
+
+
+def main():
+    if len(sys.argv) not in (3, 4):
+        print(__doc__.split('\n\n')[1], file=sys.stderr)
+        return 2
+    kind, path = sys.argv[1], sys.argv[2]
+    language = sys.argv[3] if len(sys.argv) == 4 else ''
+    try:
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            text = handle.read(MAX_BYTES + 1)
+    except OSError:
+        return 1
+    if len(text) > MAX_BYTES:
+        return 1
+    try:
+        width = int(os.environ.get('FZF_PREVIEW_COLUMNS', '')) - 1
+    except ValueError:
+        width = 79
+    item = renderable(kind, text, language)
+    if item is None:
+        return 2
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=max(width, 20), force_terminal=True, color_system='truecolor',
+                      theme=THEME, highlight=False, emoji=False, soft_wrap=False)
+    try:
+        console.print(item)
+    except Exception:  # a renderer that fails leaves the entry to the caller
+        return 1
+    sys.stdout.write(tidy(buffer.getvalue()))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
