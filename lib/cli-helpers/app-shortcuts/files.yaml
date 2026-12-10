@@ -1,5 +1,5 @@
 description: Files
-bindings: ['<Shift><Control>e', '<Super>e']
+bindings: ['<Super>e']
 focus:
   class: [org.gnome.Nautilus]
 launch:

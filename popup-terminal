@@ -23,17 +23,25 @@ open gets the focus instead of a second one.
 NAME is the window's title and names its theme: one word of letters, digits and
 dashes (Clip-History). On top of the launcher's theme, the keys of these files
 apply, in this order, so a window can have its own size or colors:
+  \$(LIBDIR)/launcher/themes/THEME                  (--theme, shipped)
+  ~/.config/cli-helpers/launcher-terminal/themes/THEME
   \$(LIBDIR)/launcher/popup/NAME/theme              (shipped with cli-helpers)
   ~/.config/cli-helpers/popup-terminal/NAME/theme
+
+Shipped themes: terminal (the font and colors of your Ptyxis, not kept above
+other windows, padding on both sides).
 
 Options:
   -k, --keep            wait for Enter before closing the window, to read
                         what COMMAND printed last
+  -t, --theme THEME     read the named theme THEME on top of the launcher's,
+                        before the theme of NAME
   -h, --help            Show this help message and exit
 
 Examples:
   ${APP_NAME} Clip-History clip-history select
   ${APP_NAME} --keep Disk-Usage -- df -h
+  ${APP_NAME} --theme terminal Yazi yazi ~/Downloads
 EOF
 }
 
@@ -58,9 +66,18 @@ if [ "${1}" = "--run" ]; then
 fi
 
 keep=0
+theme_name=""
 while [ "${#}" -gt 0 ]; do
     case "${1}" in
         -k | --keep) keep=1 ;;
+        -t | --theme)
+            shift
+            theme_name="${1}"
+            if ! [[ "${theme_name}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+                echo "ERROR: THEME is one word of letters, digits, dashes and underscores, not ${theme_name}" 1>&2
+                exit 1
+            fi
+            ;;
         -h | --help) usage; exit 0 ;;
         --) shift; break ;;
         -*) echo "ERROR: unknown option ${1}" 1>&2; usage; exit 1 ;;
@@ -97,7 +114,16 @@ else
     chmod 700 "${runtime_base}" || exit 1
 fi
 launcher_runtime_dir="${runtime_base}/${name}"
-launcher_themes=("${launcher_config_dir}/theme" "${launcher_lib_dir}/launcher/popup/${name}/theme"
+launcher_themes=("${launcher_config_dir}/theme")
+if [ -n "${theme_name}" ]; then
+    if [ ! -f "${launcher_lib_dir}/launcher/themes/${theme_name}" ] \
+        && [ ! -f "${launcher_config_dir}/themes/${theme_name}" ]; then
+        echo "ERROR: there is no theme ${theme_name}" 1>&2
+        exit 1
+    fi
+    launcher_themes+=("${launcher_lib_dir}/launcher/themes/${theme_name}" "${launcher_config_dir}/themes/${theme_name}")
+fi
+launcher_themes+=("${launcher_lib_dir}/launcher/popup/${name}/theme"
     "${launcher_real_config}/cli-helpers/${APP_NAME}/${name}/theme")
 
 # one window per name: the lock is held while the window is open

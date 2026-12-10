@@ -2,7 +2,7 @@
   borderless = True
   tab_position = hidden
   hide_from_taskbar = True
-  always_on_top = True
+  always_on_top = @terminator-above@
   inactive_color_offset = 0.8068181818181818
   enabled_plugins = LaunchpadBugURLHandler, LaunchpadCodeURLHandler, APTURLHandler, TerminalShot, MavenPluginURLHandler, ActivityWatch, InactivityWatch
   invert_search = True

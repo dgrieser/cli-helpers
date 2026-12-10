@@ -1,0 +1,8 @@
+# launcher theme "terminal" (popup-terminal --theme terminal): a window that looks
+# like one of your default terminal, read on top of the launcher's theme: the font
+# and the colors of your Ptyxis (its default profile), not kept above other
+# windows, and as much room on the left as on the right
+font = terminal
+colors = terminal
+above = no
+padding = 7 10 7 10

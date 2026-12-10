@@ -1,0 +1,9 @@
+# the file manager yazi in a window that looks like one of your terminal (theme
+# terminal), in the Downloads folder
+description: Yazi
+bindings: ['<Shift><Control>e']
+focus:
+  title: Yazi
+launch:
+  command: [popup-terminal, --theme, terminal, Yazi, yazi]
+  args: ['~/Downloads']

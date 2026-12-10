@@ -76,6 +76,7 @@ Keys of select:
   enter                 Copy the entry
   alt-enter             Print the entry
   ctrl-d                Remove the entry
+  ctrl-z                Bring back the entry removed last (while the picker runs)
   ctrl-s                Show the secret in the preview, or hide it again
                         (secrets show as ****** in the list, typing still
                         finds them)
@@ -635,6 +636,45 @@ fzf_list() {
     header=1 format=fzf list_entries
 }
 
+# delete_undoable HASH: removes an entry in the picker, and keeps it for ctrl-z
+# in CLIP_HISTORY_UNDO, a folder of the picker in the runtime folder (tmpfs, so a
+# secret never lands on disk there either); mv keeps its time, so an undone entry
+# comes back to its place in the list
+delete_undoable() {
+    local hash="${1}"
+    local file
+
+    [[ "${hash}" =~ ^[0-9a-f]{40}$ ]] || fail "Cannot remove entry ${hash}"
+    file="$(history_dir)/${hash}" || exit 1
+    [ -f "${file}" ] || return 0
+    if [ -n "${CLIP_HISTORY_UNDO}" ] && [ -d "${CLIP_HISTORY_UNDO}" ]; then
+        mv -f "${file}" "${CLIP_HISTORY_UNDO}/$(date +%s%N)-${hash}" || fail "Cannot remove entry ${hash}"
+    else
+        cli_helpers_clip_history_remove "${hash}" || fail "Cannot remove entry ${hash}"
+    fi
+}
+
+# undo_delete: brings back the entry the picker removed last; ctrl-z runs it
+# with a binding of its own, which, unlike a key of fzf-with-header, names no
+# row, so fzf runs it also with nothing left in the list
+undo_delete() {
+    local last
+    local hash
+    local dir
+
+    [ -n "${CLIP_HISTORY_UNDO}" ] && [ -d "${CLIP_HISTORY_UNDO}" ] || return 0
+    last="$(find "${CLIP_HISTORY_UNDO}" -mindepth 1 -maxdepth 1 -type f -name '*-*' -printf '%f\n' | sort -n | tail -n 1)"
+    [ -n "${last}" ] || fail "Nothing to undo"
+    hash="${last#*-}"
+    dir="$(history_dir)" || exit 1
+    # copied again in the meantime: the newer entry stays
+    if [ -e "${dir}/${hash}" ]; then
+        rm -f "${CLIP_HISTORY_UNDO}/${last}"
+    else
+        mv "${CLIP_HISTORY_UNDO}/${last}" "${dir}/${hash}" || fail "Cannot restore entry ${hash}"
+    fi
+}
+
 # fzf_key PRINT PAYLOAD: what a key of select does, called by fzf-with-header with
 # the key on the first line of PAYLOAD and the row below it. Exit 1 ends the
 # picker, 255 ends it as failed; the exit code of ctrl-d, a key handled inside the
@@ -650,7 +690,7 @@ fzf_key() {
     [ -n "${hash}" ] || exit 255
     case "${key}" in
         ctrl-d)
-            cli_helpers_clip_history_remove "${hash}" || fail "Cannot remove entry ${hash}"
+            delete_undoable "${hash}"
             ;;
         alt-enter)
             cat "$(history_dir)/${hash}" || exit 255
@@ -679,6 +719,7 @@ select_entry() {
     local status
     local look
     local reveal
+    local reload
 
     cli_helpers_require_command fzf && cli_helpers_require_command fzf-with-header cli-helpers || exit 1
     [ -n "$(cli_helpers_clip_history_list | head -n 1)" ] || fail "The clipboard history is empty"
@@ -696,12 +737,19 @@ select_entry() {
     # wrapped rows would bring the text of a secret into view (FZF_DEFAULT_OPTS
     # may ask for them, from fzf 0.54 on)
     fzf_supports --no-wrap && look+=(--no-wrap)
+    # the list after ctrl-z: reload-sync (fzf 0.36) keeps the old list until the
+    # new one is complete
+    reload=reload
+    fzf_supports --bind 'ctrl-z:reload-sync(true)' && reload=reload-sync
     # a secret shows in the preview only while this file names its hash:
     # ctrl-s writes it, and empties it again on the same entry
     CLIP_HISTORY_REVEAL="$(cli_helpers_clip_runtime_dir)/reveal.$$" || fail "Cannot create the runtime folder"
     export CLIP_HISTORY_REVEAL
     rm -f "${CLIP_HISTORY_REVEAL}"
-    trap 'rm -f "${CLIP_HISTORY_REVEAL}"' EXIT
+    # what ctrl-d removed, for ctrl-z, as long as the picker runs
+    CLIP_HISTORY_UNDO="$(mktemp -d "$(cli_helpers_clip_runtime_dir)/undo.XXXXXX")" || fail "Cannot create the undo folder"
+    export CLIP_HISTORY_UNDO
+    trap 'rm -f "${CLIP_HISTORY_REVEAL}"; rm -rf "${CLIP_HISTORY_UNDO}"' EXIT
     printf -v reveal '%q' "${CLIP_HISTORY_REVEAL}"
     # the hidden columns end in tabs, the shown ones in no-break spaces, which
     # take one column where a tab would stretch to the next tab stop; only the
@@ -713,7 +761,7 @@ select_entry() {
         --command "${quoted} --fzf-list" \
         --key-command "${script} --fzf-key ${print}" \
         --reload-keys ctrl-d \
-        --key-descriptions "enter:copy,alt-enter:print,ctrl-d:delete,ctrl-s:show secret,esc:exit" \
+        --key-descriptions "enter:copy,alt-enter:print,ctrl-d:delete,ctrl-z:undo delete,ctrl-s:show secret,esc:exit" \
         --delimiter $'\t|\u00a0' \
         --columns '3..' \
         --filter-columns '3..' \
@@ -727,6 +775,7 @@ select_entry() {
         --color 'header:8:italic' \
         --preview "${quoted} --fzf-preview {1} {2}" \
         --preview-window 'right,60%,wrap' \
+        --bind "ctrl-z:execute-silent(${quoted} --fzf-undo)+${reload}(${quoted} --fzf-list)" \
         --bind "ctrl-s:execute-silent([ \"\$(cat ${reveal} 2>/dev/null)\" = {1} ] && : > ${reveal} || echo {1} > ${reveal})+refresh-preview" \
         --expect enter,alt-enter
     status=$?
@@ -913,6 +962,9 @@ while [ "${#}" -gt 0 ]; do
         --fzf-list)
             command="${1}"
             ;;
+        --fzf-undo)
+            command="${1}"
+            ;;
         --fzf-key)
             [ "${#}" -ge 3 ] || fail "Missing arguments for --fzf-key"
             command="${1}"
@@ -994,6 +1046,9 @@ case "${command}" in
         ;;
     --fzf-key)
         fzf_key "${arguments[@]}"
+        ;;
+    --fzf-undo)
+        undo_delete
         ;;
     --fzf-preview)
         fzf_preview "${arguments[@]}"

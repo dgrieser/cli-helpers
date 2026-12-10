@@ -7,15 +7,23 @@
 # One "key = value" per line, colors as #rrggbb; a value in double quotes keeps the
 # spaces at its ends.
 
-# a Pango font description: family, then size. 0xProto Launcher is 0xProto Nerd
-# Font Mono with a line 1.25 times the font size instead of 1.56, which updater
-# makes with font-line-height when it installs the Nerd Fonts
+# a Pango font description: family, then size, or terminal for the font of your
+# Ptyxis (GNOME's monospace font where it uses the system's). 0xProto Launcher
+# is 0xProto Nerd Font Mono with a line 1.25 times the font size instead of
+# 1.56, which updater makes with font-line-height when it installs the Nerd Fonts
 font = 0xProto Launcher 11
 
 # the prompt of bash, followed by a space; bash's escapes work (\w for the
 # directory), and a spec of color-parse in braces colors it from there on
 # ({fg=green:bold}\w {end}❯); a space in front, as the text has no padding left
 prompt = " {fg=magenta:bold}❯"
+
+# whether the window stays above all others: yes or no
+above = yes
+
+# the colors of the window: theme, the ones below, or terminal, the palette of
+# your default Ptyxis profile (Ptyxis only; Terminator keeps the ones below)
+colors = theme
 
 # white text on an indigo background that sets the launcher apart from the
 # terminal's other windows; the 16 colors below are Dracula's, as Ptyxis ships

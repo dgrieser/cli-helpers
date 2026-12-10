@@ -86,6 +86,18 @@ launcher_theme_read() {
             prompt)
                 # bash's prompt, read through an environment variable: no quotes needed
                 ;;
+            above)
+                if ! [[ "${value}" =~ ^(yes|no)$ ]]; then
+                    echo "ERROR: ${file}:${number}: ${key} is yes or no, not ${value}" >&2
+                    return 1
+                fi
+                ;;
+            colors)
+                if ! [[ "${value}" =~ ^(theme|terminal)$ ]]; then
+                    echo "ERROR: ${file}:${number}: ${key} is theme or terminal, not ${value}" >&2
+                    return 1
+                fi
+                ;;
             foreground | background | cursor | cursor-text | selection | color[0-9] | color1[0-5])
                 if ! [[ "${value}" =~ ^#[0-9a-fA-F]{6}$ ]]; then
                     echo "ERROR: ${file}:${number}: ${key} is a color like #32383f, not ${value}" >&2
@@ -110,7 +122,7 @@ launcher_theme_load() {
             launcher_theme_read "${file}" || return 1
         fi
     done
-    for key in font prompt foreground background cursor cursor-text selection opacity padding columns rows \
+    for key in font prompt above colors foreground background cursor cursor-text selection opacity padding columns rows \
         color{0..15}; do
         if [ -z "${theme[${key}]}" ]; then
             echo "ERROR: the theme of the launcher has no ${key}" >&2
@@ -136,11 +148,56 @@ launcher_theme_load() {
     theme[padding-bottom]="$((10#${sides[2]}))"
     theme[padding-left]="$((10#${sides[3]}))"
     theme[padding-css]="${theme[padding-top]}px ${theme[padding-right]}px ${theme[padding-bottom]}px ${theme[padding-left]}px"
+    # the palette of the launcher's Ptyxis: its own, made of the theme's colors,
+    # or with colors = terminal the one of your default Ptyxis profile
+    # font = terminal: the font of your Ptyxis, the system's monospace font
+    # where it uses that
+    [ "${theme[font]}" = "terminal" ] && theme[font]="$(launcher_user_font)"
+    theme[terminator-above]=True
+    [ "${theme[above]}" = "no" ] && theme[terminator-above]=False
+    # with it the light or dark side of that palette your Ptyxis shows
+    theme[ptyxis-palette]=launcher
+    theme[ptyxis-style]=dark
+    if [ "${theme[colors]}" = "terminal" ]; then
+        theme[ptyxis-palette]="$(launcher_user_palette)"
+        theme[ptyxis-style]="$(gsettings get org.gnome.Ptyxis interface-style 2>/dev/null)"
+        theme[ptyxis-style]="${theme[ptyxis-style]//\'/}"
+        [[ "${theme[ptyxis-style]}" =~ ^(system|light|dark)$ ]] || theme[ptyxis-style]=system
+    fi
     if [[ "${theme[opacity]}" == 1* ]]; then
         theme[background-type]=solid
     else
         theme[background-type]=transparent
     fi
+}
+
+# the palette of the default profile of the user's Ptyxis, from dconf (Ptyxis'
+# own default, gnome, where it names none)
+launcher_user_palette() {
+    local uuid palette
+    uuid="$(gsettings get org.gnome.Ptyxis default-profile-uuid 2>/dev/null)"
+    uuid="${uuid//\'/}"
+    [[ "${uuid}" =~ ^[0-9a-f]+$ ]] \
+        && palette="$(gsettings get "org.gnome.Ptyxis.Profile:/org/gnome/Ptyxis/Profiles/${uuid}/" palette 2>/dev/null)"
+    palette="${palette//\'/}"
+    [[ "${palette}" =~ ^[A-Za-z0-9_.-]+$ ]] || palette=gnome
+    echo "${palette}"
+}
+
+# the font of the user's Ptyxis: its own, or GNOME's monospace font when it uses
+# the system's (Monospace 11 where neither names one)
+launcher_user_font() {
+    local font
+    if [ "$(gsettings get org.gnome.Ptyxis use-system-font 2>/dev/null)" = "false" ]; then
+        font="$(gsettings get org.gnome.Ptyxis font-name 2>/dev/null)"
+    else
+        font="$(gsettings get org.gnome.desktop.interface monospace-font-name 2>/dev/null)"
+    fi
+    font="${font#\'}"
+    font="${font%\'}"
+    # it ends up in quotes in the terminals' configs, like the theme's
+    [ -n "${font}" ] && ! [[ "${font}" =~ [\'\"\\] ]] || font="Monospace 11"
+    echo "${font}"
 }
 
 # a stand-in for one of the user's directories: every entry links to the real one,
@@ -218,7 +275,14 @@ launcher_ptyxis_prepare() {
         launcher_theme_fill "${css}"
     } > "${dir}/config/gtk-4.0/gtk.css" \
         && launcher_theme_fill "${keyfile}" > "${dir}/config/glib-2.0/settings/keyfile" \
-        && launcher_theme_fill "${palette}" > "${dir}/data/org.gnome.Ptyxis/palettes/launcher.palette"
+        && launcher_theme_fill "${palette}" > "${dir}/data/org.gnome.Ptyxis/palettes/launcher.palette" \
+        || return 1
+    # your own palettes as well, for colors = terminal with one of them
+    local entry
+    for entry in "${launcher_real_data}/org.gnome.Ptyxis/palettes"/*.palette; do
+        [ -e "${entry}" ] && [ "${entry##*/}" != "launcher.palette" ] || continue
+        ln -sn "${entry}" "${dir}/data/org.gnome.Ptyxis/palettes/" || return 1
+    done
 }
 
 # Terminator takes the launcher's own config (borderless, always on top, the
@@ -273,23 +337,33 @@ launcher_terminal_command() {
     esac
     if [ "${#launcher_terminal_cmd[@]}" -gt 0 ]; then
         # the theme's selection for the pickers inside (fzf-with-header, prompt):
-        # their default gray can vanish on a colored background
-        [ "${#launcher_shell_env[@]}" -eq 0 ] && launcher_shell_env=(env)
-        launcher_shell_env+=("COLOR_SELECTION_BACKGROUND=${theme[selection]}")
+        # their default gray can vanish on a colored background; the terminal's
+        # own colors keep the pickers' defaults
+        if [ "${theme[colors]}" = "theme" ] || [ "${launcher_terminal_cmd[0]}" = "terminator" ]; then
+            [ "${#launcher_shell_env[@]}" -eq 0 ] && launcher_shell_env=(env)
+            launcher_shell_env+=("COLOR_SELECTION_BACKGROUND=${theme[selection]}")
+        fi
     else
         # xdg-terminal-exec cannot pass a size, nor any of the terminal's own options,
-        # so the window looks like any other window of the default terminal
+        # so the window looks like any other window of the default terminal; the
+        # theme still says whether it is kept above the others
         launcher_terminal_cmd=(xdg-terminal-exec "--title=${launcher_name}" "--dir=${PWD}" --)
+        launcher_theme_load 2>/dev/null || theme=()
     fi
 }
 
 # the window stays where the window manager puts it; it is only kept above the
-# others and focused, which the window manager may have denied a fresh window
-# while another always-on-top window was in front
+# others (unless the theme says above = no) and focused, which the window manager
+# may have denied a fresh window while another always-on-top window was in front
 launcher_window_raise() {
     local attempts=1
+    local -a above=(--above)
+    [ "${theme[above]}" = "no" ] && above=()
     if cli_helpers_is_wayland; then
-        cli_helpers_gnome_window_place --title "${launcher_name}" --above --focus --timeout 5 >/dev/null
+        cli_helpers_gnome_window_place --title "${launcher_name}" "${above[@]}" --focus --timeout 5 >/dev/null
+    elif [ "${#above[@]}" -eq 0 ]; then
+        # the terminal starts in the background: wait for its window
+        window-focus-by-title --wait 5 "${launcher_name}" >/dev/null 2>&1
     else
         while ! wmctrl -F -r "${launcher_name}" -b add,above 2>/dev/null; do
             ((attempts++))

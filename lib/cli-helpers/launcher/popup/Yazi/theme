@@ -1,0 +1,5 @@
+# popup-terminal Yazi: the window of the file manager yazi (app-shortcut yazi,
+# with --theme terminal for the look of your terminal), big enough for yazi's
+# three columns
+columns = 160
+rows = 40
