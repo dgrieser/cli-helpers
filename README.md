@@ -131,7 +131,8 @@ A staged install (`DESTDIR=...`) and `INSTALL_USER_ASSETS=0` skip it; `make unin
 
 ### `browser-audio-record`
 
-Opens a dedicated Google Chrome session. Use the top-right **Start recording**
+Opens a dedicated Google Chrome session with a copy of your Chrome profile, so
+you stay logged in to your sites. Use the top-right **Start recording**
 and **Stop recording** button to save Chrome's playback as MP3 while listening
 through your usual output. The recorder prompts for any missing URL or recording
 name using `prompt`.
@@ -140,7 +141,14 @@ name using `prompt`.
 browser-audio-record
 browser-audio-record --url https://example.com --name interview
 browser-audio-record --url https://example.com --name ~/Music/interview.mp3 --auto-start
+browser-audio-record --profile Work --url https://example.com --name interview
 ```
+
+The recorder copies your last used Chrome profile (cookies, logins, extensions;
+no caches or open tabs) to a private temporary directory and deletes the copy
+when it ends. Your running Chrome is not touched, and nothing from the session
+is written back. `--profile` picks another profile by name or directory;
+`--clean` starts with an empty profile instead. Sync is off in the copy.
 
 `--auto-start` starts recording before Chrome opens the URL. Closing the
 original tab or pressing Ctrl+C saves any active recording and ends the session.
@@ -580,7 +588,7 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 
 A plugin is an executable file in `~/.config/cli-helpers/clip-history/plugins` (yours, which win over shipped ones of the same name) or `$(LIBDIR)/clip-history/plugins` (shipped). `lib/cli-helpers/clip-plugins` runs them:
 
-- `PLUGIN describe` prints a JSON object: `name` and `description` (required), `types` (the entry types it fits, e.g. `["json"]`; default all), `match` (a Python regular expression the text has to contain), and `questions`, asked in order: objects of `id`, `prompt`, `default` and `choices` (a list to pick from; without it a line is typed).
+- `PLUGIN describe` prints a JSON object: `name` and `description` (required), `available` (`false` when the plugin can not run here, e.g. a command it needs is missing: it is not offered then; default `true`), `types` (the entry types it fits, e.g. `["json"]`; default all), `match` (a Python regular expression the text has to contain), and `questions`, asked in order: objects of `id`, `prompt`, `default` and `choices` (a list to pick from; without it a line is typed).
 - `PLUGIN run` gets the text of the entry on stdin, the answers in `CLIP_PLUGIN_ANSWER_<ID>` (and all of them as JSON in `CLIP_PLUGIN_ANSWERS`) and the type in `CLIP_PLUGIN_TYPE`. It writes the new text to the file `CLIP_PLUGIN_OUTPUT` and prints a JSON object: `action` (`modify`, `new` or `none`), `copy` (`true` to copy the new text), `message` (a line to show) and `terminal` (a command for a new terminal window, as a list of arguments). Another exit status than 0 fails, with what it wrote to stderr.
 
 The text and the new text go through `$XDG_RUNTIME_DIR` only, so a secret never lands on disk on the way.
@@ -591,6 +599,7 @@ The text and the new text go through `$XDG_RUNTIME_DIR` only, so a secret never 
 | `json-format` | `json` | Formats the JSON pretty or compact; changes the entry or saves a new one, and copies. |
 | `base64-decode` | text of Base64 characters | Decodes it into a new entry, and copies. |
 | `run-shell` | `shell` | Runs the command in a new terminal window, after asking. |
+| `mr-message` | the URL of a GitLab merge request or GitHub pull request, when [git-mr](https://github.com/dgrieser/dev-helpers) with `--print-message` and the commands it needs are installed | Makes the channel message of [git-mr](https://github.com/dgrieser/dev-helpers) for it (`git-mr --print-message`) into a new entry, and copies it. |
 
 ```python
 #!/usr/bin/env python3

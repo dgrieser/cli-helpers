@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""clip-history plugin: turns the URL of a merge request or pull request into
+the channel message git-mr makes for it."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+# GitLab .../-/merge_requests/<id>, GitHub .../pull/<id>, as git-mr reads them
+URL = r'\A\s*https?://[^/\s]+/\S+/(?:-/merge_requests|pull)/\d+(?:[/?#]\S*)?\s*\Z'
+# what git-mr --print-message <url> runs, of dev-helpers and besides; gh or glab
+# by the provider of the request
+COMMANDS = ['git-mr', 'git-find-repo', 'git-default', 'prompt-input', 'prompt-multiline', 'git', 'jq']
+PROVIDERS = ['gh', 'glab']
+
+
+def missing():
+    """Why the plugin can not run here, None when it can."""
+    absent = [command for command in COMMANDS if not shutil.which(command)]
+    if not any(shutil.which(command) for command in PROVIDERS):
+        absent.append(' or '.join(PROVIDERS))
+    if absent:
+        return f'missing: {", ".join(absent)}'
+    # an older git-mr has no --print-message; its help goes to stderr
+    try:
+        result = subprocess.run(['git-mr', '--help'], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=2, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'git-mr --help failed'
+    if '--print-message' not in result.stdout + result.stderr:
+        return 'git-mr has no --print-message, update dev-helpers'
+    return None
+
+
+if sys.argv[1:] == ['describe']:
+    print(json.dumps({
+        'available': missing() is None,
+        'name': 'MR/PR channel message',
+        'description': 'Make the channel message of git-mr for the request into a new entry, and copy it',
+        'match': URL,
+    }))
+    sys.exit(0)
+
+url = sys.stdin.read().strip()
+if not re.match(URL, url):
+    sys.exit('Not the URL of a merge request or pull request')
+problem = missing()
+if problem:
+    sys.exit(problem)
+# no terminal to ask on, not even /dev/tty (a session of its own): a question
+# of git-mr fails instead of waiting
+result = subprocess.run(['git-mr', '--print-message', url], stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, start_new_session=True)
+if result.returncode != 0 or not result.stdout.strip():
+    # git-mr writes its context to stderr as well, only its errors tell why
+    errors = [line for line in result.stderr.splitlines() if line.startswith('ERROR:')]
+    sys.exit(' '.join(errors) or f'git-mr failed (status {result.returncode})')
+with open(os.environ['CLIP_PLUGIN_OUTPUT'], 'w', encoding='utf-8') as handle:
+    handle.write(result.stdout.rstrip('\n'))
+print(json.dumps({'action': 'new', 'copy': True}))

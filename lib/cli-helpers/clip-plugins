@@ -17,6 +17,9 @@ one of the same file name). It is called in two ways:
                     (optional, default: all)
       match         a Python regular expression that has to be found in the
                     text of the entry (optional)
+      available     false when the plugin can not run here, e.g. a command
+                    it needs is missing: it is not offered then (optional,
+                    default: true)
       questions     what to ask before it runs, in order (optional): objects
                     of id (letters, digits, underscores), prompt, default, and
                     choices (a list of strings; without it a line is typed)
@@ -112,6 +115,8 @@ def describe(path):
         problem = 'describe printed no JSON object'
     elif not isinstance(info.get('name'), str) or not isinstance(info.get('description'), str):
         problem = 'name and description must be strings'
+    elif not isinstance(info.get('available', True), bool):
+        problem = 'available must be true or false'
     elif 'types' in info and not (isinstance(info['types'], list)
                                   and all(isinstance(t, str) for t in info['types'])):
         problem = 'types must be a list of strings'
@@ -151,7 +156,7 @@ def fitting(kind, path):
     plugins = []
     for name, executable in plugin_files().items():
         info = describe(executable)
-        if info is None:
+        if info is None or not info.get('available', True):
             continue
         if text is not None:
             if 'types' in info and kind not in info['types']:
