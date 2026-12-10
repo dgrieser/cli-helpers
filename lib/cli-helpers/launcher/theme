@@ -7,8 +7,10 @@
 # One "key = value" per line, colors as #rrggbb; a value in double quotes keeps the
 # spaces at its ends.
 
-# a Pango font description: family, then size
-font = 0xProto Nerd Font Mono 12
+# a Pango font description: family, then size. 0xProto Launcher is 0xProto Nerd
+# Font Mono with a line 1.25 times the font size instead of 1.56, which updater
+# makes with font-line-height when it installs the Nerd Fonts
+font = 0xProto Launcher 11
 
 # the prompt of bash, followed by a space; bash's escapes work (\w for the
 # directory), and a spec of color-parse in braces colors it from there on

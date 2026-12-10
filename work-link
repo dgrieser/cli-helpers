@@ -343,12 +343,12 @@ class Network:
         self.scanning = device
         device.request_scan_async(None, done)
 
-    def wifi_up(self, uuid, iface=None):
-        cmd = ["nmcli", "--wait", "12", "connection", "up", "uuid", uuid]
+    def wifi_up(self, uuid, iface=None, wait=12):
+        cmd = ["nmcli", "--wait", str(wait), "connection", "up", "uuid", uuid]
         if iface:
             cmd += ["ifname", iface]
         try:
-            return subprocess.run(cmd, capture_output=True, timeout=14).returncode == 0
+            return subprocess.run(cmd, capture_output=True, timeout=wait + 2).returncode == 0
         except subprocess.TimeoutExpired:
             return False
 
@@ -358,7 +358,8 @@ class Network:
         if not primary:
             return True  # Nothing to restart. The connection step reports the missing uplink.
         devices = primary.get_devices()
-        return self.wifi_up(primary.get_uuid(), devices[0].get_iface() if devices else None)
+        # A Wi-Fi reconnect can wait for a scan first. Allow for the 45-second DHCP timeout of NetworkManager.
+        return self.wifi_up(primary.get_uuid(), devices[0].get_iface() if devices else None, wait=45)
 
     def wifi_devices(self):
         """Count Wi-Fi devices that NetworkManager can use again (disconnected or further)."""
@@ -416,7 +417,7 @@ class Network:
                     and p.get_connection_type() == WIFI]
         if len(profiles) != 1:
             raise ValueError("Specify a unique saved Wi-Fi profile name or UUID.")
-        return self.wifi_up(profiles[0].get_uuid())
+        return self.wifi_up(profiles[0].get_uuid(), wait=45)
 
     def probe(self, url):
         try:
@@ -862,7 +863,9 @@ def main():
                 elif args.command == "reconnect" and not args.wifi:
                     report("Wi-Fi", "Reconnecting the uplink…")
                     if not network.uplink_up():
-                        raise ValueError("Uplink reactivation failed.")
+                        # NetworkManager may still finish or fall back to another profile.
+                        report("Waiting", "Uplink reactivation did not finish. Waiting for an uplink…")
+                        network.wait_until(lambda: network.snapshot(config).uplink)
                 if args.wifi:
                     report("Wi-Fi", f"Connecting to {args.wifi}…")
                     if not network.choose_wifi(args.wifi):

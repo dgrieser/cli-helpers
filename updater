@@ -2308,6 +2308,35 @@ software-100-kubectl-mw@dev@k8s@mw() {
     install_git_release "${repo}" || return $?
     completion_update kubectl-mw kubectl-mw completion bash
 }
+# 0xProto keeps a lot of space above and below its letters (a line 1.56 times the
+# font size), which VTE cannot take away; the launcher uses a copy with a line of
+# 1.25, "0xProto Launcher", made again whenever the original is newer
+nerd_fonts_launcher_copy() {
+    # rewritten by make install to $(LIBDIR)
+    local lib_dir="/usr/local/lib/cli-helpers"
+    local font_dir="${1}"
+    local -a sources=("${font_dir}"/0xProtoNerdFontMono-*.ttf)
+    local source
+    local stale=0
+    [ -e "${sources[0]}" ] || return 0
+    for source in "${sources[@]}"; do
+        [ "${source}" -nt "${font_dir}/0xProtoLauncher-${source##*-}" ] && stale=1
+    done
+    [ "${stale}" -eq 1 ] || return 0
+    if [ "${dry_run}" -eq 1 ]; then
+        echo "${APP_NAME}: would make the launcher's copy of 0xProto with a line height of 1.25" 1>&2
+        return 0
+    fi
+    if ! python3 -c 'import fontTools' 2>/dev/null; then
+        apt_upgrade python3-fonttools || return 1
+    fi
+    echo "${APP_NAME}: Making the launcher's copy of 0xProto..." 1>&2
+    verbose "${SUDO_USER} ${lib_dir}/font-line-height --family '0xProto Launcher' --line-height 1.25 --output-dir ${font_dir} ${sources[*]}"
+    ${SUDO_USER} "${lib_dir}/font-line-height" --family "0xProto Launcher" --line-height 1.25 \
+        --output-dir "${font_dir}" "${sources[@]}" > /dev/null || return 1
+    verbose "${SUDO_USER} fc-cache -f ${font_dir}"
+    ${SUDO_USER} fc-cache -f "${font_dir}"
+}
 software-110-nerd-fonts@base@gui() {
     needs packages curl || return $(( $? == 3 ? 0 : 1 ))
     require_cmd curl tar fc-cache || return 1
@@ -2334,7 +2363,8 @@ software-110-nerd-fonts@base@gui() {
     [ -z "${installed_version}" ] && installed_version="<unknown>"
     if [ "${version}" = "${installed_version}" ]; then
         echo "${APP_NAME}: Nerd Fonts ${installed_version} is up to date" 1>&2
-        return 0
+        nerd_fonts_launcher_copy "${font_dir}"
+        return
     fi
 
     if [ "${dry_run}" -eq 1 ]; then
@@ -2354,6 +2384,7 @@ software-110-nerd-fonts@base@gui() {
     verbose "${SUDO_USER} fc-cache -f ${font_dir}"
     ${SUDO_USER} fc-cache -f "${font_dir}" || return 1
     echo "${version}" | ${SUDO_USER} tee "${version_file}" > /dev/null
+    nerd_fonts_launcher_copy "${font_dir}"
 }
 software-120-nickpit@dev@agents() {
     install_git_release "https://github.com/dgrieser/nickpit" || return $?

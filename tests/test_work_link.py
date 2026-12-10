@@ -398,7 +398,7 @@ class NetworkAdapterTest(unittest.TestCase):
             self.assertEqual(work_link.main(), 130)
             network.return_value.wait.assert_called_once_with(4)
 
-    def run_main(self, *argv, used=0):
+    def run_main(self, *argv, used=0, uplink_up=True):
         with (patch.object(sys, "argv", ["work-link", *argv]),
               patch.object(work_link.Config, "load"),
               patch.object(work_link.AuthBudget, "lock"),
@@ -407,7 +407,7 @@ class NetworkAdapterTest(unittest.TestCase):
               patch.object(work_link, "Network") as network,
               redirect_stdout(StringIO())):
             network.return_value.vpn_down.return_value = True
-            network.return_value.uplink_up.return_value = True
+            network.return_value.uplink_up.return_value = uplink_up
             network.return_value.reload_driver.return_value = ["iwlwifi"], 1
             keeper.return_value.step.return_value = True
             return work_link.main(), network.return_value, keeper.return_value
@@ -418,6 +418,12 @@ class NetworkAdapterTest(unittest.TestCase):
         network.vpn_down.assert_called_once()
         network.uplink_up.assert_called_once()
         network.reload_driver.assert_not_called()
+        keeper.step.assert_called_once_with(ask=False)
+
+    def test_reconnect_continues_when_uplink_reactivation_is_slow(self):
+        code, network, keeper = self.run_main("reconnect", uplink_up=False)
+        self.assertEqual(code, 0)
+        network.wait_until.assert_called_once()
         keeper.step.assert_called_once_with(ask=False)
 
     def test_reconnect_with_wifi_switches_instead_of_restarting_uplink(self):

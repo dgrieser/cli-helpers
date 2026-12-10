@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Write a copy of a font with a smaller (or larger) line height, under a family name of its own.
+
+A terminal makes every row as high as the font's ascent plus descent, and some fonts
+(0xProto: 1.56 times the font size) keep a lot of space above and below the
+letters, which VTE cannot take away: its cell height scale starts at 1.0. The copy
+gets new vertical metrics (hhea, OS/2 typo and win) for the line height asked for,
+with the glyphs of Latin-1 centered in it, and a new family name, so it installs
+next to the original.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+try:
+    from fontTools.ttLib import TTFont
+except ImportError as exc:
+    print(f"ERROR: python3-fonttools is required to change a font's line height: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
+# the glyphs that have to fit in the line: printable ASCII and Latin-1 (accents on
+# capitals reach highest)
+CHARACTERS = [*range(0x21, 0x7F), *range(0xA1, 0x100)]
+
+
+def glyph_extent(font):
+    """The lowest and highest point of the glyphs of CHARACTERS, in font units."""
+    cmap = font.getBestCmap()
+    low, high = 0, 0
+    if "glyf" in font:
+        glyf = font["glyf"]
+        for code in CHARACTERS:
+            name = cmap.get(code)
+            if name is None:
+                continue
+            glyph = glyf[name]
+            if glyph.numberOfContours == 0:
+                continue
+            glyph.recalcBounds(glyf)
+            low, high = min(low, glyph.yMin), max(high, glyph.yMax)
+    else:
+        from fontTools.pens.boundsPen import BoundsPen
+        glyph_set = font.getGlyphSet()
+        for code in CHARACTERS:
+            name = cmap.get(code)
+            if name is None:
+                continue
+            pen = BoundsPen(glyph_set)
+            glyph_set[name].draw(pen)
+            if pen.bounds:
+                low, high = min(low, pen.bounds[1]), max(high, pen.bounds[3])
+    return low, high
+
+
+def rename(font, family):
+    """Give the font the family name, keep its style (Regular, Bold Italic)."""
+    names = font["name"]
+    style = names.getDebugName(17) or names.getDebugName(2) or "Regular"
+    postscript = f"{family}-{style}".replace(" ", "")
+    for record in list(names.names):
+        if record.nameID in (16, 17, 21, 22, 25):
+            names.removeNames(nameID=record.nameID)
+    for name_id, value in ((1, family), (2, style), (3, f"{family} {style}"), (4, f"{family} {style}"),
+                           (6, postscript)):
+        names.setName(value, name_id, 3, 1, 0x409)
+        if names.getName(name_id, 1, 0, 0) is not None:
+            names.setName(value, name_id, 1, 0, 0)
+    return style
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("fonts", nargs="+", type=Path, metavar="FONT", help="a TrueType or OpenType font file")
+    parser.add_argument("--family", required=True, help='the family name of the copies, e.g. "0xProto Launcher"')
+    parser.add_argument("--line-height", type=float, required=True,
+                        help="ascent plus descent, as a multiple of the font size, e.g. 1.25")
+    parser.add_argument("--output-dir", type=Path, required=True, help="the folder the copies go to")
+    args = parser.parse_args()
+    if not 0.5 <= args.line_height <= 3:
+        parser.error("--line-height must be between 0.5 and 3")
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    status = 0
+    for path in args.fonts:
+        try:
+            font = TTFont(path)
+        except Exception as exc:  # fontTools raises many types on a broken file
+            print(f"ERROR: {path}: not a font: {exc}", file=sys.stderr)
+            status = 1
+            continue
+        units = font["head"].unitsPerEm
+        line = round(args.line_height * units)
+        low, high = glyph_extent(font)
+        # the space left over goes half above and half below the glyphs
+        spare = line - (high - low)
+        if spare < 0:
+            print(f"WARNING: {path}: glyphs reach beyond a line height of {args.line_height}, "
+                  f"they need {(high - low) / units:.2f}", file=sys.stderr)
+        descent = -low + spare // 2
+        ascent = line - descent
+
+        hhea, os2 = font["hhea"], font["OS/2"]
+        hhea.ascent, hhea.descent, hhea.lineGap = ascent, -descent, 0
+        os2.sTypoAscender, os2.sTypoDescender, os2.sTypoLineGap = ascent, -descent, 0
+        os2.usWinAscent, os2.usWinDescent = max(ascent, 0), max(descent, 0)
+        # renderers take the typo metrics, not the win metrics, with this bit
+        if os2.version >= 4:
+            os2.fsSelection |= 1 << 7
+
+        style = rename(font, args.family)
+        target = args.output_dir / f"{args.family.replace(' ', '')}-{style.replace(' ', '')}{path.suffix}"
+        font.save(target)
+        print(target)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
