@@ -8,20 +8,21 @@
 # spaces at its ends.
 
 # a Pango font description: family, then size
-font = Agave Nerd Font Mono 13
+font = 0xProto Nerd Font Mono 12
 
 # the prompt of bash, followed by a space; bash's escapes work (\w for the
 # directory), and a spec of color-parse in braces colors it from there on
 # ({fg=green:bold}\w {end}❯); a space in front, as the text has no padding left
-prompt = " ❯"
+prompt = " {fg=magenta:bold}❯"
 
-# the colors are Material's, as Ptyxis ships them
-foreground = #c3c7d1
-background = #1e282c
+# the colors are Material's, as Ptyxis ships them, with white text on an indigo
+# background that sets the launcher apart from the terminal's other windows
+foreground = #ffffff
+background = #282259
 
-# the cursor, and the text under it
-cursor = #657b83
-cursor-text = #1e282c
+# the cursor, violet to go with the background, and the text under it
+cursor = #b388ff
+cursor-text = #282259
 
 # of the background: 1 is opaque, 0.9 lets 10 % of the desktop through
 opacity = 1

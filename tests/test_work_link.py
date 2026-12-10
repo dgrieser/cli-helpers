@@ -398,6 +398,123 @@ class NetworkAdapterTest(unittest.TestCase):
             self.assertEqual(work_link.main(), 130)
             network.return_value.wait.assert_called_once_with(4)
 
+    def run_main(self, *argv, used=0):
+        with (patch.object(sys, "argv", ["work-link", *argv]),
+              patch.object(work_link.Config, "load"),
+              patch.object(work_link.AuthBudget, "lock"),
+              patch.object(work_link.AuthBudget, "used", return_value=used),
+              patch.object(work_link, "Keeper") as keeper,
+              patch.object(work_link, "Network") as network,
+              redirect_stdout(StringIO())):
+            network.return_value.vpn_down.return_value = True
+            network.return_value.uplink_up.return_value = True
+            network.return_value.reload_driver.return_value = ["iwlwifi"], 1
+            keeper.return_value.step.return_value = True
+            return work_link.main(), network.return_value, keeper.return_value
+
+    def test_reconnect_restarts_vpn_and_uplink_then_connects(self):
+        code, network, keeper = self.run_main("reconnect")
+        self.assertEqual(code, 0)
+        network.vpn_down.assert_called_once()
+        network.uplink_up.assert_called_once()
+        network.reload_driver.assert_not_called()
+        keeper.step.assert_called_once_with(ask=False)
+
+    def test_reconnect_with_wifi_switches_instead_of_restarting_uplink(self):
+        code, network, keeper = self.run_main("reconnect", "--wifi", "Home", "--ask")
+        self.assertEqual(code, 0)
+        network.uplink_up.assert_not_called()
+        network.choose_wifi.assert_called_once_with("Home")
+        keeper.step.assert_called_once_with(ask=True)
+
+    def test_reconnect_keeps_link_when_attempts_are_exhausted(self):
+        code, network, keeper = self.run_main("reconnect", used=work_link.AUTH_LIMIT)
+        self.assertEqual(code, 1)
+        network.vpn_down.assert_not_called()
+        network.uplink_up.assert_not_called()
+        keeper.blocked.assert_called_once()
+        keeper.step.assert_not_called()
+
+    def test_reload_driver_waits_for_wifi_and_uplink_then_connects(self):
+        code, network, keeper = self.run_main("reload-driver")
+        self.assertEqual(code, 0)
+        network.vpn_down.assert_called_once()
+        network.reload_driver.assert_called_once()
+        network.uplink_up.assert_not_called()
+        keeper.step.assert_called_once_with(ask=False)
+        ready = network.wait_until.call_args.args[0]
+        network.snapshot.return_value = work_link.Snapshot(uplink="/ethernet")
+        network.wifi_devices.return_value = 0
+        self.assertFalse(ready(), "An Ethernet uplink must not end the wait for Wi-Fi.")
+        network.wifi_devices.return_value = 1
+        self.assertTrue(ready())
+        network.snapshot.return_value = work_link.Snapshot()
+        self.assertFalse(ready())
+
+    def test_reload_driver_with_wifi_waits_only_for_the_device(self):
+        code, network, keeper = self.run_main("reload-driver", "--wifi", "Home")
+        self.assertEqual(code, 0)
+        ready = network.wait_until.call_args.args[0]
+        network.snapshot.return_value = work_link.Snapshot()
+        network.wifi_devices.return_value = 0
+        self.assertFalse(ready())
+        network.wifi_devices.return_value = 1
+        self.assertTrue(ready())
+        network.choose_wifi.assert_called_once_with("Home")
+
+    def reload_iwlwifi(self, *codes):
+        """Run reload_driver on a fake iwlwifi with holder iwlmvm. Returns the result and the commands."""
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp, "module", "iwlwifi")
+            (module / "holders" / "iwlmvm").mkdir(parents=True)
+            link = Path(tmp, "net", "wlan0", "device", "driver")
+            link.mkdir(parents=True)
+            (link / "module").symlink_to(module)
+            device = Mock()
+            device.get_device_type.return_value = work_link.NM.DeviceType.WIFI
+            device.get_iface.return_value = "wlan0"
+            network = work_link.Network()
+            real_path = work_link.Path
+            with (patch.object(network, "client") as client,
+                  patch.object(work_link, "Path", side_effect=lambda first, *rest: real_path(
+                      tmp + "/net" if first == "/sys/class/net" else first, *rest)),
+                  patch.object(work_link.subprocess, "run") as run):
+                client.return_value.get_devices.return_value = [device]
+                run.side_effect = [code if isinstance(code, BaseException)
+                                   else work_link.subprocess.CompletedProcess([], code) for code in codes]
+                try:
+                    result = network.reload_driver()
+                except (ValueError, KeyboardInterrupt) as error:
+                    result = error
+            return result, [call.args[0] for call in run.call_args_list]
+
+    def test_reload_driver_unloads_holders_first_and_loads_them_back(self):
+        result, commands = self.reload_iwlwifi(0, 0)
+        self.assertEqual(result, (["iwlwifi", "iwlmvm"], 1))
+        self.assertEqual(commands, [["sudo", "modprobe", "--remove", "--", "iwlmvm", "iwlwifi"],
+                                    ["sudo", "modprobe", "--all", "--", "iwlwifi", "iwlmvm"]])
+
+    def test_reload_driver_loads_modules_back_after_a_partial_unload(self):
+        result, commands = self.reload_iwlwifi(1, 0)
+        self.assertIsInstance(result, ValueError)
+        self.assertIn("Loaded them again", str(result))
+        self.assertEqual(commands[1], ["sudo", "modprobe", "--all", "--", "iwlwifi", "iwlmvm"])
+
+    def test_reload_driver_loads_modules_back_after_an_interrupted_unload(self):
+        result, commands = self.reload_iwlwifi(KeyboardInterrupt(), 0)
+        self.assertIsInstance(result, KeyboardInterrupt)
+        self.assertEqual(commands[1], ["sudo", "modprobe", "--all", "--", "iwlwifi", "iwlmvm"])
+
+    def test_bash_completion_offers_commands_then_their_options(self):
+        self.assertIn("reload-driver", work_link.completion("work-link", "re"))
+        self.assertEqual(work_link.completion("reconnect", "reconnect", ""), ["-h", "--help", "--wifi", "--ask"])
+        self.assertEqual(work_link.completion("status", "status", "-"), ["-h", "--help", "-f", "--follow", "-q", "--quiet"])
+        self.assertEqual(work_link.completion("--wifi", "connect", "--wifi", ""), [])
+        with (patch.object(sys, "argv", ["work-link", "--bash-completion"]),
+              redirect_stdout(StringIO()) as stdout):
+            self.assertEqual(work_link.main(), 0)
+        self.assertIn("connect", stdout.getvalue().split())
+
     def test_status_follow_streams_unit_journal(self):
         for flag in ("-f", "--follow"):
             with (self.subTest(flag=flag),

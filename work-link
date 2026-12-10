@@ -35,6 +35,8 @@ UPGRADE_SIGNAL = 50
 OPENVPN = "org.freedesktop.NetworkManager.openvpn"
 VPN_PLUGIN = "org.freedesktop.NetworkManager.VPN.Plugin"
 WIFI = "802-11-wireless"
+DIALLING = ("connect", "reconnect", "reload-driver")
+COMMANDS = (*DIALLING, "watch", "status", "reset-auth")
 
 
 def user_path(variable, default):
@@ -349,6 +351,65 @@ class Network:
             return subprocess.run(cmd, capture_output=True, timeout=14).returncode == 0
         except subprocess.TimeoutExpired:
             return False
+
+    def uplink_up(self):
+        """Reactivate the profile of the current uplink on its device."""
+        primary = self.uplink(self.client())
+        if not primary:
+            return True  # Nothing to restart. The connection step reports the missing uplink.
+        devices = primary.get_devices()
+        return self.wifi_up(primary.get_uuid(), devices[0].get_iface() if devices else None)
+
+    def wifi_devices(self):
+        """Count Wi-Fi devices that NetworkManager can use again (disconnected or further)."""
+        return sum(1 for device in self.client().get_devices()
+                   if device.get_device_type() == NM.DeviceType.WIFI
+                   and device.get_state() >= NM.DeviceState.DISCONNECTED)
+
+    def wait_until(self, ready, seconds=30):
+        """Give NetworkManager time to recover. The connection step handles a timeout."""
+        deadline = time.monotonic() + seconds
+        while not ready():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self.wait(min(remaining, 12))
+        return True
+
+    def reload_driver(self):
+        """Unload and load the kernel modules of all Wi-Fi devices, as root through sudo.
+
+        Returns the reloaded modules and the number of Wi-Fi devices they drive.
+        """
+        unload, adapters = [], 0
+        for device in self.client().get_devices():
+            if device.get_device_type() != NM.DeviceType.WIFI:
+                continue
+            try:
+                module = Path("/sys/class/net", device.get_iface(), "device/driver/module").resolve(strict=True)
+                # Modules using the driver (iwlmvm on iwlwifi) must go first.
+                holders = sorted(path.name for path in (module / "holders").iterdir())
+            except OSError:
+                continue
+            adapters += 1
+            for name in (*holders, module.name):
+                if name not in unload:
+                    unload.append(name)
+        if not unload:
+            raise ValueError("No kernel module found for a Wi-Fi device.")
+        # Load every module again even after a partial or interrupted unload, so no adapter is
+        # left without its driver. Loading a module that is still loaded changes nothing.
+        load = unload[::-1]
+        unloaded = False
+        try:
+            unloaded = subprocess.run(["sudo", "modprobe", "--remove", "--", *unload]).returncode == 0
+        finally:
+            loaded = subprocess.run(["sudo", "modprobe", "--all", "--", *load]).returncode == 0
+        if not loaded:
+            raise ValueError(f"Could not load {', '.join(load)}. Wi-Fi stays unavailable until they load.")
+        if not unloaded:
+            raise ValueError(f"Could not unload {', '.join(unload)}. Loaded them again.")
+        return load, adapters
 
     def choose_wifi(self, name):
         profiles = [p for p in self.client().get_connections() if matches(p, name)
@@ -727,18 +788,34 @@ class Keeper:
         return self.unavailable()
 
 
+def completion(prev, *words):
+    """Completion candidates for bash: the previous word, then all words after the command name."""
+    if prev == "--wifi":
+        return []  # Profile names often contain spaces, which bash word lists cannot carry.
+    command = next((word for word in words[:-1] if word in COMMANDS), None)
+    options = ["-h", "--help"]
+    if command is None or command in DIALLING:
+        options += ["--wifi", "--ask"]
+    if command is None or command == "status":
+        options += ["-f", "--follow", "-q", "--quiet"]
+    return options + ([] if command else list(COMMANDS))
+
+
 def main():
+    if sys.argv[1:2] == ["--bash-completion"]:
+        print(" ".join(completion(*sys.argv[2:] or [""])))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="connect",
-                        choices=("connect", "watch", "status", "reset-auth"))
+                        choices=COMMANDS)
     parser.add_argument("--wifi", metavar="PROFILE", help="switch to a saved Wi-Fi profile before connecting")
     parser.add_argument("--ask", action="store_true", help="prompt for VPN password and one-time code")
     status_mode = parser.add_mutually_exclusive_group()
     status_mode.add_argument("-f", "--follow", action="store_true", help="follow the background service log with status")
     status_mode.add_argument("-q", "--quiet", action="store_true", help="report status via exit code only")
     args = parser.parse_args()
-    if args.command != "connect" and (args.wifi or args.ask):
-        parser.error("--wifi and --ask require connect")
+    if args.command not in DIALLING and (args.wifi or args.ask):
+        parser.error("--wifi and --ask require connect, reconnect or reload-driver")
     if args.command != "status" and (args.follow or args.quiet):
         parser.error("--follow and --quiet require status")
 
@@ -766,8 +843,26 @@ def main():
                    f"Internal HTTPS {'reachable' if healthy else 'unavailable'}.")
             return 0 if healthy else 1
         keeper = Keeper(config, network, budget, report, background=args.command == "watch")
-        if args.command == "connect":
+        if args.command in DIALLING:
             with budget.lock():
+                if args.command == "reconnect" and budget.used() >= AUTH_LIMIT:
+                    keeper.blocked()  # Keep the current link: a new VPN attempt is not allowed.
+                    return 1
+                if args.command != "connect":
+                    report("VPN", "Disconnecting…")
+                    if not network.vpn_down(config.vpn_profile):
+                        raise ValueError("VPN deactivation failed.")
+                if args.command == "reload-driver":
+                    report("Wi-Fi", "Reloading the Wi-Fi driver…")
+                    modules, adapters = network.reload_driver()
+                    report("Wi-Fi", f"Reloaded {', '.join(modules)}. Waiting for Wi-Fi…")
+                    # An Ethernet uplink is no sign that the Wi-Fi devices are back.
+                    network.wait_until(lambda: network.wifi_devices() >= adapters
+                                       and (args.wifi or network.snapshot(config).uplink))
+                elif args.command == "reconnect" and not args.wifi:
+                    report("Wi-Fi", "Reconnecting the uplink…")
+                    if not network.uplink_up():
+                        raise ValueError("Uplink reactivation failed.")
                 if args.wifi:
                     report("Wi-Fi", f"Connecting to {args.wifi}…")
                     if not network.choose_wifi(args.wifi):
