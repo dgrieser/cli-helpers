@@ -10,6 +10,7 @@ from pathlib import Path
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,13 @@ ROOT = Path(__file__).resolve().parent
 OVERLAY = "browser-audio-record.js"
 WORLD = "browser-audio-record"
 BINDING = "browserAudioControl"
+# Caches and open tabs are left out of the profile copy.
+SKIPPED = {
+    "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "GrShaderCache", "ShaderCache", "CacheStorage", "ScriptCache", "Shared Dictionary",
+    "Sessions", "Current Session", "Current Tabs", "Last Session", "Last Tabs",
+    "LOCK", "SingletonCookie", "SingletonLock", "SingletonSocket",
+}
 
 
 def ask(question):
@@ -68,6 +76,96 @@ def audio_sink(name):
         yield process
     finally:
         stop_process(process)
+
+
+def chrome_profile(name):
+    """Return the Chrome user data directory and the profile directory to copy."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    root = Path(os.environ.get("CHROME_CONFIG_HOME") or config) / "google-chrome"
+    try:
+        profiles = json.loads((root / "Local State").read_text())["profile"]
+    except (OSError, ValueError, KeyError):
+        raise RuntimeError(f"No Chrome profile found in {root}.") from None
+    if name is None:
+        name = profiles.get("last_used") or "Default"
+    else:
+        names = {info.get("name"): directory
+                 for directory, info in profiles.get("info_cache", {}).items()}
+        name = names.get(name, name)
+    if Path(name).name != name or name in ("", ".", ".."):
+        raise RuntimeError(f"Chrome profile must be a name or a directory in {root}: {name}")
+    if not (root / name / "Preferences").is_file():
+        raise RuntimeError(f"Chrome profile not found: {name}")
+    return root, name
+
+
+def copy_profile(root, name, destination):
+    """Copy a Chrome profile so the recorder reuses its logins.
+
+    Chrome refuses remote debugging on its default user data directory and
+    allows one browser per directory, so the recorder works on a copy.
+    """
+    snapshots = []
+
+    def copy(source, target):
+        try:
+            if snapshot(source, target):
+                snapshots.append(Path(target))
+            else:
+                shutil.copy2(source, target)
+        except FileNotFoundError:
+            pass  # Chrome removed the file while we copied it.
+
+    shutil.copy2(root / "Local State", destination / "Local State")
+    try:
+        shutil.copytree(root / name, destination / name, symlinks=True,
+                        ignore=lambda _directory, names: SKIPPED.intersection(names),
+                        copy_function=copy)
+    except shutil.Error as error:
+        print(f"browser-audio-record: some profile files were not copied: {error}",
+              file=sys.stderr)
+    # A copied journal would roll back or replay changes the snapshot already holds.
+    for database in snapshots:
+        for suffix in ("-journal", "-wal", "-shm"):
+            database.with_name(database.name + suffix).unlink(missing_ok=True)
+    # A profile copied from a running Chrome looks crashed: skip the restore prompt.
+    preferences = destination / name / "Preferences"
+    try:
+        settings = json.loads(preferences.read_text())
+        settings.setdefault("profile", {}).update(exit_type="Normal", exited_cleanly=True)
+        preferences.write_text(json.dumps(settings))
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def snapshot(source, target):
+    """Copy a SQLite database consistently; False if it is not one or is locked.
+
+    Chrome keeps most of its databases locked: those are copied file by file,
+    together with their journals.
+    """
+    with open(source, "rb") as file:
+        if file.read(16) != b"SQLite format 3\0":
+            return False
+    try:
+        database = sqlite3.connect(f"{Path(source).as_uri()}?mode=ro", uri=True,
+                                   timeout=0.1, isolation_level=None)
+    except sqlite3.Error:
+        return False
+    try:
+        # Hold a read lock first, so the backup cannot wait on Chrome's writes.
+        database.execute("BEGIN")
+        database.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        with sqlite3.connect(target) as copy:
+            database.backup(copy)
+        copy.close()
+        shutil.copystat(source, target)
+        return True
+    except sqlite3.Error:
+        Path(target).unlink(missing_ok=True)
+        return False
+    finally:
+        database.close()
 
 
 class Recording:
@@ -205,7 +303,7 @@ class DevTools:
 
 
 @contextmanager
-def chrome_session(chrome, profile, sink):
+def chrome_session(chrome, profile, sink, profile_directory=None):
     # Chrome expects its read pipe on FD 3 and its write pipe on FD 4.
     with debugging_pipes() as (reader, writer, child_read, child_write), tempfile.TemporaryFile() as log:
         process = subprocess.Popen(
@@ -217,6 +315,8 @@ def chrome_session(chrome, profile, sink):
              'exec "$@"',
              "chrome", str(child_read.fileno()), str(child_write.fileno()), chrome,
              f"--user-data-dir={profile}", "--remote-debugging-pipe",
+             *([f"--profile-directory={profile_directory}", "--disable-sync"]
+               if profile_directory else []),
              "--no-first-run", "--no-default-browser-check", "--new-window", "about:blank"],
             pass_fds=(child_read.fileno(), child_write.fileno()),
             env={**os.environ, "PULSE_SINK": sink},
@@ -298,6 +398,12 @@ def main():
     parser.add_argument("-n", "--name", help="output path or MP3 basename (prompted if omitted)")
     parser.add_argument("-a", "--auto-start", action="store_true",
                         help="start recording before opening the URL")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("-p", "--profile", metavar="NAME",
+                          help="Chrome profile to copy logins from, by name or directory "
+                               "(default: the last used profile)")
+    profiles.add_argument("-c", "--clean", action="store_true",
+                          help="use an empty Chrome profile instead of a copy of yours")
     args = parser.parse_args()
     url = args.url if args.url is not None else ask("URL to open:")
     if not url and args.url is None:
@@ -328,10 +434,16 @@ def main():
     if not overlay.is_file():
         overlay = Path("/usr/local/lib/cli-helpers") / OVERLAY
     script = overlay.read_text()
+    source = None if args.clean else chrome_profile(args.profile)
     with tempfile.TemporaryDirectory(prefix="browser-audio-") as profile:
+        profile_directory = None
+        if source is not None:
+            copy_profile(*source, Path(profile))
+            profile_directory = source[1]
         sink = Path(profile).name
         recording = Recording(output, f"{sink}.monitor")
-        with audio_sink(sink) as sink_process, chrome_session(chrome, profile, sink) as devtools:
+        with (audio_sink(sink) as sink_process,
+              chrome_session(chrome, profile, sink, profile_directory) as devtools):
             devtools.prepare_page(script)
             try:
                 if args.auto_start:
