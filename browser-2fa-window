@@ -31,6 +31,11 @@ The window closes by itself once its title reports a finished login (for
 example the "Authenticated" page of kubelogin). It stays open for as long as
 the title does not match; there is no timeout.
 
+There is only one window per URL: when a window opened earlier for the same
+URL is still there, it is closed and replaced by the new one, so repeated
+logins (for example kubelogin retried while nobody is at the computer) do
+not pile up windows, and the window that is left belongs to the latest login.
+
 Options:
   -s, --size WIDTHxHEIGHT  Window size (default ${DEFAULT_SIZE})
   -p, --position POSITION  Window position as X,Y, or one of 'center',
@@ -121,22 +126,52 @@ close_window() {
     fi
 }
 
-# Polls the window title until it reports a finished login, then closes the
-# window. Ends without closing anything when the window goes away first.
-close_when_authenticated() {
-    local id="${1}" pattern="${2}" title
+# Remembers which window was opened for a URL, so the next call for the same
+# URL replaces it instead of adding one more window.
+url_state_file() {
+    echo "${STATE_DIR}/$(printf '%s' "${1}" | sha256sum | cut -d ' ' -f 1)"
+}
+
+# Forgets the window of a URL, unless the URL has a newer window by now.
+forget_window() {
+    local state_file="${1}" id="${2}"
+
+    (
+        flock -w 10 9 || exit 0
+        [ "$(cat "${state_file}" 2>/dev/null)" = "${id}" ] && rm -f "${state_file}"
+    ) 9>"${STATE_DIR}/lock"
+}
+
+# Closes the window opened earlier for the same URL, if it is still there.
+close_previous_window() {
+    local state_file="${1}" id
+
+    id="$(cat "${state_file}" 2>/dev/null)"
+    [ -z "${id}" ] && return 0
+    if window_title "${id}" >/dev/null 2>&1; then
+        close_window "${id}" || \
+            warning "Could not close the previous window ${id} of this URL"
+    fi
+    rm -f "${state_file}"
+}
+
+# Waits until the window is gone. With a close pattern, polls the window title
+# until it reports a finished login, then closes the window.
+watch_window() {
+    local id="${1}" pattern="${2}" state_file="${3}" title
 
     shopt -s nocasematch
     while title="$(window_title "${id}")"; do
-        if [[ "${title}" =~ ${pattern} ]]; then
+        if [ -n "${pattern}" ] && [[ "${title}" =~ ${pattern} ]]; then
             # Leave the success page visible for a moment.
             sleep 1
             close_window "${id}" || \
                 warning "Could not close the window. The window bridge extension needs a GNOME Shell restart to pick up close."
-            return
+            break
         fi
         sleep 0.5
     done
+    forget_window "${state_file}" "${id}"
 }
 
 new_browser_window() {
@@ -265,6 +300,8 @@ monitor_geometry() {
     echo "${geometry}"
 }
 
+STATE_DIR="${XDG_RUNTIME_DIR:-${HOME}/.cache}/${APP_NAME}"
+
 DEFAULT_BROWSER="${CLI_HELPERS_2FA_BROWSER:-google-chrome}"
 DEFAULT_SIZE="${CLI_HELPERS_2FA_SIZE:-520x780}"
 DEFAULT_POSITION="${CLI_HELPERS_2FA_POSITION:-center}"
@@ -379,6 +416,7 @@ if [[ ! "${timeout}" =~ ^[0-9]+$ ]]; then
 fi
 
 command -v "${browser}" >/dev/null 2>&1 || fail "Browser command not found: ${browser}"
+cli_helpers_require_command flock util-linux || exit 1
 if cli_helpers_is_wayland; then
     cli_helpers_require_command gdbus gdbus || exit 1
 else
@@ -415,6 +453,20 @@ if [ "${show_label}" -eq 1 ] && [ -z "${label}" ] && cli_helpers_is_wayland; the
     label="$(login_domain "${url}")"
 fi
 
+mkdir -p "${STATE_DIR}" && chmod 700 "${STATE_DIR}" || \
+    fail "Could not create the state directory: ${STATE_DIR}"
+state_file="$(url_state_file "${url}")"
+
+# One call at a time from here until the new window is found and recorded:
+# this keeps a second call for the same URL from opening another window, and
+# keeps parallel calls from taking each other's new window for their own.
+# Everything started in the background gets the lock closed (9>&-), or it
+# would hold it for as long as it runs.
+exec 9>"${STATE_DIR}/lock"
+flock -w "$((timeout + 10))" 9 || fail "Another ${APP_NAME} did not finish in time"
+
+close_previous_window "${state_file}"
+
 known_windows="$(window_ids | tr '\n' ' ')"
 
 # --app gives a window without tab strip and address bar. The geometry flags are
@@ -423,7 +475,7 @@ browser_options=(--app="${url}" --window-size="${width},${height}")
 if [ -n "${x}" ] && [ -n "${y}" ]; then
     browser_options+=(--window-position="${x},${y}")
 fi
-"${browser}" "${browser_options[@]}" >/dev/null 2>&1 &
+"${browser}" "${browser_options[@]}" >/dev/null 2>&1 9>&- &
 
 window_id=""
 deadline=$((SECONDS + timeout))
@@ -436,6 +488,10 @@ done
 if [ -z "${window_id}" ]; then
     fail "No browser window appeared within ${timeout} seconds"
 fi
+
+echo "${window_id}" > "${state_file}"
+flock -u 9
+exec 9>&-
 
 if cli_helpers_is_wayland; then
     if [ -n "${x}" ] && [ -n "${y}" ]; then
@@ -463,11 +519,10 @@ else
     wmctrl -i -a "${window_id}" >/dev/null 2>&1
 fi
 
-if [ "${close}" -eq 1 ]; then
-    # Detach the watcher, so callers do not wait for the login to finish.
-    close_when_authenticated "${window_id}" "${close_pattern}" </dev/null >/dev/null 2>&1 &
-    disown
-fi
+[ "${close}" -eq 1 ] || close_pattern=""
+# Detach the watcher, so callers do not wait for the login to finish.
+watch_window "${window_id}" "${close_pattern}" "${state_file}" </dev/null >/dev/null 2>&1 &
+disown
 
 [ "${quiet}" -eq 0 ] && echo "${window_id}"
 exit 0
