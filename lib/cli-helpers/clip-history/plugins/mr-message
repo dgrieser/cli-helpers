@@ -54,8 +54,10 @@ if problem:
 result = subprocess.run(['git-mr', '--print-message', url], stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, start_new_session=True)
 if result.returncode != 0 or not result.stdout.strip():
-    # git-mr writes its context to stderr as well, only its errors tell why
-    errors = [line for line in result.stderr.splitlines() if line.startswith('ERROR:')]
+    # git-mr writes its context to stderr as well, only its errors tell why;
+    # git-find-repo colors its own
+    errors = [line for line in re.sub(r'\x1b\[[0-9;]*m', '', result.stderr).splitlines()
+              if line.startswith('ERROR:')]
     sys.exit(' '.join(errors) or f'git-mr failed (status {result.returncode})')
 with open(os.environ['CLIP_PLUGIN_OUTPUT'], 'w', encoding='utf-8') as handle:
     handle.write(result.stdout.rstrip('\n'))
