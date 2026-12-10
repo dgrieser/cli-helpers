@@ -39,7 +39,7 @@ EXTENSION_UUIDS := cli-helpers-window-bridge@dgrieser.de cli-helpers-overview-ti
 EXTENSION_ZIPDIR ?= /tmp
 SHAREDDIR := lib/cli-helpers
 SHARED := lib-desktop lib-clipboard gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config pip-packages chrome-profile browser-audio-record.js \
-	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview
+	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview clip-plugins
 # the app definitions of app-shortcut, one YAML file per app
 APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
 # the data folders: the Ptyxis and Terminator files of launcher-terminal, the glow
@@ -137,7 +137,8 @@ install: check-dirs
 		install -m 0644 "$(SHAREDDIR)/app-shortcuts/$$app" "$(DESTDIR)$(LIBDIR)/app-shortcuts/$$app"; \
 	done
 	$(CONFIGFILES) | while IFS= read -r file; do \
-		install -D -m 0644 "$(SHAREDDIR)/$$file" "$(DESTDIR)$(LIBDIR)/$$file"; \
+		mode=0644; [ ! -x "$(SHAREDDIR)/$$file" ] || mode=0755; \
+		install -D -m "$$mode" "$(SHAREDDIR)/$$file" "$(DESTDIR)$(LIBDIR)/$$file"; \
 	done
 	for module in $(MODULES); do \
 		install -m 0644 "$$module" "$(DESTDIR)$(PYTHONDIR)/$$module.py"; \

@@ -552,7 +552,7 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 
 | Command / Flag | Description |
 |---|---|
-| `select [QUERY]` | Pick an entry and copy it into the clipboard and the primary selection (the default command). The picker is [fzf-with-header](#fzf-with-header), like the other pickers of cli-helpers: the newest entry at the bottom next to the query, a header row (age, size, type, text) in the terminal's faded color (palette color 8, so a colored background like the launcher's keeps it readable), no marker and no gutter in front of the rows, secrets as `******` (their text lies 1000 columns to the right of the stars, where the list neither scrolls nor wraps, so typing still finds them), the selection over the whole row, the keys listed at the top (`enter` copy, `alt-enter` print, `ctrl-d` delete, `ctrl-z` undo delete, `ctrl-s` show secret, `esc` exit; `ctrl-z` brings back the entries `ctrl-d` removed, the last one first, at their old place, for as long as the picker runs: they wait in `$XDG_RUNTIME_DIR`, so a secret never lands on disk), and the preview on the right (60 % of the width), with the whole text rendered by its type (`ctrl-p` hides it, `ctrl-g` gives it more room); it is rendered in Python with `rich` (`python3-rich`, through `$(LIBDIR)/clip-preview`): Markdown with headings on the left the way `glow` shows them, code highlighted by `pygments` on the background of the terminal, JSON pretty-printed, CSV and TSV as a table, with no margins or padding, so the text starts at the edge of the preview. Without `rich`, `glow` (with its dark style without margins, `$(LIBDIR)/clip-history/glow-preview.json`, unless `GLOW_STYLE` names another), `jq` and `column` render it. |
+| `select [QUERY]` | Pick an entry and copy it into the clipboard and the primary selection (the default command). The picker is [fzf-with-header](#fzf-with-header), like the other pickers of cli-helpers: the newest entry at the bottom next to the query, a header row (age, size, type, text) in the terminal's faded color (palette color 8, so a colored background like the launcher's keeps it readable), no marker and no gutter in front of the rows, secrets as `******` (their text lies 1000 columns to the right of the stars, where the list neither scrolls nor wraps, so typing still finds them), the selection over the whole row, the keys listed at the top (`enter` copy, `alt-enter` print, `ctrl-d` delete, `ctrl-z` undo delete, `ctrl-o` plugins, `ctrl-s` show secret, `esc` exit; `ctrl-z` brings back the entries `ctrl-d` removed, the last one first, at their old place, for as long as the picker runs: they wait in `$XDG_RUNTIME_DIR`, so a secret never lands on disk), and the preview on the right (60 % of the width), with the whole text rendered by its type (`ctrl-p` hides it, `ctrl-g` gives it more room); it is rendered in Python with `rich` (`python3-rich`, through `$(LIBDIR)/clip-preview`): Markdown with headings on the left the way `glow` shows them, code highlighted by `pygments` on the background of the terminal, JSON pretty-printed, CSV and TSV as a table, with no margins or padding, so the text starts at the edge of the preview. Without `rich`, `glow` (with its dark style without margins, `$(LIBDIR)/clip-history/glow-preview.json`, unless `GLOW_STYLE` names another), `jq` and `column` render it. |
 | `-p, --print` | `select`: print the entry instead of copying it. |
 | `list` | List the entries, newest first: index, age, size, type, and the start of the text, with `↵` for line breaks. |
 | `-n, --limit N` | `list`: only the newest `N` entries. |
@@ -571,7 +571,37 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 | `enter` | Copy the entry. |
 | `alt-enter` | Print the entry. |
 | `ctrl-d` | Remove the entry. |
+| `ctrl-z` | Bring back the entry removed last, while the picker runs. |
+| `ctrl-o` | Run a plugin on the entry (see below). |
+| `ctrl-s` | Show the secret in the preview, or hide it again. |
 | `esc` | Exit. |
+
+**Plugins:** `ctrl-o` lists the plugins that fit the entry, with name and description; `esc` aborts, `enter` asks the plugin's questions and runs it. A plugin only says what it asks and what should happen; `clip-history` does it: it changes the entry (the new text keeps the entry's place, unless it is copied too: a copy is the newest entry, like any copy), saves the new text as an entry of its own, copies it into the clipboard, and runs a command in a new window of the default terminal (`xdg-terminal-exec`). A message of the plugin waits for a key before the picker comes back.
+
+A plugin is an executable file in `~/.config/cli-helpers/clip-history/plugins` (yours, which win over shipped ones of the same name) or `$(LIBDIR)/clip-history/plugins` (shipped). `lib/cli-helpers/clip-plugins` runs them:
+
+- `PLUGIN describe` prints a JSON object: `name` and `description` (required), `types` (the entry types it fits, e.g. `["json"]`; default all), `match` (a Python regular expression the text has to contain), and `questions`, asked in order: objects of `id`, `prompt`, `default` and `choices` (a list to pick from; without it a line is typed).
+- `PLUGIN run` gets the text of the entry on stdin, the answers in `CLIP_PLUGIN_ANSWER_<ID>` (and all of them as JSON in `CLIP_PLUGIN_ANSWERS`) and the type in `CLIP_PLUGIN_TYPE`. It writes the new text to the file `CLIP_PLUGIN_OUTPUT` and prints a JSON object: `action` (`modify`, `new` or `none`), `copy` (`true` to copy the new text), `message` (a line to show) and `terminal` (a command for a new terminal window, as a list of arguments). Another exit status than 0 fails, with what it wrote to stderr.
+
+The text and the new text go through `$XDG_RUNTIME_DIR` only, so a secret never lands on disk on the way.
+
+| Shipped plugin | Fits | Does |
+|---|---|---|
+| `replace` | every entry | Replaces every match of a regular expression; changes the entry, saves a new one or only copies, and copies. |
+| `json-format` | `json` | Formats the JSON pretty or compact; changes the entry or saves a new one, and copies. |
+| `base64-decode` | text of Base64 characters | Decodes it into a new entry, and copies. |
+| `run-shell` | `shell` | Runs the command in a new terminal window, after asking. |
+
+```python
+#!/usr/bin/env python3
+# ~/.config/cli-helpers/clip-history/plugins/upper
+import json, os, sys
+if sys.argv[1:] == ['describe']:
+    print(json.dumps({'name': 'Upper case', 'description': 'Copy the text in upper case', 'types': ['text']}))
+    sys.exit()
+open(os.environ['CLIP_PLUGIN_OUTPUT'], 'w').write(sys.stdin.read().upper())
+print(json.dumps({'action': 'none', 'copy': True}))
+```
 
 **Examples:**
 ```bash

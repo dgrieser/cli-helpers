@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""clip-history plugin: formats JSON pretty or compact."""
+import json
+import os
+import sys
+
+if sys.argv[1:] == ['describe']:
+    print(json.dumps({
+        'name': 'Format JSON',
+        'description': 'Format the JSON pretty or compact, and copy it',
+        'types': ['json'],
+        'questions': [
+            {'id': 'style', 'prompt': 'Style:', 'choices': ['pretty', 'compact'], 'default': 'pretty'},
+            {'id': 'what', 'prompt': 'Then:', 'choices': ['Change the entry', 'Save as a new entry'],
+             'default': 'Change the entry'},
+        ],
+    }))
+    sys.exit(0)
+
+
+
+class Number(str):
+    """A number as written: Python's float would change 9007199254740993.0 or
+    turn 1e400 into Infinity."""
+
+
+def dump(value, indent, level=0):
+    """value as JSON, compact (indent None) or indented; numbers as written."""
+    if isinstance(value, Number):
+        return str(value)
+    if not isinstance(value, (dict, list)) or not value:
+        return json.dumps(value, ensure_ascii=False)
+    items = ([f'{json.dumps(k, ensure_ascii=False)}:{"" if indent is None else " "}{dump(v, indent, level + 1)}'
+              for k, v in value.items()] if isinstance(value, dict)
+             else [dump(v, indent, level + 1) for v in value])
+    start, end = '{}' if isinstance(value, dict) else '[]'
+    if indent is None:
+        return start + ','.join(items) + end
+    inner = '\n' + ' ' * (indent * (level + 1))
+    return start + inner + (',' + inner).join(items) + '\n' + ' ' * (indent * level) + end
+
+
+try:
+    data = json.load(sys.stdin, parse_float=Number, parse_int=Number,
+                     parse_constant=lambda name: sys.exit(f'Not JSON: {name}'))
+except ValueError as error:
+    sys.exit(f'Not JSON: {error}')
+text = dump(data, None if os.environ['CLIP_PLUGIN_ANSWER_STYLE'] == 'compact' else 2)
+with open(os.environ['CLIP_PLUGIN_OUTPUT'], 'w', encoding='utf-8') as handle:
+    handle.write(text + '\n')
+action = 'modify' if os.environ['CLIP_PLUGIN_ANSWER_WHAT'] == 'Change the entry' else 'new'
+print(json.dumps({'action': action, 'copy': True}))

@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""clip-history plugin: replaces every match of a regular expression."""
+import json
+import os
+import re
+import sys
+
+WHAT = {'Change the entry': 'modify', 'Save as a new entry': 'new', 'Only copy it': 'none'}
+
+if sys.argv[1:] == ['describe']:
+    print(json.dumps({
+        'name': 'Replace',
+        'description': 'Replace every match of a regular expression',
+        'questions': [
+            {'id': 'pattern', 'prompt': 'Find (Python regular expression):'},
+            {'id': 'replacement', 'prompt': 'Replace with (\\1 for a group):'},
+            {'id': 'what', 'prompt': 'Then:', 'choices': list(WHAT), 'default': 'Save as a new entry'},
+        ],
+    }))
+    sys.exit(0)
+
+text = sys.stdin.buffer.read().decode('utf-8', errors='surrogateescape')
+try:
+    new, count = re.subn(os.environ['CLIP_PLUGIN_ANSWER_PATTERN'], os.environ['CLIP_PLUGIN_ANSWER_REPLACEMENT'],
+                         text, flags=re.MULTILINE)
+except re.error as error:
+    sys.exit(f'Not a regular expression: {error}')
+if count == 0:
+    print(json.dumps({'action': 'none', 'message': 'Nothing matched'}))
+    sys.exit(0)
+with open(os.environ['CLIP_PLUGIN_OUTPUT'], 'wb') as handle:
+    handle.write(new.encode('utf-8', errors='surrogateescape'))
+print(json.dumps({'action': WHAT[os.environ['CLIP_PLUGIN_ANSWER_WHAT']], 'copy': True,
+                  'message': f'Replaced {count} match{"es" if count > 1 else ""}, copied'}))

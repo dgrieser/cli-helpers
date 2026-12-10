@@ -46,8 +46,8 @@ require("git"):setup {
 
 -- Keybinding hints in the header, right side (before the selection counter).
 -- Hidden on narrow terminals so it never squeezes the cwd.
-local HINTS = "v/V visual  y copy  x cut  p/P paste  d trash  z fzf  F1 help"
-local HINTS_MIN_WIDTH = 110
+local HINTS = "vV visual  y copy  cC copy content  x cut  pP paste  d trash  , sort  F2 rename  oO open  z fzf  F1 help"
+local HINTS_MIN_WIDTH = 150
 
 Header:children_add(function(self)
 	if self._area.w < HINTS_MIN_WIDTH then

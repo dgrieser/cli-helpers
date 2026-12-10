@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""clip-history plugin: runs a shell command in a new terminal window."""
+import json
+import os
+import re
+import sys
+
+if sys.argv[1:] == ['describe']:
+    print(json.dumps({
+        'name': 'Run in a terminal',
+        'description': 'Run the command in a new terminal window',
+        'types': ['shell'],
+        'questions': [{'id': 'sure', 'prompt': 'Run it?', 'choices': ['no', 'yes'], 'default': 'no'}],
+    }))
+    sys.exit(0)
+
+if os.environ['CLIP_PLUGIN_ANSWER_SURE'] != 'yes':
+    print(json.dumps({'action': 'none'}))
+    sys.exit(0)
+# without the prompt marks of copied commands, on every line: "$ " and Claude
+# Code's "! "
+command = re.sub(r'^[ \t]*(?:\$|!)[ \t]+', '', sys.stdin.read(), flags=re.MULTILINE)
+script = command + '\nstatus=$?\necho\nread -rp "Exit status ${status}, press Enter to close" _\n'
+print(json.dumps({'action': 'none', 'terminal': ['bash', '-c', script]}))

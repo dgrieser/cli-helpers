@@ -77,10 +77,25 @@ Keys of select:
   alt-enter             Print the entry
   ctrl-d                Remove the entry
   ctrl-z                Bring back the entry removed last (while the picker runs)
+  ctrl-o                Run a plugin on the entry (see Plugins)
   ctrl-s                Show the secret in the preview, or hide it again
                         (secrets show as ****** in the list, typing still
                         finds them)
   esc                   Exit
+
+Plugins:
+  ctrl-o lists the plugins that fit the entry (by its type and text), with name
+  and description; esc aborts, enter asks the plugin's questions and runs it. A
+  plugin is an executable in ~/.config/cli-helpers/clip-history/plugins (yours)
+  or \$(LIBDIR)/clip-history/plugins (shipped: replace, json-format,
+  base64-decode, run-shell). "PLUGIN describe" prints its name, description,
+  types, match and questions as JSON; "PLUGIN run" gets the text on stdin and
+  the answers in CLIP_PLUGIN_ANSWER_<ID>, writes the new text to the file
+  CLIP_PLUGIN_OUTPUT and prints what to do: {"action": "modify|new|none",
+  "copy": true, "message": "...", "terminal": ["cmd", "arg"]}. clip-history
+  changes the entry, saves a new one, copies, or runs the command in a new
+  terminal window; the plugin itself touches none of them. The details are in
+  \$(LIBDIR)/clip-plugins.
 
 Environment:
   CLIP_HISTORY_DIR      The folder of the history
@@ -675,6 +690,105 @@ undo_delete() {
     fi
 }
 
+# pause: waits for a key, so what a plugin printed can be read before the
+# picker comes back
+pause() {
+    read -rsn 1 -p "Press any key to go back" _ < /dev/tty
+    echo
+}
+
+# fzf_plugin HASH TYPE: lets the user pick a plugin for the entry (ctrl-o in the
+# picker, with the terminal handed over by fzf) and does what it asks for: the
+# plugin, run by clip-plugins, only writes the new text and says what to do with
+# it; clip-history changes the history and the clipboard, and opens a terminal
+fzf_plugin() {
+    local hash="${1}"
+    local type="${2}"
+    local dir
+    local file
+    local work
+    local result
+    local status
+    local action
+    local copy
+    local message
+    local new_hash
+    local tmp_file
+    local -a command=()
+
+    [[ "${hash}" =~ ^[0-9a-f]{40}$ ]] && [[ "${type}" =~ ^[a-z]+$ ]] || return 0
+    dir="$(history_dir)" || exit 1
+    file="${dir}/${hash}"
+    [ -f "${file}" ] || return 0
+    # in the runtime folder (tmpfs): the text of a secret never lands on disk
+    work="$(mktemp -d "$(cli_helpers_clip_runtime_dir)/plugin.XXXXXX")" || fail "Cannot create a folder for the plugin"
+    # the path itself in the trap: the local is gone when it runs
+    # shellcheck disable=SC2064
+    trap "rm -rf $(printf '%q' "${work}")" EXIT
+    result="$("$(cli_helpers_repo_dir)/clip-plugins" choose "${type}" "${file}" "${work}/output")"
+    status="${?}"
+    if [ "${status}" -ne 0 ]; then
+        pause
+        return 0
+    fi
+    IFS=$'\t' read -r action copy message <<< "${result}"
+    # aborted
+    [ -n "${action}" ] || return 0
+    case "${action}" in
+        modify)
+            new_hash="$(cli_helpers_clip_hash "${work}/output")" || fail "Cannot hash the new text"
+            # a text marked as secret (clip --secret) never goes into the history,
+            # nor one of only whitespace, as with any recording
+            if cli_helpers_clip_is_secret "${new_hash}" \
+                || [ -z "$(tr -d '[:space:]' < "${work}/output" | head -c 1)" ]; then
+                rm -f "${file}"
+            elif [ "${new_hash}" != "${hash}" ]; then
+                # the new text at the place of the old one: with its time
+                if [ ! -e "${dir}/${new_hash}" ]; then
+                    tmp_file="$(mktemp "${dir}/.add.XXXXXX")" || fail "Cannot change the entry"
+                    if ! cat "${work}/output" > "${tmp_file}" || ! touch -r "${file}" "${tmp_file}" \
+                        || ! mv -f "${tmp_file}" "${dir}/${new_hash}"; then
+                        rm -f "${tmp_file}"
+                        fail "Cannot change the entry"
+                    fi
+                fi
+                rm -f "${file}"
+            fi
+            ;;
+        new)
+            cli_helpers_clip_history_add "${work}/output" || fail "Cannot save the new entry"
+            ;;
+    esac
+    # a copy is the newest entry, like any copy (the watcher would record it as
+    # such anyway): a changed entry keeps its place only when not copied
+    if [ "${copy}" = "yes" ]; then
+        cli_helpers_clipboard_write both "${work}/output" || fail "Cannot copy the new text into the clipboard"
+        cli_helpers_clip_history_add "${work}/output"
+    fi
+    if [ -f "${work}/output.terminal" ]; then
+        mapfile -d '' -t command < "${work}/output.terminal"
+        open_terminal "${command[@]}" || message="${message:+${message}; }Cannot open a terminal window"
+    fi
+    if [ -n "${message}" ]; then
+        echo "${message}"
+        pause
+    fi
+}
+
+# open_terminal COMMAND...: runs COMMAND in a new window of the default terminal,
+# apart from the picker, which goes on
+open_terminal() {
+    local -a terminal
+    if command -v xdg-terminal-exec >/dev/null 2>&1; then
+        terminal=(xdg-terminal-exec --)
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        terminal=(x-terminal-emulator -e)
+    else
+        return 1
+    fi
+    setsid -f "${terminal[@]}" "${@}" < /dev/null > /dev/null 2>&1
+}
+
 # fzf_key PRINT PAYLOAD: what a key of select does, called by fzf-with-header with
 # the key on the first line of PAYLOAD and the row below it. Exit 1 ends the
 # picker, 255 ends it as failed; the exit code of ctrl-d, a key handled inside the
@@ -761,7 +875,7 @@ select_entry() {
         --command "${quoted} --fzf-list" \
         --key-command "${script} --fzf-key ${print}" \
         --reload-keys ctrl-d \
-        --key-descriptions "enter:copy,alt-enter:print,ctrl-d:delete,ctrl-z:undo delete,ctrl-s:show secret,esc:exit" \
+        --key-descriptions "enter:copy,alt-enter:print,ctrl-d:delete,ctrl-z:undo delete,ctrl-o:plugins,ctrl-s:show secret,esc:exit" \
         --delimiter $'\t|\u00a0' \
         --columns '3..' \
         --filter-columns '3..' \
@@ -776,6 +890,7 @@ select_entry() {
         --preview "${quoted} --fzf-preview {1} {2}" \
         --preview-window 'right,60%,wrap' \
         --bind "ctrl-z:execute-silent(${quoted} --fzf-undo)+${reload}(${quoted} --fzf-list)" \
+        --bind "ctrl-o:execute(${quoted} --fzf-plugin {1} {2})+${reload}(${quoted} --fzf-list)" \
         --bind "ctrl-s:execute-silent([ \"\$(cat ${reveal} 2>/dev/null)\" = {1} ] && : > ${reveal} || echo {1} > ${reveal})+refresh-preview" \
         --expect enter,alt-enter
     status=$?
@@ -965,6 +1080,12 @@ while [ "${#}" -gt 0 ]; do
         --fzf-undo)
             command="${1}"
             ;;
+        --fzf-plugin)
+            [ "${#}" -ge 3 ] || fail "Missing arguments for --fzf-plugin"
+            command="${1}"
+            arguments=("${2}" "${3}")
+            shift 2
+            ;;
         --fzf-key)
             [ "${#}" -ge 3 ] || fail "Missing arguments for --fzf-key"
             command="${1}"
@@ -1049,6 +1170,9 @@ case "${command}" in
         ;;
     --fzf-undo)
         undo_delete
+        ;;
+    --fzf-plugin)
+        fzf_plugin "${arguments[@]}"
         ;;
     --fzf-preview)
         fzf_preview "${arguments[@]}"

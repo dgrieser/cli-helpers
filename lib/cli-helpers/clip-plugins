@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""The plugins of clip-history: list them, or let the user pick one for an entry,
+ask its questions and run it.
+
+Usage:
+  clip-plugins list [TYPE FILE]
+  clip-plugins choose TYPE FILE OUTPUT
+
+A plugin is an executable file in ~/.config/cli-helpers/clip-history/plugins or
+in the plugins folder next to this file (a plugin of yours wins over a shipped
+one of the same file name). It is called in two ways:
+
+  PLUGIN describe   prints a JSON object:
+      name          the name shown in the list (required)
+      description   one line shown next to it (required)
+      types         the entry types it is offered for, e.g. ["json", "text"]
+                    (optional, default: all)
+      match         a Python regular expression that has to be found in the
+                    text of the entry (optional)
+      questions     what to ask before it runs, in order (optional): objects
+                    of id (letters, digits, underscores), prompt, default, and
+                    choices (a list of strings; without it a line is typed)
+
+  PLUGIN run        gets the text of the entry on stdin and the answers in
+                    CLIP_PLUGIN_ANSWERS (a JSON object of id: answer) and in
+                    CLIP_PLUGIN_ANSWER_<ID> (the id in upper case), the type of
+                    the entry in CLIP_PLUGIN_TYPE. It writes the new text to
+                    the file CLIP_PLUGIN_OUTPUT and prints a JSON object:
+      action        modify (the entry takes the new text, at its place),
+                    new (the new text becomes an entry of its own) or none
+      copy          true to copy the new text into the clipboard
+      message       a line to show (optional)
+      terminal      a command to run in a new terminal window, a list of its
+                    arguments (optional), e.g. ["less", "/tmp/x"]
+                    Exiting with another status than 0 fails; what it wrote to
+                    stderr is shown.
+
+The plugin does nothing to the history, the clipboard or the desktop itself:
+choose prints what it asked for, "<action>\t<copy>\t<message>", with the new
+text in OUTPUT and the terminal command in OUTPUT.terminal (its arguments, each
+ended by a NUL), and clip-history does it. choose prints nothing when the user
+aborted (Esc), and exits with status 3 when no plugin fits the entry.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CONFIG = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+FOLDERS = [os.path.join(CONFIG, 'cli-helpers', 'clip-history', 'plugins'),
+           os.path.join(os.path.dirname(os.path.abspath(__file__)), 'clip-history', 'plugins')]
+ID = re.compile(r'^[A-Za-z0-9_]+$')
+ACTIONS = ('modify', 'new', 'none')
+TIMEOUT = 5
+MAX_MATCH_BYTES = 1_000_000
+
+
+def fail(message):
+    print(f'ERROR: {message}', file=sys.stderr)
+    sys.exit(1)
+
+
+def prompt_module():
+    """The prompt tool of cli-helpers as a module: installed as prompt.py, or the
+    command in the checkout this file is part of."""
+    try:
+        import prompt
+        return prompt
+    except ImportError:
+        pass
+    path = os.path.join(HERE, '..', '..', 'prompt')
+    if not os.path.isfile(path):
+        fail('the prompt tool of cli-helpers is missing')
+    loader = importlib.machinery.SourceFileLoader('prompt', path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('prompt', loader))
+    loader.exec_module(module)
+    return module
+
+
+def plugin_files():
+    """The executables of the plugin folders, by file name, yours first."""
+    found = {}
+    for folder in FOLDERS:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.startswith('.') or name in found:
+                continue
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                found[name] = path
+    return found
+
+
+def describe(path):
+    """What a plugin says about itself, checked; None, with a warning, when it
+    cannot say it."""
+    try:
+        result = subprocess.run([path, 'describe'], capture_output=True, text=True, timeout=TIMEOUT,
+                                stdin=subprocess.DEVNULL)
+        info = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        info = None
+    problem = None
+    if not isinstance(info, dict):
+        problem = 'describe printed no JSON object'
+    elif not isinstance(info.get('name'), str) or not isinstance(info.get('description'), str):
+        problem = 'name and description must be strings'
+    elif 'types' in info and not (isinstance(info['types'], list)
+                                  and all(isinstance(t, str) for t in info['types'])):
+        problem = 'types must be a list of strings'
+    elif 'match' in info:
+        try:
+            info['match'] = re.compile(info['match'], re.MULTILINE)
+        except (re.error, TypeError):
+            problem = 'match must be a regular expression'
+    if problem is None:
+        questions = info.get('questions', [])
+        if not isinstance(questions, list):
+            problem = 'questions must be a list'
+        else:
+            for question in questions:
+                if not (isinstance(question, dict) and isinstance(question.get('id'), str)
+                        and ID.match(question['id']) and isinstance(question.get('prompt'), str)
+                        and isinstance(question.get('default', ''), str)
+                        and (('choices' not in question) or (isinstance(question['choices'], list)
+                             and question['choices']
+                             and all(isinstance(c, str) for c in question['choices'])))):
+                    problem = 'a question needs an id, a prompt, and optionally a default and choices'
+                    break
+    if problem:
+        print(f'WARNING: plugin {path}: {problem}', file=sys.stderr)
+        return None
+    info.setdefault('questions', [])
+    return info
+
+
+def fitting(kind, path):
+    """The plugins that fit the entry of type KIND in the file PATH (all of them
+    without an entry): [(file name, executable, description)]."""
+    text = None
+    if path:
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            text = handle.read(MAX_MATCH_BYTES)
+    plugins = []
+    for name, executable in plugin_files().items():
+        info = describe(executable)
+        if info is None:
+            continue
+        if text is not None:
+            if 'types' in info and kind not in info['types']:
+                continue
+            if 'match' in info and not info['match'].search(text):
+                continue
+        plugins.append((name, executable, info))
+    return sorted(plugins, key=lambda plugin: plugin[2]['name'].lower())
+
+
+def ask(prompt, questions):
+    """The answers, by id; None when the user aborted one of them."""
+    answers = {}
+    for question in questions:
+        default = question.get('default', '')
+        if 'choices' in question:
+            answer = prompt.select(question['prompt'], [(c, c) for c in question['choices']],
+                                   default=default if default in question['choices'] else None)
+        else:
+            answer = prompt.input_line(question['prompt'], default)
+        if answer is None:
+            return None
+        answers[question['id']] = answer
+    return answers
+
+
+def run(executable, kind, path, output, answers):
+    """What the plugin asks for: (action, copy, message)."""
+    environment = dict(os.environ, CLIP_PLUGIN_TYPE=kind, CLIP_PLUGIN_OUTPUT=output,
+                       CLIP_PLUGIN_ANSWERS=json.dumps(answers))
+    for key, value in answers.items():
+        environment[f'CLIP_PLUGIN_ANSWER_{key.upper()}'] = value
+    with open(path, 'rb') as stdin:
+        try:
+            result = subprocess.run([executable, 'run'], stdin=stdin, capture_output=True, env=environment)
+        except OSError as error:
+            fail(f'cannot run {executable}: {error}')
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors='replace').strip()
+        fail(f'the plugin failed (status {result.returncode})' + (f': {detail}' if detail else ''))
+    try:
+        verdict = json.loads(result.stdout.decode(errors='replace'))
+    except ValueError:
+        fail('the plugin printed no JSON object')
+    if not isinstance(verdict, dict) or verdict.get('action') not in ACTIONS:
+        fail(f'the plugin must name an action: {", ".join(ACTIONS)}')
+    copy = verdict.get('copy', False)
+    message = verdict.get('message', '')
+    if not isinstance(copy, bool) or not isinstance(message, str):
+        fail('copy must be true or false, and message a string')
+    terminal = verdict.get('terminal', [])
+    if not (isinstance(terminal, list) and all(isinstance(a, str) and '\0' not in a for a in terminal)
+            and (not terminal or terminal[0])):
+        fail('terminal must be a list of strings, the command first')
+    if (verdict['action'] != 'none' or copy) and not os.path.isfile(output):
+        fail('the plugin wrote no new text')
+    if terminal:
+        with open(output + '.terminal', 'w', encoding='utf-8') as handle:
+            handle.write(''.join(argument + '\0' for argument in terminal))
+    return verdict['action'], copy, ' '.join(message.split())
+
+
+def main():
+    arguments = sys.argv[1:]
+    if arguments[:1] == ['list'] and len(arguments) in (1, 3):
+        kind, path = (arguments[1], arguments[2]) if len(arguments) == 3 else ('', None)
+        for name, executable, info in fitting(kind, path):
+            print(f'{name}\t{info["name"]}\t{info["description"]}\t{executable}')
+        return 0
+    if arguments[:1] != ['choose'] or len(arguments) != 4:
+        print(__doc__.split('\n\n')[1], file=sys.stderr)
+        return 2
+    kind, path, output = arguments[1:]
+    plugins = fitting(kind, path)
+    if not plugins:
+        print('No plugin fits this entry', file=sys.stderr)
+        return 3
+    prompt = prompt_module()
+    try:
+        width = max(len(info['name']) for _, _, info in plugins)
+        chosen = prompt.select('Plugin:', [(name, f'{info["name"]:<{width}}  {info["description"]}')
+                                           for name, _, info in plugins])
+        if chosen is None:
+            return 0
+        _, executable, info = next(plugin for plugin in plugins if plugin[0] == chosen)
+        answers = ask(prompt, info['questions'])
+    except KeyboardInterrupt:
+        return 0
+    if answers is None:
+        return 0
+    action, copy, message = run(executable, kind, path, output, answers)
+    print(f'{action}\t{"yes" if copy else "no"}\t{message}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
