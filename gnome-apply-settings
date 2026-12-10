@@ -79,16 +79,50 @@ gsettings set org.gnome.settings-daemon.plugins.color night-light-schedule-autom
 gsettings set org.gnome.shell.extensions.dash-to-dock dash-max-icon-size 26
 gsettings set org.gnome.shell.extensions.dash-to-dock multi-monitor true
 gsettings set org.gnome.shell.extensions.dash-to-dock show-trash false
-# pin Settings > Displays, keeping whatever else is pinned
-favorite="gnome-display-panel.desktop"
-favorites="$(gsettings get org.gnome.shell favorite-apps)"
-if [[ "${favorites}" != *"'${favorite}'"* ]]; then
-    if [ "${favorites}" = "@as []" ] || [ "${favorites}" = "[]" ]; then
-        gsettings set org.gnome.shell favorite-apps "['${favorite}']"
-    else
-        gsettings set org.gnome.shell favorite-apps "${favorites%]}, '${favorite}']"
+# the dock leaves out pinned apps hidden from the app grid (NoDisplay=true), as the
+# panels of Settings are, so Displays gets an entry of the user that shows it,
+# written again from the system one on every run to follow its updates; it also
+# shows Displays in the app grid
+display_panel="gnome-display-panel.desktop"
+data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
+for dir in /usr/local/share/applications /usr/share/applications; do
+    [ -f "${dir}/${display_panel}" ] || continue
+    mkdir -p "${data_home}/applications"
+    shown="$(sed '/^NoDisplay=/d; s/^\[Desktop Entry\]$/&\nNoDisplay=false/' "${dir}/${display_panel}")"
+    if [ "${shown}" != "$(cat "${data_home}/applications/${display_panel}" 2>/dev/null)" ]; then
+        printf '%s\n' "${shown}" > "${data_home}/applications/${display_panel}"
     fi
-fi
+    break
+done
+
+# pinned apps, in this order; replaces what is pinned now. The default terminal
+# and the Chrome web apps Outlook and Microsoft Teams are looked up as their app
+# shortcuts find them (app-shortcut --entry), as their desktop entries differ
+# between systems; one not found is left out. GNOME skips an entry whose
+# .desktop file is not installed
+app_shortcut="$(dirname "$(realpath "${0}")")/app-shortcut"
+favorites=(google-chrome.desktop)
+pin_app_shortcut()
+{
+    local entry
+    if entry="$("${app_shortcut}" --entry "${1}")" && [ -n "${entry}" ]; then
+        favorites+=("${entry}")
+    else
+        echo "WARNING: no desktop entry found for ${1}, not pinning it" 1>&2
+    fi
+}
+pin_app_shortcut terminal
+favorites+=(firefox_firefox.desktop)
+pin_app_shortcut outlook
+pin_app_shortcut teams
+favorites+=(
+    slack.desktop
+    sublime_text.desktop
+    org.gnome.Nautilus.desktop
+    gnome-display-panel.desktop
+)
+favorites_value="$(printf "'%s', " "${favorites[@]}")"
+gsettings set org.gnome.shell favorite-apps "[${favorites_value%, }]"
 
 # extensions: no desktop icons, and no home folder icon should DING be enabled again;
 # tiling assistant look and popup

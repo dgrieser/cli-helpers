@@ -2972,7 +2972,7 @@ These tools work on both X11 (via `xdotool`/`wmctrl`/`xrandr`) and Wayland/GNOME
 The extension also keeps the monitors in `$XDG_RUNTIME_DIR/cli-helpers/monitors`, rewritten whenever they change (plugged in or out, resolution, scale, layout): a line `pid <gnome-shell>`, then one `<connector> <x> <y> <width> <height> <scale>` per monitor in logical pixels, as `gnome-display-config list --geometry` prints them. Scripts read it instantly instead of asking Mutter's DisplayConfig through Python (about 100 ms); it counts only while the gnome-shell that wrote it runs, and the extension removes it when it is disabled (also on the lock screen), so it is never stale. A new version of the extension takes effect after logging in again.
 
 ### `gnome-apply-settings`
-Applies a personal set of GNOME settings for the current user with `gsettings`/`dconf`: keyboard layout and NumLock, shortcuts (no workspace, input source or window group switching keys, show desktop on Super+D, Shift+Print records the screen), dark Yaru theme and monospace font, clock and panel, mouse/touchpad, power (no suspend, no dimming), dock (layout, behavior, pinned Settings > Displays), Files (list view columns, icon captions; with a nautilus-python extension, Shift+Delete asks with Cancel focused and then moves to the trash like Delete, which does not ask, and the dialogs confirming a permanent delete or emptying the trash focus Cancel; in these dialogs Tab goes from Cancel straight to Delete) and hidden files in the GTK 4 file chooser, extensions (no desktop icons, tiling assistant), Ptyxis, and app settings of Evolution, Evince, Meld, gedit and Drawing. Pinning only adds what is missing, so other pinned apps stay. Refuses to run as root, since that would change root's settings. Run it with `make gnome-settings`.
+Applies a personal set of GNOME settings for the current user with `gsettings`/`dconf`: keyboard layout and NumLock, shortcuts (no workspace, input source or window group switching keys, show desktop on Super+D, Shift+Print records the screen), dark Yaru theme and monospace font, clock and panel, mouse/touchpad, power (no suspend, no dimming), dock (layout, behavior, pinned apps: Chrome, the default terminal, Firefox, the Outlook and Teams web apps (these three looked up with `app-shortcut --entry`, as the shortcuts `terminal`, `outlook` and `teams` find them), Slack, Sublime Text, Files and Settings > Displays), Files (list view columns, icon captions; with a nautilus-python extension, Shift+Delete asks with Cancel focused and then moves to the trash like Delete, which does not ask, and the dialogs confirming a permanent delete or emptying the trash focus Cancel; in these dialogs Tab goes from Cancel straight to Delete) and hidden files in the GTK 4 file chooser, extensions (no desktop icons, tiling assistant), Ptyxis, and app settings of Evolution, Evince, Meld, gedit and Drawing. The pinned apps replace what is pinned, in that order; GNOME skips one that is not installed. The dock leaves out apps hidden from the app grid, as the panels of Settings are, so Displays gets a copy of its entry in `~/.local/share/applications` that shows it (also in the app grid), written again on every run. Refuses to run as root, since that would change root's settings. Run it with `make gnome-settings`.
 
 **Usage:** `gnome-apply-settings [-h|--help]`
 
@@ -3007,13 +3007,14 @@ find:
 
 Shipped apps: `chrome`, `chrome-new`, `files`, `launcher-terminal`, `mic-toggle`, `outlook`, `screenshot`, `slack`, `teams`, `terminal`, `wallpaper`, `zed`.
 
-**Usage:** `app-shortcut [-l] [-p] [-b] [-n] [APP]`
+**Usage:** `app-shortcut [-l] [-p] [-e] [-b] [-n] [APP]`
 
 | Argument / Flag | Description |
 |---|---|
 | `APP` | Name of the app, i.e. its YAML file without `.yaml`. |
 | `-l, --list` | List the apps with description, bindings and the file that defines them. |
 | `-p, --path` | Print the file that defines `APP`. |
+| `-e, --entry` | Print the ID of the desktop entry `APP` launches, as found now (`gnome-apply-settings` pins the dock apps with it). |
 | `-b, --bind` | Bind the `bindings` of `APP` (all apps without `APP`) as GNOME custom shortcuts. |
 | `-n, --dry-run` | Print the focus/launch commands (with `--bind`: the shortcuts) instead of running/binding them. |
 | `-h, --help` | Show the help message. |

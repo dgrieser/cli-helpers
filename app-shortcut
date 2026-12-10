@@ -126,7 +126,7 @@ def default_terminal():
     # "org.gnome.Ptyxis.desktop:new-window" and its path, each with the action appended
     entry_id = out[0].split(":", 1)[0]
     entry_path = out[1].split(":", 1)[0] if len(out) > 1 else ""
-    return {"class": entry_classes(entry_id, entry_path)}, {"command": ["xdg-terminal-exec"]}
+    return {"class": entry_classes(entry_id, entry_path)}, {"command": ["xdg-terminal-exec"]}, entry_id
 
 
 DEFAULTS = {"terminal": default_terminal}
@@ -140,7 +140,7 @@ def application_dirs():
 
 
 def find_entry(find, path):
-    """focus/launch of the first desktop entry whose file and Name= match FIND's globs"""
+    """focus/launch/ID of the first desktop entry whose file and Name= match FIND's globs"""
     file_glob = str(find.get("file", "*.desktop"))
     name_glob = str(find.get("name", "*")).lower()
     for d in application_dirs():
@@ -149,27 +149,31 @@ def find_entry(find, path):
         for name in sorted(fnmatch.filter(os.listdir(d), file_glob)):
             entry = os.path.join(d, name)
             if name.endswith(".desktop") and fnmatch.fnmatchcase(entry_fields(entry).get("Name", "").lower(), name_glob):
-                return {"class": entry_classes(name, entry)}, {"desktop": name[:-len(".desktop")]}
+                return {"class": entry_classes(name, entry)}, {"desktop": name[:-len(".desktop")]}, name
     sys.exit(f"ERROR: {path}: no desktop entry {file_glob} named {find.get('name', '*')} "
              f"in {', '.join(application_dirs())}")
 
 
 def resolve(config, path):
-    """Fill focus and launch of a config with `default: <kind>` or `find:`."""
+    """Fill focus and launch of a config with `default: <kind>` or `find:`, and
+    entry: the ID of the desktop entry it launches (None without one)."""
     if config.get("find"):
         find = config["find"]
         if not isinstance(find, dict):
             sys.exit(f"ERROR: {path}: find must be a mapping")
-        focus, launch = find_entry(find, path)
+        focus, launch, entry = find_entry(find, path)
         # args given under launch still apply to the entry found
-        return {**config, "focus": focus, "launch": {**(config.get("launch") or {}), **launch}}
+        return {**config, "focus": focus, "launch": {**(config.get("launch") or {}), **launch}, "entry": entry}
     kind = config.get("default")
     if kind is None:
-        return config
+        # gtk-launch takes the ID with or without .desktop
+        desktop = str((config.get("launch") or {}).get("desktop") or "")
+        entry = desktop if not desktop or desktop.endswith(".desktop") else desktop + ".desktop"
+        return {**config, "entry": entry or None}
     if kind not in DEFAULTS:
         sys.exit(f"ERROR: {path}: unknown default '{kind}' (known: {', '.join(DEFAULTS)})")
-    focus, launch = DEFAULTS[kind]()
-    return {**config, "focus": focus, "launch": launch}
+    focus, launch, entry = DEFAULTS[kind]()
+    return {**config, "focus": focus, "launch": launch, "entry": entry}
 
 
 def focus_command(config):
@@ -320,6 +324,8 @@ def main():
     parser.add_argument("app", nargs="?", help="name of the app (its YAML file without .yaml)")
     parser.add_argument("-l", "--list", action="store_true", help="list the apps with their file and bindings")
     parser.add_argument("-p", "--path", action="store_true", help="print the file that defines APP")
+    parser.add_argument("-e", "--entry", action="store_true",
+                        help="print the ID of the desktop entry APP launches, as found now (e.g. for the dock)")
     parser.add_argument("-b", "--bind", action="store_true",
                         help="turn the bindings of APP (all apps without APP) into GNOME custom shortcuts")
     parser.add_argument("-n", "--dry-run", action="store_true", help="print the commands instead of running them")
@@ -354,6 +360,18 @@ def main():
             print(f"ERROR: no app shortcut '{args.app}' in {', '.join(search_dirs())}", file=sys.stderr)
             return 1
         print(path)
+        return 0
+
+    if args.entry:
+        path = find(args.app)
+        if path is None:
+            print(f"ERROR: no app shortcut '{args.app}' in {', '.join(search_dirs())}", file=sys.stderr)
+            return 1
+        entry = resolve(load(path), path)["entry"]
+        if not entry:
+            print(f"ERROR: {path} launches no desktop entry", file=sys.stderr)
+            return 1
+        print(entry)
         return 0
 
     return run(args.app, args.dry_run)
