@@ -503,6 +503,31 @@ setup_vpn() {
 
 }
 
+# A setting of charon-nm in /etc/strongswan.d (${1}, its lines from ${3} on).
+# charon-nm reads it when it starts, and NetworkManager starts it for the next
+# connection: a running one is stopped, unless the VPN is connected (${2} tells
+# what stays until then).
+install_charon_nm_conf() {
+    local dst="${1}" until_restart="${2}" tmp
+    shift 2
+    tmp="$(mktemp)"
+    printf '%s\n' "$@" > "${tmp}"
+    if ! sudo cmp -s "${tmp}" "${dst}"; then
+        if run sudo install -m 644 -o root -g root "${tmp}" "${dst}"; then
+            if pgrep -x charon-nm > /dev/null; then
+                if nmcli -g GENERAL.STATE connection show id "${HOME_VPN_NAME}" 2>/dev/null | grep -q .; then
+                    warning "${until_restart} until it starts again: disconnect the VPN, then run sudo pkill -x charon-nm"
+                else
+                    run sudo pkill -x charon-nm || failed+=("pkill charon-nm")
+                fi
+            fi
+        else
+            failed+=("install ${dst}")
+        fi
+    fi
+    rm -f "${tmp}"
+}
+
 # the IKEv2 VPN home with a pre-shared key: the strongSwan plugin
 # of NetworkManager, its charon-nm patched to take a key shorter than 20
 # characters and to accept with remote-identity=%any the identity the gateway
@@ -514,11 +539,21 @@ setup_vpn() {
 # ipsec-id / ipsec-key), so the key is in no command line; a split tunnel: only the
 # home network and the names of the DNS search domains (~domain for routing only)
 # go through it, as /etc/strongswan.d/charon-nm-no-routes.conf keeps charon-nm
-# from routing everything; a keyfile that differs is only replaced when you say so
+# from routing everything; the gateway is reached over IPv4 only
+# (/etc/strongswan.d/charon-nm-ipv4.conf) and asked for the certificate of one CA
+# instead of all, so the login fits into one packet; a keyfile that differs is
+# only replaced when you say so
 setup_vpn_home() {
     [ -n "${HOME_VPN_NAME}" ] || { info "IKEv2 VPN: no profile configured"; return 0; }
     local package="network-manager-strongswan" hook="/etc/apt/apt.conf.d/99charon-nm-psk-patch"
     local routes_conf="/etc/strongswan.d/charon-nm-no-routes.conf"
+    local ipv4_conf="/etc/strongswan.d/charon-nm-ipv4.conf"
+    # charon-nm asks the gateway for a certificate of every CA it has loaded: all
+    # of /etc/ssl/certs without a certificate of the connection, 20 bytes each. That
+    # IKE_AUTH request of 5 kB is sent in IP fragments, which do not get through
+    # every network (IKEv2 fragmentation needs the gateway to support it). With
+    # one CA it fits into one packet; the pre-shared key authenticates the gateway.
+    local ca="/etc/ssl/certs/ISRG_Root_X1.pem"
     local -A vpn=()
     local field missing=() uuid dst tmp
     dst="/etc/NetworkManager/system-connections/${HOME_VPN_NAME}.nmconnection"
@@ -546,26 +581,19 @@ setup_vpn_home() {
     # charon-nm routes all the traffic selectors of the gateway (all of IPv4)
     # through the tunnel in its own routing table, which overrides never-default
     # and the routes of NetworkManager; without, NetworkManager routes only the
-    # home network through it. A running charon-nm reads it when it starts again.
-    tmp="$(mktemp)"
-    printf '%s\n' "# setup.sh vpn-home: the routes of a VPN come from NetworkManager only" \
+    # home network through it.
+    install_charon_nm_conf "${routes_conf}" "charon-nm routes all traffic through the VPN ${HOME_VPN_NAME}" \
+        "# setup.sh vpn-home: the routes of a VPN come from NetworkManager only" \
         "charon-nm {" "    plugins {" "        kernel-netlink {" "            install_routes_xfrmi = no" \
-        "        }" "    }" "}" > "${tmp}"
-    if ! sudo cmp -s "${tmp}" "${routes_conf}"; then
-        if run sudo install -m 644 -o root -g root "${tmp}" "${routes_conf}"; then
-            # NetworkManager starts it again for the next connection
-            if pgrep -x charon-nm > /dev/null; then
-                if nmcli -g GENERAL.STATE connection show id "${HOME_VPN_NAME}" 2>/dev/null | grep -q .; then
-                    warning "charon-nm routes all traffic through the VPN ${HOME_VPN_NAME} until it starts again: disconnect the VPN, then run sudo pkill -x charon-nm"
-                else
-                    run sudo pkill -x charon-nm || failed+=("pkill charon-nm")
-                fi
-            fi
-        else
-            failed+=("install ${routes_conf}")
-        fi
-    fi
-    rm -f "${tmp}"
+        "        }" "    }" "}"
+    # A host with an IPv4 and an IPv6 address is reached over IPv6 from a network
+    # that has IPv6. Such a gateway answered IKE_SA_INIT there (UDP port 500), but
+    # not IKE_AUTH (UDP port 4500), so the connection timed out. With IPv4
+    # sockets only, charon-nm resolves and reaches every gateway over IPv4.
+    install_charon_nm_conf "${ipv4_conf}" "charon-nm reaches the gateway of the VPN ${HOME_VPN_NAME} over IPv6 where it can" \
+        "# setup.sh vpn-home: the gateway of a VPN is reached over IPv4 only" \
+        "charon-nm {" "    plugins {" "        socket-default {" "            use_ipv6 = no" \
+        "        }" "    }" "}"
 
     for field in "${HOME_VPN_FIELDS[@]}"; do
         vpn[${field}]="$(secret-tool lookup type vpn-home name "${field}" 2>/dev/null)"
@@ -577,6 +605,10 @@ setup_vpn_home() {
         return 0
     fi
 
+    if [ ! -e "${ca}" ]; then
+        warning "${ca} is missing: the VPN connection ${HOME_VPN_NAME} asks for the certificates of all CAs, which fails where IP fragments are dropped"
+        ca=""
+    fi
     # the UUID of a loaded connection is kept, so NetworkManager sees the same one
     uuid="$(nmcli -g connection.uuid connection show id "${HOME_VPN_NAME}" 2>/dev/null | head -n 1)"
     [ -n "${uuid}" ] || uuid="$(cat /proc/sys/kernel/random/uuid)"
@@ -594,6 +626,7 @@ address=${vpn[host]}
 method=psk
 local-identity=${vpn[ipsec-id]}
 remote-identity=%any
+${ca:+certificate=${ca}}
 virtual=yes
 encap=no
 ipcomp=no

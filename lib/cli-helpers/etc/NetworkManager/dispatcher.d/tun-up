@@ -6,10 +6,42 @@ action="${2}"
 . /etc/cli-helpers/networkmanager-functions
 
 profile="$(dispatcher_value vpn_profile)"
-if [ "${action}" = "vpn-up" ] && [[ "${interface}" = tun* ]] &&
-    [ -n "${profile}" ] && [ "${CONNECTION_ID}" = "${profile}" ]; then
-    read -ra domains <<< "${VPN_IP4_DOMAINS}"
-    read -ra configured_domains <<< "$(dispatcher_value vpn_domains)"
-    resolvectl domain "${interface}" ~. "${domains[@]}" "${configured_domains[@]}"
-    /usr/local/bin/set-slack-profile
-fi
+[ -n "${profile}" ] || exit 0
+
+# NetworkManager sets the DNS of every link again when the DNS of any connection
+# changes (another VPN, a Wi-Fi), which drops the domains set here. The state
+# keeps them with the interface and its index, so dns-change sets them again as
+# long as that very interface exists.
+state=/run/cli-helpers/tun-up
+
+case "${action}" in
+    vpn-up)
+        if [[ "${interface}" = tun* ]] && [ "${CONNECTION_ID}" = "${profile}" ]; then
+            read -ra domains <<< "${VPN_IP4_DOMAINS}"
+            read -ra configured_domains <<< "$(dispatcher_value vpn_domains)"
+            domains=("~." "${domains[@]}" "${configured_domains[@]}")
+            resolvectl domain "${interface}" "${domains[@]}"
+            index="$(cat "/sys/class/net/${interface}/ifindex" 2>/dev/null)"
+            if [ -n "${index}" ] && mkdir -p "${state%/*}"; then
+                printf '%s\n' "${interface}" "${index}" "${domains[@]}" > "${state}"
+            else
+                rm -f "${state}"
+            fi
+            /usr/local/bin/set-slack-profile
+        fi
+        ;;
+    vpn-down)
+        if [ "${CONNECTION_ID}" = "${profile}" ]; then
+            rm -f "${state}"
+        fi
+        ;;
+    dns-change)
+        if [ -r "${state}" ]; then
+            mapfile -t saved < "${state}"
+            if [ "${#saved[@]}" -gt 2 ] && [ -n "${saved[1]}" ] &&
+                [ "$(cat "/sys/class/net/${saved[0]}/ifindex" 2>/dev/null)" = "${saved[1]}" ]; then
+                resolvectl domain "${saved[0]}" "${saved[@]:2}"
+            fi
+        fi
+        ;;
+esac

@@ -85,7 +85,7 @@ test "${#failed[@]}" = 0
         self.assertEqual(self.bash('exec "$1"', ROOT / "wifi", env=env).strip(), "work")
         self.assertEqual(self.bash('exec "$1" --map "Other network"', ROOT / "wifi", env=env).strip(), "work")
 
-    def test_vpn_dispatcher_filters_profile_and_passes_domains_as_arguments(self):
+    def vpn_dispatcher(self):
         config = self.path / "networkmanager.conf"
         config.write_text("vpn_profile=Work VPN\nvpn_domains=corp.example ops.example\n")
         helper = self.path / "networkmanager-functions"
@@ -93,22 +93,48 @@ test "${#failed[@]}" = 0
         helper.write_text(original.read_text().replace("/etc/cli-helpers/networkmanager.conf", str(config)))
         self.stub("resolvectl", 'printf "<%s>\n" "$@"')
         slack = self.stub("set-slack-profile", "echo slack")
+        (self.path / "net/tun0").mkdir(parents=True)
+        (self.path / "net/tun0/ifindex").write_text("7\n")
         hook = self.path / "tun-up"
         hook.write_text((DISPATCHER / "tun-up").read_text()
                         .replace("/etc/cli-helpers/networkmanager.conf", str(config))
                         .replace("/etc/cli-helpers/networkmanager-functions", str(helper))
+                        .replace("/run/cli-helpers/tun-up", str(self.path / "run/tun-up"))
+                        .replace("/sys/class/net", str(self.path / "net"))
                         .replace("/usr/local/bin/set-slack-profile", str(slack)))
         env = dict(os.environ, VPN_IP4_DOMAINS="auto.example extra.example",
                    PATH=f"{self.path}:{os.environ['PATH']}", CONNECTION_ID="Work VPN")
+        return hook, env
+
+    def test_vpn_dispatcher_filters_profile_and_passes_domains_as_arguments(self):
+        hook, env = self.vpn_dispatcher()
         call = 'bash "$1" tun0 vpn-up'
         result = self.bash(call, hook, env=env)
         self.assertEqual(result.splitlines(), [
             "<domain>", "<tun0>", "<~.>", "<auto.example>", "<extra.example>",
             "<corp.example>", "<ops.example>", "slack",
         ])
+        (self.path / "run/tun-up").unlink()
         env["CONNECTION_ID"] = "Other"
         self.assertEqual(self.bash(call, hook, env=env), "")
+        self.assertFalse((self.path / "run/tun-up").exists())
 
+    def test_vpn_dispatcher_sets_domains_again_on_dns_change(self):
+        hook, env = self.vpn_dispatcher()
+        again = ["<domain>", "<tun0>", "<~.>", "<auto.example>", "<extra.example>", "<corp.example>", "<ops.example>"]
+        # dns-change names no interface and no connection
+        change = dict(env, CONNECTION_ID="", VPN_IP4_DOMAINS="")
+        self.assertEqual(self.bash('bash "$1" "" dns-change', hook, env=change), "")
+        self.bash('bash "$1" tun0 vpn-up', hook, env=env)
+        self.assertEqual(self.bash('bash "$1" "" dns-change', hook, env=change).splitlines(), again)
+        # another VPN going down keeps them, a new interface of the same name does not get them
+        self.bash('bash "$1" tun1 vpn-down', hook, env=dict(env, CONNECTION_ID="Other"))
+        self.assertEqual(self.bash('bash "$1" "" dns-change', hook, env=change).splitlines(), again)
+        (self.path / "net/tun0/ifindex").write_text("8\n")
+        self.assertEqual(self.bash('bash "$1" "" dns-change', hook, env=change), "")
+        (self.path / "net/tun0/ifindex").write_text("7\n")
+        self.bash('bash "$1" tun0 vpn-down', hook, env=env)
+        self.assertEqual(self.bash('bash "$1" "" dns-change', hook, env=change), "")
 
 if __name__ == "__main__":
     unittest.main()
