@@ -1019,7 +1019,7 @@ def test_new_session_uses_launch_directory_and_filter_without_history(tmp_path, 
         state = str(tmp_path / 'state')
         options.write_state(state)
         NAMESPACE['main'](['--fzf-state', state, '--fzf-new'])
-        assert capsys.readouterr().out.endswith('--new --agent claude)')
+        assert capsys.readouterr().out.endswith('--new --no-tmux --agent claude)')
         with patch.dict(NAMESPACE, {'tty_run': lambda command: None}):
             NAMESPACE['main'](['--fzf-state', state, '--fzf-new'])
             assert not capsys.readouterr().out
@@ -1036,8 +1036,73 @@ def test_ssh_removes_focus_but_keeps_connections():
                 'tty_run': lambda cmd: calls.append(cmd), 'which': lambda cmd: None}):
             NAMESPACE['ask_session_action'](True, True, native='codex')
         assert 'native=Connect with codex' in calls[0]
-        assert 'connect=Connect with tmux' in calls[0]
+        assert 'connect=Attach existing tmux pane' in calls[0]
         assert 'focus=Focus terminal' not in calls[0]
+
+
+def test_new_and_native_rows_cycle_tmux_default_first():
+    for env, default in [({}, False), ({'SSH_CONNECTION': 'remote'}, True),
+                         ({'SSH_TTY': 'remote', 'TMUX': 'inside'}, False)]:
+        calls = []
+
+        def choose(command):
+            calls.append(command)
+            return command[command.index('--cycle') + 1].split('|')[0]
+
+        with patch.dict(os.environ, env, clear=True), patch.dict(NAMESPACE, {
+                'which': lambda name: name, 'tty_run': choose}):
+            assert NAMESPACE['new_agent'](['codex'], picker=True) == ('codex', default)
+            assert ('codex-tmux|codex' if default else 'codex|codex-tmux') in calls.pop()
+            for agent in ('codex', 'claude'):
+                choice = NAMESPACE['ask_session_action'](True, True, native=agent)
+                assert choice == ('native-tmux' if default else 'native')
+                command = calls.pop()
+                assert ('native-tmux|native' if default else 'native|native-tmux') in command
+                assert f'native-tmux=Connect with {agent} in tmux' in command
+                assert 'connect=Attach existing tmux pane' in command
+
+
+def test_native_picker_passes_explicit_tmux_choice_to_launch(tmp_path):
+    live = Live([])
+    session = ('codex', 'one')
+    live.state[session] = 'open'
+    live.pid[session] = 123
+    live.servers[123] = '/test'
+    view = {'id': 'one', 'cwd': str(tmp_path)}
+    launches = []
+    answer = str(tmp_path / 'answer')
+    with patch.dict(os.environ, {'SSH_CLIENT': 'remote'}, clear=True), patch.dict(NAMESPACE, {
+            'Live': lambda agents: live, 'which': lambda name: name, 'tmux_pane': lambda pid: None,
+            'ensured_session': lambda *args: (None, None, view),
+            'codex_endpoint': lambda *args: 'unix:///test',
+            'launch': lambda *args: launches.append(args)}):
+        for choice in ('native-tmux', 'native'):
+            with patch.dict(NAMESPACE, {'tty_run': lambda command: choice}):
+                NAMESPACE['session_ask']('codex', 'key', answer, os.getcwd())
+            NAMESPACE['session_run']('codex', 'key', answer)
+            assert launches.pop() == ('codex', ['codex', 'resume', '--remote', 'unix:///test',
+                                                '-C', str(tmp_path), 'one'],
+                                      str(tmp_path), choice == 'native-tmux')
+
+
+def test_direct_launches_honor_ssh_and_tmux_overrides(tmp_path):
+    import pytest
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1)})
+    launches = []
+
+    def record(*args):
+        launches.append(args[-1])
+
+    settings.update({'which': lambda name: name, 'launch': record, 'resume_session': record,
+                     'connect_native': record, 'ask_fork': record})
+    with patch.dict(NAMESPACE, settings), patch.dict(os.environ, {'SSH_CLIENT': 'remote'}, clear=True):
+        for action in ('--new', '--resume', '--connect', '--fork'):
+            args = ['-a', 'codex', action] + ([] if action == '--new' else ['one'])
+            for flags, expected in [([], True), (['--no-tmux'], False), (['--tmux'], True)]:
+                NAMESPACE['main'](args + flags)
+                assert launches.pop() is expected
+        with pytest.raises(SystemExit):
+            NAMESPACE['main'](['--new', '--tmux', '--no-tmux'])
 
 
 def test_archive_is_local_persistent_and_only_filters_recent(tmp_path):
@@ -1082,7 +1147,7 @@ def test_claude_native_connection_uses_background_job_id(tmp_path):
     commands = []
     with patch.dict(NAMESPACE, {
             'CLAUDE_HOME': str(tmp_path), 'CLAUDE_PEERS': str(tmp_path / 'sessions'),
-            'which': lambda cmd: cmd, 'exec_on_tty': commands.append,
+            'which': lambda cmd: cmd, 'launch': lambda *args: commands.append(args),
             'ensured_session': lambda *args: (None, None, {'id': 'uuid'})}), \
             patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
                 [], 0, stdout=json.dumps(jobs))) as run:
@@ -1090,7 +1155,9 @@ def test_claude_native_connection_uses_background_job_id(tmp_path):
         assert live.state == {('claude', 'uuid'): 'waiting'}
         assert run.call_args.args[0] == ['claude', 'agents', '--json']
         NAMESPACE['connect_native']('claude', 'key')
-        assert commands == [['claude', 'attach', 'short']]
+        assert commands.pop() == ('claude', ['claude', 'attach', 'short'], os.getcwd(), False)
+        NAMESPACE['connect_native']('claude', 'key', True)
+        assert commands.pop() == ('claude', ['claude', 'attach', 'short'], os.getcwd(), True)
         assert NAMESPACE['terminate_session']('claude', 'key')
         assert run.call_args.args[0] == ['claude', 'stop', 'short']
 

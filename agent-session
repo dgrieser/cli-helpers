@@ -224,6 +224,9 @@ Options:
     -r, --raw           Raw output
     -N, --new           Start a session in the current directory. Use --agent
                         or choose an installed agent when prompted
+    --tmux, --no-tmux   Start --new, --connect, --resume or --fork with or
+                        without tmux. Default on over SSH outside tmux when
+                        installed, off otherwise
     --connect SESSION   Join a live Codex app-server thread or Claude background
                         session in this terminal without stopping it
     --archive SESSION   Hide the session from Recent only
@@ -337,13 +340,11 @@ the first one into the picker again:
                         start with the session ID
 
 Copy shares its row with a last message and a session ID variant, Print with
-a last message variant, tab (shift-tab backwards) walking over them. Resume,
-Fork and Take over share theirs with a "with tmux" variant, where tmux is
-installed: it starts the agent in a new tmux session named after the agent
-and the project (claude-cli-helpers, with -2, -3 for more of them) and
-attaches this terminal to it, or switches the client inside tmux. The rows
-start without tmux; over ssh, outside of tmux, they start with it, and ctrl-t
-resumes in a tmux session as well.
+a last message variant, tab (shift-tab backwards) walking over them.
+When tmux is installed, tab toggles tmux for New, native Connect, Resume,
+Fork and Take over. Over SSH outside tmux these default to a new tmux
+session, as does ctrl-t. Inside tmux, choosing a new session switches the
+current client. Attaching an existing pane always uses its tmux session.
 Take over and Terminate ask first, no going back to the question before."""
 
 verbose_enabled = False
@@ -2818,22 +2819,26 @@ def codex_endpoint(live, pid):
     return 'unix://' + path
 
 
-def connect_native(agent, key):
+def connect_native(agent, key, tmux=False):
     _, _, view = ensured_session(agent, key)
     live = Live([agent])
     session = (agent, view['id'])
     require(agent)
     if session in live.jobs:
-        exec_on_tty(['claude', 'attach', live.jobs[session]])
+        # Claude attaches by job ID even if the original folder is gone.
+        cwd = view.get('cwd') or ''
+        if not os.path.isdir(cwd):
+            cwd = os.getcwd()
+        command = ['claude', 'attach', live.jobs[session]]
     elif agent == 'codex' and session in live.pid:
         endpoint = codex_endpoint(live, live.pid[session])
         cwd = view['cwd']
-        if cwd and ask_create_directory(cwd):
-            exec_on_tty(['codex', 'resume', '--remote', endpoint, '-C', cwd, view['id']], cwd)
-        else:
+        if not cwd or not ask_create_directory(cwd):
             fail('Session directory unavailable')
+        command = ['codex', 'resume', '--remote', endpoint, '-C', cwd, view['id']]
     else:
         fail('No native connection available for this session')
+    launch(agent, command, cwd, tmux)
 
 
 def connect_session(agent, key):
@@ -3181,17 +3186,42 @@ def tmux_by_default():
     return bool(over_ssh() and not os.environ.get('TMUX') and which('tmux'))
 
 
-def new_agent(agents):
+def launch_choices(action, title, cycles):
+    """Keep both launch modes on one prompt-select row, default first."""
+    plain = f'{action}={title}'
+    if not which('tmux'):
+        return [plain]
+    suffix = 'in tmux' if action == 'native' else 'with tmux'
+    variants = [plain, f'{action}{TMUX_SUFFIX}={title} {suffix}']
+    if tmux_by_default():
+        variants.reverse()
+    cycles += ['--cycle', '|'.join(variant.split('=', 1)[0] for variant in variants)]
+    return variants
+
+
+def new_agent(agents, picker=False, tmux=None):
+    """Ctrl-N offers Tab even with a single agent. A direct, preselected
+    --new remains prompt-free."""
     if len(agents) == 1:
         require(agents[0])
-        return agents[0]
-    available = [agent for agent in agents if which(agent)]
+        available = agents
+    else:
+        available = [agent for agent in agents if which(agent)]
     if not available:
         fail('No agent installed')
-    if len(available) == 1:
-        return available[0]
-    return tty_run([require('prompt-select'), '--prompt', 'New session with:',
-                    '--no-abort-message'] + available)
+    if len(available) == 1 and (not picker or not which('tmux')):
+        return available[0], tmux_by_default() if tmux is None else tmux
+    cycles = []
+    choices = []
+    for agent in available:
+        choices += launch_choices(agent, agent, cycles) if tmux is None else [agent]
+    choice = tty_run([require('prompt-select'), '--prompt', 'New session with:',
+                      '--no-abort-message'] + cycles + choices)
+    if not choice:
+        return None, False
+    if tmux is None:
+        tmux = choice.endswith(TMUX_SUFFIX)
+    return choice.removesuffix(TMUX_SUFFIX), tmux
 
 
 def ask_message():
@@ -3211,27 +3241,21 @@ def ask_session_action(running, in_tmux=False, can_send=False, native=None, can_
     resuming. What starts an agent - resuming, forking, taking over - shares
     its row with a variant that starts it in a tmux session of its own, where
     there is a tmux; the row starts with the one that is the default."""
-    plain = ['fork=Fork', 'takeover=Take over'] if running else ['resume=Resume', 'fork=Fork']
-    starting = []
     cycles = []
-    for choice in plain:
-        action, title = choice.split('=', 1)
-        variants = [choice]
-        if which('tmux'):
-            variants.append(f'{action}{TMUX_SUFFIX}={title} with tmux')
-            if tmux_by_default():
-                variants.reverse()
-            cycles += ['--cycle', '|'.join(variant.split('=', 1)[0] for variant in variants)]
-        starting += variants
     if not running:
-        choices = starting
+        choices = launch_choices('resume', 'Resume', cycles)
     else:
         choices = ['focus=Focus terminal'] if can_focus and not over_ssh() else []
         if native:
-            choices.append(f'native=Connect with {native}')
+            choices += launch_choices('native', f'Connect with {native}', cycles)
         if in_tmux:
-            choices.append('connect=Connect with tmux' if native else 'connect=Connect')
-        choices += (['send=Send message'] if can_send else []) + starting + ['terminate=Terminate']
+            choices.append('connect=Attach existing tmux pane' if native else 'connect=Connect')
+        if can_send:
+            choices.append('send=Send message')
+    choices += launch_choices('fork', 'Fork', cycles)
+    if running:
+        choices += launch_choices('takeover', 'Take over', cycles)
+        choices.append('terminate=Terminate')
     choices += ['clipboard=Copy', 'clipboard-last=Copy last message',
                'clipboard-id=Copy session ID',
                'print=Print', 'print-last=Print last message']
@@ -3268,7 +3292,7 @@ def ask_fork_agent(agent):
     return choice
 
 
-def ask_fork(agent, key, current_directory):
+def ask_fork(agent, key, current_directory, tmux=False):
     """The questions of a fork, esc stepping back one question and out of the
     first one without forking anything."""
     for command in ('prompt-select', 'prompt-complete', 'prompt-folder'):
@@ -3289,7 +3313,7 @@ def ask_fork(agent, key, current_directory):
             if target_agent:
                 break
             step = 'directory'
-    fork_session(agent, key, target_agent, directory)
+    fork_session(agent, key, target_agent, directory, tmux)
 
 
 def session_ask(agent, key, answer_file, current_directory):
@@ -3395,7 +3419,9 @@ def session_run(agent, key, answer_file):
     tmux = bool(answers.get('tmux'))
     if action == 'resume':
         resume_session(agent, key, tmux)
-    elif action in ('connect', 'native', 'clipboard', 'clipboard-last', 'clipboard-id'):
+    elif action == 'native':
+        connect_native(agent, key, tmux)
+    elif action in ('connect', 'clipboard', 'clipboard-last', 'clipboard-id'):
         session_action(action, agent, key)
     elif action in ('print', 'print-last'):
         session_action(answers.get('format') + action[len('print'):], agent, key)
@@ -3479,11 +3505,11 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
             with open(answer_file, 'w') as handle:
                 json.dump({'action': 'resume', 'tmux': tmux_by_default()}, handle)
     elif action == 'resume':
-        resume_session(agent, key)
+        resume_session(agent, key, tmux_by_default())
     elif action == 'connect':
         connect_session(agent, key)
     elif action == 'native':
-        connect_native(agent, key)
+        connect_native(agent, key, tmux_by_default())
     else:
         fail(f'Unknown interactive action: {action}')
 
@@ -3933,9 +3959,10 @@ def picker_state_action(options, state_file, action, arguments):
         kind = 'show' if options.view == 'sessions' else 'hide'
         sys.stdout.write(leave + preview_action(kind, state_file) + '+' + arguments[0])
     elif action == 'new':
-        agent = new_agent(options.agents)
+        agent, tmux = new_agent(options.agents, picker=True)
         if agent:
-            sys.stdout.write(f'become({quoted(SCRIPT_PATH, "--new", "--agent", agent)})')
+            mode = '--tmux' if tmux else '--no-tmux'
+            sys.stdout.write(f'become({quoted(SCRIPT_PATH, "--new", mode, "--agent", agent)})')
     elif action in ('archive', 'unarchive'):
         agent, key = arguments
         if options.view != 'folders' and agent in ALL_AGENTS:
@@ -4408,7 +4435,7 @@ def completion(arguments):
     if previous not in SESSION_ACTIONS:
         print('-h --help -a --agent -l --last -n --limit -d --days -A --all-directories '
               '-c --current-directory -o --open -R --recent --repo --reviews -p --print '
-              '-P --prompt-column -g --grep -i --igrep -r --raw -N --new '
+              '-P --prompt-column -g --grep -i --igrep -r --raw -N --new --tmux --no-tmux '
               + ' '.join(SESSION_ACTIONS) + ' '
               '-m --message --index --verbose')
     for candidate in discover(agents, 0):
@@ -4430,6 +4457,7 @@ def main(argv):
     options.raw = False
     session_id = None
     direct = target_id = message = None
+    tmux = None
     last = False
     index_only = False
     days_explicit = limit_explicit = False
@@ -4513,6 +4541,10 @@ def main(argv):
             options.raw = True
         elif argument in ('-l', '--last'):
             last = True
+        elif argument in ('--tmux', '--no-tmux'):
+            if tmux is not None and tmux != (argument == '--tmux'):
+                fail('--tmux and --no-tmux cannot be used together')
+            tmux = argument == '--tmux'
         elif argument in SESSION_ACTIONS or argument in ('-N', '--new'):
             if direct:
                 fail(f'{direct} cannot be used with {argument}')
@@ -4599,6 +4631,11 @@ def main(argv):
 
     if message is not None and direct != '--send':
         fail('--message requires --send')
+    if tmux is not None:
+        if direct not in ('--new', '--resume', '--connect', '--fork'):
+            fail('--tmux and --no-tmux require --new, --resume, --connect or --fork')
+        if tmux:
+            require('tmux')
     if direct:
         for given, name in ((session_id, 'SESSION'), (last, '--last'), (options.grep, '--grep'),
                             (options.igrep, '--igrep'), (options.print, '--print'), (index_only, '--index')):
@@ -4624,16 +4661,18 @@ def main(argv):
     if index_only:
         run_index(options)
     elif direct == '--new':
-        agent = new_agent(options.agents)
+        agent, tmux = new_agent(options.agents, tmux=tmux)
         if agent:
-            launch(agent, [agent], options.launch_directory, tmux_by_default())
+            launch(agent, [agent], options.launch_directory, tmux)
     elif direct:
         # the session is named, so it is looked for wherever it was recorded
         candidate = find_session(options, target_id, True)
+        if tmux is None:
+            tmux = tmux_by_default()
         if direct == '--resume':
-            session_action('resume', candidate.agent, candidate.key)
+            resume_session(candidate.agent, candidate.key, tmux)
         elif direct == '--connect':
-            connect_native(candidate.agent, candidate.key)
+            connect_native(candidate.agent, candidate.key, tmux)
         elif direct in ('--archive', '--unarchive'):
             set_archived(candidate.agent, candidate.id, direct == '--archive')
         elif direct == '--send':
@@ -4641,7 +4680,7 @@ def main(argv):
                 message = sys.stdin.read()
             session_action('send', candidate.agent, candidate.key, message=message)
         else:
-            ask_fork(candidate.agent, candidate.key, options.current_directory)
+            ask_fork(candidate.agent, candidate.key, options.current_directory, tmux)
     elif last:
         options.days = None
         options.settle()
