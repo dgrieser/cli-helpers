@@ -27,6 +27,7 @@ import time
 import unicodedata
 import urllib.parse
 import uuid
+from contextlib import closing
 
 APP_NAME = os.path.basename(sys.argv[0])
 SCRIPT_PATH = os.path.realpath(__file__)
@@ -46,6 +47,8 @@ CACHE_FOLDER = os.path.join(
     os.environ.get('XDG_CACHE_HOME') or os.path.join(HOME, '.cache'), 'agent-session')
 INDEX_FILE = os.path.join(CACHE_FOLDER, 'index.sqlite')
 RENDER_FOLDER = os.path.join(CACHE_FOLDER, 'render')
+ARCHIVE_FILE = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.join(HOME, '.local', 'state'),
+                            'agent-session', 'archive.sqlite')
 
 ALL_AGENTS = ('claude', 'codex', 'opencode')
 DEFAULT_DAYS = 7
@@ -219,6 +222,12 @@ Options:
     -g, --grep GREP     Filter listed sessions by a regex match in their messages
     -i, --igrep GREP    Filter listed sessions by a case-insensitive regex match
     -r, --raw           Raw output
+    -N, --new           Start a session in the current directory. Use --agent
+                        or choose an installed agent when prompted
+    --connect SESSION   Join a live Codex app-server thread or Claude background
+                        session in this terminal without stopping it
+    --archive SESSION   Hide the session from Recent only
+    --unarchive SESSION Restore it to Recent when it qualifies
     --resume SESSION    Resume the session with SESSION in its directory,
                         asking to create the directory when it is missing
     --fork SESSION      Fork the session with SESSION, asking for the folder
@@ -272,6 +281,10 @@ Interactive keys:
                         enter uses the session, esc goes back to the sessions
                         listed before, the cursor on the one it was on
     enter               Use the session: asks what is to happen with it
+    ctrl-n              Start a new session in the picker's launch directory
+                        using the agent filter or asking which agent to use
+    delete              Hide the session from Recent without stopping it
+    alt-u               Restore it from another view
     tab                 Walk what is listed: the recent sessions (the start:
                         the open ones, those active within the last {RECENT_HOURS} hours
                         and the last {RECENT_FOLDER_SESSIONS} older ones of the current folder), the
@@ -285,10 +298,10 @@ Interactive keys:
                         to that session where it is still listed
     ctrl-s              Take that folder from the selected session
     ctrl-a              Walk the agent filter: all, claude, codex, opencode
-    ctrl-f              Focus the terminal of a running session, selecting its tab in Ptyxis
+    ctrl-f              Focus a local terminal (unavailable over SSH)
     ctrl-t              Take over a running session: terminate it and resume
                         it in this terminal, after asking
-    ctrl-x              Terminate a running session (SIGTERM), after asking
+    ctrl-x              Terminate a running session, after asking
     ctrl-r              Refresh sessions
     esc                 Clear an active search, exit without one
     ctrl-c              Exit
@@ -302,11 +315,10 @@ Asked for the selected session, esc stepping back one question and out of
 the first one into the picker again:
     Resume              Resume the session in its original directory,
                         asking to create it when it is missing
-    Focus terminal      In place of Resume for a running session: bring the
-                        terminal it runs in to the front, the picker stays open
-    Connect             Only for a running session inside tmux: attach this
-                        terminal to its tmux session, selecting its pane
-                        (switch-client when the picker runs in that tmux)
+    Focus terminal      Bring a local terminal to the front outside SSH
+    Connect             Join a running Codex thread on a local Unix socket,
+                        attach a Claude background job, or select and attach
+                        the agent's tmux pane. The session keeps running
     Send message        Only for a running claude: ask for a message and put it
                         into the inbox of that claude, which takes it up once
                         its turn is done; where the inbox does not take it, a
@@ -314,12 +326,12 @@ the first one into the picker again:
                         The picker stays open
     Fork                Continue it, asking for the folder and the agent, and
                         to create the folder when it is missing
-    Take over           Only for a running session: terminate it, wait for
-                        its agent to exit and resume it in this terminal; still
-                        running after {TERMINATE_WAIT_SECONDS}s, it asks whether to kill it (SIGKILL),
-                        no going back to the question before
-    Terminate           Only for a running session: send its agent SIGTERM,
-                        the picker stays open
+    Take over           Stop the session and resume here. If a standalone
+                        process still runs {TERMINATE_WAIT_SECONDS}s after SIGTERM, ask about SIGKILL
+    Terminate           Stop the session and keep the picker open. On shared
+                        Codex servers this briefly archives and restores the
+                        thread to unload it. Claude jobs use claude stop.
+                        Standalone processes get SIGTERM
     Copy                Copy raw Markdown to the clipboard
     Print               Print it, asking for rendered Markdown or raw; both
                         start with the session ID
@@ -1639,6 +1651,51 @@ def codex_live_status(path, pid):
     return 'working', None
 
 
+def codex_servers(pids):
+    """Keep app servers distinct even when only one rollout is open.
+    Only a local Unix listener can be matched to its owner before use."""
+    servers = {}
+    for pid in pids:
+        args = read_text(f'/proc/{pid}/cmdline').split('\0')[1:]
+        if 'app-server' not in args:
+            continue
+        servers[pid] = None
+        arguments = iter(args)
+        for arg in arguments:
+            if arg == '--listen':
+                address = next(arguments, '')
+            elif arg.startswith('--listen='):
+                address = arg.split('=', 1)[1]
+            else:
+                continue
+            if address.startswith('unix://'):
+                path = address[len('unix://'):] or os.path.join(
+                    CODEX_HOME, 'app-server-control', 'app-server-control.sock')
+                if os.path.isabs(path) and os.path.exists(path):
+                    # The daemon links long home paths to short socket names.
+                    servers[pid] = os.path.realpath(path)
+    return servers
+
+
+def claude_background_sessions():
+    """Claude identifies attachable jobs by a short ID separate from the
+    conversation UUID. Older versions only have interactive peers."""
+    if not os.path.isdir(os.path.join(CLAUDE_HOME, 'jobs')) or not which('claude'):
+        return []
+    try:
+        result = subprocess.run(['claude', 'agents', '--json'], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=3, check=True)
+        jobs = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exception:
+        verbose(f'claude agents: {exception}')
+        return []
+    if not isinstance(jobs, list):
+        return []
+    return [job for job in jobs if isinstance(job, dict) and job.get('kind') == 'background'
+            and job.get('state') in ('working', 'blocked', 'done')
+            and job.get('id') and job.get('sessionId')]
+
+
 class Live:
     """Which sessions are open in a running agent, and what they are doing.
     None of it is cached: it is what the sessions do right now."""
@@ -1650,9 +1707,16 @@ class Live:
         self.path = {}
         # what a running claude publishes about itself, its inbox among it
         self.peer = {}
+        self.jobs = {}
+        self.servers = {}
         processes = agent_processes() if ('codex' in agents or 'opencode' in agents) else {}
         if 'claude' in agents:
             self.load_claude()
+            for job in claude_background_sessions():
+                key = ('claude', job['sessionId'])
+                self.jobs[key] = job['id']
+                self.state[key] = {'working': 'working', 'blocked': 'waiting',
+                                   'done': 'open'}[job['state']]
         if 'codex' in agents:
             self.load_codex(processes.get('codex', []))
         if 'opencode' in agents:
@@ -1686,9 +1750,9 @@ class Live:
                 self.detail[key] = str(peer['waitingFor'])
 
     def load_codex(self, pids):
-        """Codex publishes nothing, but the process that has a session open
-        holds its file open, and the last turn event in it says whether it is
-        working on something."""
+        """A Codex process or app server holds its rollouts open. The last
+        turn event in each says whether it is working on something."""
+        self.servers = codex_servers(pids)
         # /proc names the files by their resolved paths
         codex_sessions = os.path.realpath(CODEX_SESSIONS)
         for pid in pids:
@@ -2058,6 +2122,30 @@ def repository_candidates(agents, location, index):
     return candidates
 
 
+def archived_sessions():
+    """Local exclusions from Recent survive rebuilding the session index."""
+    if not os.path.isfile(ARCHIVE_FILE):
+        return set()
+    try:
+        with closing(open_readonly(ARCHIVE_FILE)) as db:
+            return set(db.execute('SELECT agent, id FROM archived'))
+    except sqlite3.Error as exception:
+        fail(f'Cannot read {ARCHIVE_FILE}: {exception}')
+
+
+def set_archived(agent, session_id, archive):
+    try:
+        os.makedirs(os.path.dirname(ARCHIVE_FILE), mode=0o700, exist_ok=True)
+        with closing(sqlite3.connect(ARCHIVE_FILE)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS archived '
+                       '(agent TEXT, id TEXT, PRIMARY KEY (agent, id))')
+            query = ('INSERT OR IGNORE INTO archived VALUES (?, ?)' if archive else
+                     'DELETE FROM archived WHERE agent = ? AND id = ?')
+            db.execute(query, (agent, session_id))
+    except (OSError, sqlite3.Error) as exception:
+        fail(f'Cannot update {ARCHIVE_FILE}: {exception}')
+
+
 def listed_candidates(options, live, recent, index):
     """The sessions a listing is made from, newest first: the open ones as the
     agents name them, the recent ones - those last written to since `recent`,
@@ -2087,6 +2175,7 @@ def collect(options, live, index, limit=None, all_directories=False):
     session changed since the index last saw it."""
     options.settle()
     recent = time.time() - RECENT_HOURS * 3600
+    archived = archived_sessions() if options.show == 'recent' else set()
     candidates = listed_candidates(options, live, recent, index)
     directory = None
     claude_folder = None
@@ -2105,7 +2194,7 @@ def collect(options, live, index, limit=None, all_directories=False):
     reviews = options.show == 'all' or options.reviews or bool(pattern)
     rows = []
     for candidate in candidates:
-        if candidate.extra.get('hidden'):
+        if candidate.extra.get('hidden') or (candidate.agent, candidate.id) in archived:
             continue
         if directory:
             if candidate.extra.get('cwd') and not in_directory(candidate.extra['cwd'], directory):
@@ -2136,7 +2225,8 @@ def collect(options, live, index, limit=None, all_directories=False):
         for candidate in folder_candidates(options.agents, folder, recent, index):
             if older >= RECENT_FOLDER_SESSIONS:
                 break
-            if candidate.extra.get('hidden') or candidate.key in listed \
+            if candidate.extra.get('hidden') or (candidate.agent, candidate.id) in archived \
+                    or candidate.key in listed \
                     or (candidate.agent, candidate.id) in listed:
                 continue
             row = index.ensure(candidate)
@@ -2709,6 +2799,43 @@ def fork_session(agent, key, target_agent, directory, tmux=False):
     continue_with_context(agent, target_agent, key, directory, tmux)
 
 
+def codex_endpoint(live, pid):
+    """Check that the server taking the command owns this rollout."""
+    path = live.servers.get(pid)
+    if not path:
+        fail('Codex has no local app-server socket for this session')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(2)
+            connection.connect(path)
+            credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                struct.calcsize('3i'))
+            owner, uid, _ = struct.unpack('3i', credentials)
+    except OSError as exception:
+        fail(f'Cannot reach Codex app server: {exception}')
+    if owner != pid or uid != os.getuid():
+        fail('Codex socket and session belong to different processes')
+    return 'unix://' + path
+
+
+def connect_native(agent, key):
+    _, _, view = ensured_session(agent, key)
+    live = Live([agent])
+    session = (agent, view['id'])
+    require(agent)
+    if session in live.jobs:
+        exec_on_tty(['claude', 'attach', live.jobs[session]])
+    elif agent == 'codex' and session in live.pid:
+        endpoint = codex_endpoint(live, live.pid[session])
+        cwd = view['cwd']
+        if cwd and ask_create_directory(cwd):
+            exec_on_tty(['codex', 'resume', '--remote', endpoint, '-C', cwd, view['id']], cwd)
+        else:
+            fail('Session directory unavailable')
+    else:
+        fail('No native connection available for this session')
+
+
 def connect_session(agent, key):
     """Attaches this terminal to the tmux session the running agent is in,
     its window and pane made current first. A picker inside the same tmux
@@ -2734,6 +2861,8 @@ def connect_session(agent, key):
 
 def focus_session(agent, key):
     """Focus the running agent by PID. Titles help terminals with shared window owners."""
+    if over_ssh():
+        fail('Terminal focus is unavailable over SSH')
     _, _, view = ensured_session(agent, key)
     live = Live([agent])
     pid = live.pid.get((agent, view['id']))
@@ -2751,18 +2880,86 @@ def focus_session(agent, key):
         sys.exit(result.returncode)
 
 
+def codex_spawned_threads(session_id):
+    """Codex archive also follows spawn edges. Restore only descendants
+    whose rollouts were active before stopping the parent."""
+    database = codex_state_db()
+    if not database:
+        return []
+    try:
+        with closing(open_readonly(database)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").fetchone():
+                return []
+            return db.execute("""
+                WITH RECURSIVE tree(id) AS (
+                    SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?
+                    UNION
+                    SELECT child_thread_id FROM thread_spawn_edges JOIN tree ON parent_thread_id = tree.id
+                )
+                SELECT id, rollout_path FROM threads JOIN tree USING(id) WHERE archived = 0
+            """, (session_id,)).fetchall()
+    except sqlite3.Error as exception:
+        fail(f'Cannot check Codex subagents: {exception}')
+
+
+def stop_codex_thread(live, pid, session_id):
+    """Unload one thread on the shared server. Unsubscribe affects only the
+    calling client. Archive closes the thread, unarchive restores its file
+    without loading it. This is separate from the picker's local archive."""
+    endpoint = codex_endpoint(live, pid)
+    command = require('codex')
+    threads = [(session_id, live.path['codex', session_id])]
+    threads.extend((child, path) for child, path in codex_spawned_threads(session_id)
+                   if os.path.isfile(path))
+
+    def run(action, target):
+        args = [command, action, '--remote', endpoint, target]
+        try:
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exception:
+            return str(exception)
+        if result.returncode:
+            return result.stderr.strip() or f'codex {action} exited with {result.returncode}'
+
+    try:
+        problem = run('archive', session_id)
+    finally:
+        # Also recover after a partial failure or interruption.
+        failures = []
+        for target, path in threads:
+            if os.path.exists(path):
+                continue
+            issue = run('unarchive', target)
+            if issue:
+                recovery = shlex.join(['codex', 'unarchive', '--remote', endpoint, target])
+                failures.append(f'{issue}\nTo restore the session run: {recovery}')
+        if failures:
+            fail('\n'.join(failures))
+    if problem:
+        fail(f'Cannot stop Codex thread {session_id}: {problem}')
+    muted(f'Stopped Codex thread {session_id}')
+
+
 def terminate_session(agent, key, wait=False):
-    """Ends the running agent the regular way, with SIGTERM, so it can save
-    its session and restore the terminal. With wait it waits until the agent
-    is gone, and False tells it was not: asked whether to kill it, no
-    was the answer."""
+    """Stop managed sessions through their agent. Signal only standalone
+    processes and wait for exit before takeover."""
     _, _, view = ensured_session(agent, key)
     live = Live([agent])
-    pid = live.pid.get((agent, view['id']))
+    session = (agent, view['id'])
+    pid = live.pid.get(session)
+    if session in live.jobs:
+        try:
+            subprocess.run([require('claude'), 'stop', live.jobs[session]], check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exception:
+            fail(f'Cannot stop Claude session: {exception}')
+        return True
     if not pid:
         fail('Session is not running')
-    # a codex app-server holds the files of several sessions open: ending it
-    # would end the others too
+    if agent == 'codex' and pid in live.servers:
+        stop_codex_thread(live, pid, view['id'])
+        return True
+    # Never signal a shared process even if we didn't recognize its server.
     shared = sum(1 for other in live.pid.values() if other == pid)
     if shared > 1:
         fail(f'Process {pid} runs {shared} sessions, not terminating it')
@@ -2973,12 +3170,28 @@ def send_message(agent, key, text):
 TMUX_SUFFIX = '-tmux'
 
 
+def over_ssh():
+    return any(os.environ.get(name) for name in ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'))
+
+
 def tmux_by_default():
     """Whether an agent is started in a tmux session unless asked otherwise:
     over ssh, where it ends with the connection without one. Inside tmux it
     outlives the connection as it is, and without tmux there is no choice."""
-    return bool(any(os.environ.get(name) for name in ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'))
-                and not os.environ.get('TMUX') and which('tmux'))
+    return bool(over_ssh() and not os.environ.get('TMUX') and which('tmux'))
+
+
+def new_agent(agents):
+    if len(agents) == 1:
+        require(agents[0])
+        return agents[0]
+    available = [agent for agent in agents if which(agent)]
+    if not available:
+        fail('No agent installed')
+    if len(available) == 1:
+        return available[0]
+    return tty_run([require('prompt-select'), '--prompt', 'New session with:',
+                    '--no-abort-message'] + available)
 
 
 def ask_message():
@@ -2990,7 +3203,7 @@ def ask_message():
     return text if text and text.strip() else None
 
 
-def ask_session_action(running, in_tmux=False, can_send=False):
+def ask_session_action(running, in_tmux=False, can_send=False, native=None, can_focus=True):
     """Copying and printing come in a whole and a last message variant, and
     copying also as the session ID alone, that share a row, tab walking over
     them; a session open in a running agent is resumed already, so focusing
@@ -3013,7 +3226,11 @@ def ask_session_action(running, in_tmux=False, can_send=False):
     if not running:
         choices = starting
     else:
-        choices = ['focus=Focus terminal'] + (['connect=Connect'] if in_tmux else [])
+        choices = ['focus=Focus terminal'] if can_focus and not over_ssh() else []
+        if native:
+            choices.append(f'native=Connect with {native}')
+        if in_tmux:
+            choices.append('connect=Connect with tmux' if native else 'connect=Connect')
         choices += (['send=Send message'] if can_send else []) + starting + ['terminate=Terminate']
     choices += ['clipboard=Copy', 'clipboard-last=Copy last message',
                'clipboard-id=Copy session ID',
@@ -3085,14 +3302,19 @@ def session_ask(agent, key, answer_file, current_directory):
         require(command)
     open(answer_file, 'w').close()
     _, _, view = ensured_session(agent, key)
-    pid = Live([agent]).pid.get((agent, view['id']))
+    live = Live([agent])
+    session = (agent, view['id'])
+    pid = live.pid.get(session)
     in_tmux = bool(pid and tmux_pane(pid))
+    native = agent if session in live.jobs or live.servers.get(pid) else None
     step = 'action'
     action = directory = target_agent = print_format = None
     tmux = False
     while True:
         if step == 'action':
-            action = ask_session_action(bool(pid), in_tmux, can_send=agent == 'claude')
+            action = ask_session_action(session in live.state, in_tmux,
+                                        can_send=session in live.peer, native=native,
+                                        can_focus=bool(pid))
             if action is None:
                 return
             # the variant of an action that starts the agent in a tmux session
@@ -3102,7 +3324,7 @@ def session_ask(agent, key, answer_file, current_directory):
             if action == 'resume':
                 if ask_create_directory(view['cwd']):
                     break
-            elif action in ('connect', 'clipboard', 'clipboard-last', 'clipboard-id'):
+            elif action in ('connect', 'native', 'clipboard', 'clipboard-last', 'clipboard-id'):
                 break
             elif action == 'takeover':
                 # no to taking over, or to killing an agent that outlives
@@ -3173,7 +3395,7 @@ def session_run(agent, key, answer_file):
     tmux = bool(answers.get('tmux'))
     if action == 'resume':
         resume_session(agent, key, tmux)
-    elif action in ('connect', 'clipboard', 'clipboard-last', 'clipboard-id'):
+    elif action in ('connect', 'native', 'clipboard', 'clipboard-last', 'clipboard-id'):
         session_action(action, agent, key)
     elif action in ('print', 'print-last'):
         session_action(answers.get('format') + action[len('print'):], agent, key)
@@ -3260,6 +3482,8 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
         resume_session(agent, key)
     elif action == 'connect':
         connect_session(agent, key)
+    elif action == 'native':
+        connect_native(agent, key)
     else:
         fail(f'Unknown interactive action: {action}')
 
@@ -3582,8 +3806,10 @@ def browse(options, query):
         # reloads the list with a command that waits for the typing to pause
         # and searches then; fzf ends a reload still running for the next one
         search_command = list_command(options, state_file, search=True) + ' {q}'
-        keys = ('/:search,enter:use,tab:recent/repo/all/open,shift-tab:older,ctrl-space:folders,'
-                'ctrl-s:session folder,ctrl-f:focus,ctrl-t:take over,ctrl-x:terminate,ctrl-a:agent,'
+        focus_key = '' if over_ssh() else 'ctrl-f:focus,'
+        keys = ('/:search,enter:use,ctrl-n:new,delete:archive,alt-u:restore,tab:recent/repo/all/open,'
+                'shift-tab:older,ctrl-space:folders,ctrl-s:session folder,'
+                f'{focus_key}ctrl-t:take over,ctrl-x:terminate,ctrl-a:agent,'
                 'ctrl-r:refresh,esc:clear search or exit,ctrl-c:exit')
         command = [
             fzf_with_header,
@@ -3624,7 +3850,12 @@ def browse(options, query):
             # follows a colon, the actions it hands back carry parentheses
             '--bind', f'esc:transform:{state_command} --fzf-escape {reload_quoted}',
             '--bind', 'ctrl-c:abort',
-            '--bind', f'ctrl-f:execute({script} --fzf-action focus {{2}} {{3}})',
+            # No row placeholders here: starting a session works on an empty list too.
+            '--bind', f'ctrl-n:execute({state_command} --fzf-new > {answers})+transform:cat {answers}',
+            '--bind', f'delete:execute-silent({state_command} --fzf-archive {{2}} {{3}})'
+                      f'+{reload_actions}',
+            '--bind', f'alt-u:execute-silent({state_command} --fzf-unarchive {{2}} {{3}})'
+                      f'+{reload_actions}',
             '--bind', f'ctrl-t:execute({state_command} --fzf-answers {answers}'
                       f' --fzf-action takeover-ask {{2}} {{3}})'
                       f'+transform:{state_command} --fzf-answers {answers}'
@@ -3633,6 +3864,8 @@ def browse(options, query):
                       f'+{reload_actions}',
             '--bind', f'enter:transform:{enter_command}',
         ]
+        if not over_ssh():
+            command += ['--bind', f'ctrl-f:execute({script} --fzf-action focus {{2}} {{3}})']
         if query:
             command += ['--query', query]
         result = subprocess.run(command)
@@ -3699,6 +3932,16 @@ def picker_state_action(options, state_file, action, arguments):
         options.write_state(state_file)
         kind = 'show' if options.view == 'sessions' else 'hide'
         sys.stdout.write(leave + preview_action(kind, state_file) + '+' + arguments[0])
+    elif action == 'new':
+        agent = new_agent(options.agents)
+        if agent:
+            sys.stdout.write(f'become({quoted(SCRIPT_PATH, "--new", "--agent", agent)})')
+    elif action in ('archive', 'unarchive'):
+        agent, key = arguments
+        if options.view != 'folders' and agent in ALL_AGENTS:
+            candidate = candidate_for(agent, key)
+            if candidate:
+                set_archived(agent, candidate.id, action == 'archive')
     elif action == 'scope-session':
         agent, key = arguments
         if agent not in ALL_AGENTS:
@@ -4147,6 +4390,9 @@ def run_index(options):
         pass
 
 
+SESSION_ACTIONS = ('--resume', '--connect', '--fork', '--send', '--archive', '--unarchive')
+
+
 def completion(arguments):
     previous = arguments[0] if arguments else ''
     if previous in ('-a', '--agent'):
@@ -4159,10 +4405,11 @@ def completion(arguments):
     for position, argument in enumerate(arguments[1:-1], start=1):
         if argument in ('-a', '--agent') and arguments[position + 1] in ALL_AGENTS:
             agents = [arguments[position + 1]]
-    if previous not in ('--resume', '--fork', '--send'):
+    if previous not in SESSION_ACTIONS:
         print('-h --help -a --agent -l --last -n --limit -d --days -A --all-directories '
               '-c --current-directory -o --open -R --recent --repo --reviews -p --print '
-              '-P --prompt-column -g --grep -i --igrep -r --raw --resume --fork --send '
+              '-P --prompt-column -g --grep -i --igrep -r --raw -N --new '
+              + ' '.join(SESSION_ACTIONS) + ' '
               '-m --message --index --verbose')
     for candidate in discover(agents, 0):
         if not candidate.extra.get('hidden'):
@@ -4182,7 +4429,7 @@ def main(argv):
     options.agents = preselected_agents()
     options.raw = False
     session_id = None
-    resume_id = fork_id = send_id = message = None
+    direct = target_id = message = None
     last = False
     index_only = False
     days_explicit = limit_explicit = False
@@ -4239,7 +4486,7 @@ def main(argv):
             watch_port = number(argument, value(argument))
         elif argument == '--fzf-query':
             query = value(argument)
-        elif argument in ('--fzf-prompt', '--fzf-search', '--fzf-cycle-show',
+        elif argument in ('--fzf-prompt', '--fzf-new', '--fzf-search', '--fzf-cycle-show',
                           '--fzf-cycle-agent', '--fzf-cycle-days'):
             picker_action = argument[len('--fzf-'):]
         elif argument in ('--fzf-search-list', '--fzf-refit-list'):
@@ -4251,8 +4498,8 @@ def main(argv):
         elif argument in ('--fzf-escape', '--fzf-toggle-view'):
             picker_action = argument[len('--fzf-'):]
             picker_arguments = [value(argument)]
-        elif argument == '--fzf-scope-session':
-            picker_action = 'scope-session'
+        elif argument in ('--fzf-scope-session', '--fzf-archive', '--fzf-unarchive'):
+            picker_action = argument[len('--fzf-'):]
             picker_arguments = [value(argument), value(argument)]
         elif argument == '--fzf-enter':
             picker_action = 'enter'
@@ -4266,12 +4513,12 @@ def main(argv):
             options.raw = True
         elif argument in ('-l', '--last'):
             last = True
-        elif argument == '--resume':
-            resume_id = value(argument) or fail('Missing argument for --resume')
-        elif argument == '--fork':
-            fork_id = value(argument) or fail('Missing argument for --fork')
-        elif argument == '--send':
-            send_id = value(argument) or fail('Missing argument for --send')
+        elif argument in SESSION_ACTIONS or argument in ('-N', '--new'):
+            if direct:
+                fail(f'{direct} cannot be used with {argument}')
+            direct = '--new' if argument == '-N' else argument
+            if direct != '--new':
+                target_id = value(argument) or fail(f'Missing argument for {argument}')
         elif argument in ('-m', '--message'):
             message = value(argument)
         elif argument in ('-n', '--limit'):
@@ -4350,14 +4597,11 @@ def main(argv):
     elif picker_action:
         fail('The picker actions require --fzf-state')
 
-    direct = '--resume' if resume_id else '--fork' if fork_id else '--send' if send_id else None
-    if sum(1 for given in (resume_id, fork_id, send_id) if given) > 1:
-        fail('--resume, --fork and --send cannot be used together')
-    if message is not None and not send_id:
+    if message is not None and direct != '--send':
         fail('--message requires --send')
     if direct:
         for given, name in ((session_id, 'SESSION'), (last, '--last'), (options.grep, '--grep'),
-                            (options.igrep, '--igrep'), (options.print, '--print')):
+                            (options.igrep, '--igrep'), (options.print, '--print'), (index_only, '--index')):
             if given:
                 fail(f'{direct} cannot be used with {name}')
     if last and session_id:
@@ -4377,18 +4621,21 @@ def main(argv):
     if options.grep and options.igrep:
         fail('--grep and --igrep cannot be used together')
 
-    if not any(os.path.isdir(folder) for agent, folder in (
-            ('claude', CLAUDE_PROJECTS), ('codex', CODEX_SESSIONS),
-            ('opencode', os.path.dirname(OPENCODE_DB))) if agent in options.agents):
-        fail(f'No session folder found for: {" ".join(options.agents)}')
-
     if index_only:
         run_index(options)
+    elif direct == '--new':
+        agent = new_agent(options.agents)
+        if agent:
+            launch(agent, [agent], options.launch_directory, tmux_by_default())
     elif direct:
         # the session is named, so it is looked for wherever it was recorded
-        candidate = find_session(options, resume_id or fork_id or send_id, True)
+        candidate = find_session(options, target_id, True)
         if direct == '--resume':
             session_action('resume', candidate.agent, candidate.key)
+        elif direct == '--connect':
+            connect_native(candidate.agent, candidate.key)
+        elif direct in ('--archive', '--unarchive'):
+            set_archived(candidate.agent, candidate.id, direct == '--archive')
         elif direct == '--send':
             if message is None and not sys.stdin.isatty():
                 message = sys.stdin.read()

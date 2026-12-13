@@ -654,6 +654,10 @@ def test_recent_lists_the_last_older_sessions_of_the_current_folder(tmp_path):
         here = [NAMESPACE['C_DIRECTORY_HERE'] in line for line in lines[1:]]
         assert here == [row['cwd'] == '/work/here' for row in rows] == [
             True, False, True, True, True]
+        # An archived older session leaves a place for the next one.
+        with patch.dict(NAMESPACE, {'ARCHIVE_FILE': str(tmp_path / 'archive.sqlite')}):
+            NAMESPACE['set_archived']('claude', 'day', True)
+            assert recent() == ['new', 'elsewhere', 'week', 'month', 'year']
 
 
 def test_directory_is_the_name_of_its_git_repository(tmp_path):
@@ -997,3 +1001,173 @@ def test_codex_sessions_without_a_thread_are_found_once_read(tmp_path):
         row = NAMESPACE['Index']().ensure(NAMESPACE['file_candidate']('codex', str(rollout)))
         assert row['cwd'] == '/work/here'
         assert len(collect()) == 1
+
+
+def test_new_session_uses_launch_directory_and_filter_without_history(tmp_path, capsys):
+    launched = []
+    with patch.dict(NAMESPACE, {
+            'CODEX_SESSIONS': str(tmp_path / 'missing'), 'APP_NAME': 'codex-session',
+            'which': lambda name: name, 'launch': lambda *args: launched.append(args),
+            'tty_run': lambda command: 'claude'}), patch.dict(os.environ, {}, clear=True):
+        assert NAMESPACE['main'](['--new']) == 0
+        assert launched.pop() == ('codex', ['codex'], os.getcwd(), False)
+        assert NAMESPACE['main'](['-N', '-a', 'opencode']) == 0
+        assert launched.pop() == ('opencode', ['opencode'], os.getcwd(), False)
+        options = NAMESPACE['Options']()
+        options.current_directory = str(tmp_path)
+        options.current_directory_only = True
+        state = str(tmp_path / 'state')
+        options.write_state(state)
+        NAMESPACE['main'](['--fzf-state', state, '--fzf-new'])
+        assert capsys.readouterr().out.endswith('--new --agent claude)')
+        with patch.dict(NAMESPACE, {'tty_run': lambda command: None}):
+            NAMESPACE['main'](['--fzf-state', state, '--fzf-new'])
+            assert not capsys.readouterr().out
+
+
+def test_ssh_removes_focus_but_keeps_connections():
+    for name in ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'):
+        env = {name: 'set', 'TMUX': 'inside'}
+        choices = session_choices(True, True, environment=env)
+        assert 'Focus terminal' not in choices
+        assert choices[0] == 'Connect'
+        calls = []
+        with patch.dict(os.environ, env, clear=True), patch.dict(NAMESPACE, {
+                'tty_run': lambda cmd: calls.append(cmd), 'which': lambda cmd: None}):
+            NAMESPACE['ask_session_action'](True, True, native='codex')
+        assert 'native=Connect with codex' in calls[0]
+        assert 'connect=Connect with tmux' in calls[0]
+        assert 'focus=Focus terminal' not in calls[0]
+
+
+def test_archive_is_local_persistent_and_only_filters_recent(tmp_path):
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1), 'two': (WORK, 2)})
+    settings['ARCHIVE_FILE'] = str(tmp_path / 'state' / 'archive.sqlite')
+    with patch.dict(NAMESPACE, settings):
+        path = tmp_path / 'codex' / 'sessions' / 'rollout-one.jsonl'
+        original = path.read_bytes()
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        options.show = 'recent'
+        state = str(tmp_path / 'picker')
+        options.write_state(state)
+        live = OpenSessions(path)
+        index = NAMESPACE['Index']()
+
+        def ids(show, limit=None):
+            options.show = show
+            return [r['id'] for r in NAMESPACE['collect'](options, live, index, limit)]
+
+        main = NAMESPACE['main']
+        main(['--fzf-state', state, '--fzf-archive', 'folder', str(tmp_path)])
+        assert ids('recent') == ['one', 'two']
+        main(['--fzf-state', state, '--fzf-archive', 'codex', str(path)])
+        assert ids('recent', 1) == ['two']
+        assert ids('all') == ['one', 'two']
+        assert ids('open') == ['one']
+        main(['--agent', 'codex', '--unarchive', 'one'])
+        assert ids('recent') == ['one', 'two']
+        main(['--agent', 'codex', '--archive', 'one'])
+        main(['--fzf-state', state, '--fzf-unarchive', 'codex', str(path)])
+        NAMESPACE['set_archived']('claude', 'one', True)
+        assert ids('recent') == ['one', 'two']
+        assert path.read_bytes() == original
+
+
+def test_claude_native_connection_uses_background_job_id(tmp_path):
+    jobs = [{'kind': 'interactive', 'id': 'bad', 'sessionId': 'foreground', 'state': 'working'},
+            {'kind': 'background', 'id': 'short', 'sessionId': 'uuid', 'state': 'blocked'},
+            {'kind': 'background', 'id': 'old', 'sessionId': 'old', 'state': 'stopped'}]
+    (tmp_path / 'jobs').mkdir()
+    commands = []
+    with patch.dict(NAMESPACE, {
+            'CLAUDE_HOME': str(tmp_path), 'CLAUDE_PEERS': str(tmp_path / 'sessions'),
+            'which': lambda cmd: cmd, 'exec_on_tty': commands.append,
+            'ensured_session': lambda *args: (None, None, {'id': 'uuid'})}), \
+            patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(jobs))) as run:
+        live = Live(['claude'])
+        assert live.state == {('claude', 'uuid'): 'waiting'}
+        assert run.call_args.args[0] == ['claude', 'agents', '--json']
+        NAMESPACE['connect_native']('claude', 'key')
+        assert commands == [['claude', 'attach', 'short']]
+        assert NAMESPACE['terminate_session']('claude', 'key')
+        assert run.call_args.args[0] == ['claude', 'stop', 'short']
+
+
+def test_shared_codex_connect_and_takeover_never_signal_server(tmp_path):
+    import socket
+    import sqlite3
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1), 'other': (WORK, 2)})
+    base = tmp_path / 'codex'
+    control = base / 'app-server-control'
+    control.mkdir()
+    sock = str(control / 'app-server-control.sock')
+    # Linux Unix socket paths have a 108-byte limit, independent of the test root.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir='/tmp') as folder, socket.socket(socket.AF_UNIX) as server:
+        server.bind(folder + '/control')
+        server.listen()
+        os.symlink(folder + '/control', sock)
+        pid = os.getpid()
+        paths = {name: base / 'sessions' / f'rollout-{name}.jsonl'
+                 for name in ('one', 'child', 'other')}
+        paths['child'].touch()
+        with sqlite3.connect(base / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads (id, rollout_path, archived)')
+            db.execute('CREATE TABLE thread_spawn_edges (parent_thread_id, child_thread_id)')
+            db.execute("INSERT INTO thread_spawn_edges VALUES ('one', 'child'), ('one', 'old')")
+            db.execute("INSERT INTO threads VALUES ('child', ?, 0), ('old', 'old', 1)",
+                       (str(paths['child']),))
+        live = Live([])
+        live.pid = {('codex', name): pid for name in paths}
+        live.path = {('codex', name): str(path) for name, path in paths.items()}
+        commands = []
+
+        def codex(command, **kwargs):
+            commands.append(command)
+            if command[1] == 'archive':
+                for name in ('one', 'child'):
+                    paths[name].rename(base / name)
+            else:
+                name = command[-1]
+                (base / name).rename(paths[name])
+            return subprocess.CompletedProcess(command, 0)
+
+        settings.update({'Live': lambda agents: live, 'require': lambda command: command,
+                         'read_text': lambda path: 'codex\0app-server\0--listen\0unix://\0',
+                         'exec_on_tty': lambda cmd, cwd: commands.append(cmd),
+                         'ensured_session': lambda *args: (None, None, {'id': 'one', 'cwd': folder})})
+        with patch.dict(NAMESPACE, settings), patch.object(os, 'kill') as kill, \
+                patch.object(subprocess, 'run', side_effect=codex):
+            live.servers = NAMESPACE['codex_servers']([pid])
+            NAMESPACE['connect_native']('codex', 'key')
+            assert commands == [['codex', 'resume', '--remote', 'unix://' + folder + '/control',
+                                 '-C', folder, 'one']]
+            assert NAMESPACE['take_over']('codex', 'key')
+            assert [(cmd[1], cmd[-1]) for cmd in commands[1:]] == [
+                ('archive', 'one'), ('unarchive', 'one'), ('unarchive', 'child')]
+            assert all(path.exists() for path in paths.values())
+            kill.assert_not_called()
+
+
+def test_codex_refuses_unverified_server_and_reports_failed_restore(tmp_path, capsys):
+    import pytest
+    live = Live([])
+    live.pid = {('codex', 'one'): 123}
+    live.path = {('codex', 'one'): str(tmp_path / 'rollout-one.jsonl')}
+    live.servers = {123: None}
+    with patch.dict(NAMESPACE, {'Live': lambda agents: live, 'require': lambda name: name,
+                                'ensured_session': lambda *args: (None, None, {'id': 'one'}),
+                                'codex_spawned_threads': lambda session_id: []}), \
+            patch.object(os, 'kill') as kill, patch.object(subprocess, 'run') as run:
+        with pytest.raises(SystemExit):
+            NAMESPACE['terminate_session']('codex', 'key')
+        run.assert_not_called()
+        run.side_effect = [subprocess.CompletedProcess([], 0),
+                           subprocess.CompletedProcess([], 1, stderr='failed')]
+        with patch.dict(NAMESPACE, {'codex_endpoint': lambda *args: 'unix://'}), \
+                pytest.raises(SystemExit):
+            NAMESPACE['terminate_session']('codex', 'key')
+        assert 'codex unarchive --remote unix:// one' in capsys.readouterr().err
+        kill.assert_not_called()
