@@ -2,16 +2,23 @@
 """Keep a NetworkManager uplink and verified internal HTTPS available."""
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fcntl
 from getpass import getpass
+import json
 import os
 from pathlib import Path
 import pwd
+import re
+import select
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from urllib.parse import urlsplit
@@ -22,7 +29,6 @@ gi.require_version("NM", "1.0")
 from gi.repository import Gio, GLib, NM
 
 NAME = "work-link"
-UNIT = f"{NAME}.service"
 AUTH_LIMIT = 2
 CREDENTIAL_RETRY = 5
 ALERT_DELAY = 600
@@ -32,6 +38,8 @@ OTP_WINDOW = 35
 UPGRADE_INTERVAL = 120
 UPGRADE_BACKOFF = 600
 UPGRADE_SIGNAL = 50
+WAKE_WINDOW = 30
+LOGIN = "org.freedesktop.login1"
 OPENVPN = "org.freedesktop.NetworkManager.openvpn"
 VPN_PLUGIN = "org.freedesktop.NetworkManager.VPN.Plugin"
 WIFI = "802-11-wireless"
@@ -43,10 +51,34 @@ def user_path(variable, default):
     return Path(os.environ.get(variable) or Path.home() / default) / NAME
 
 
+def load_probe_urls(key):
+    try:
+        result = subprocess.run(
+            ["secret-tool", "lookup", "type", NAME, "name", key],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("Could not read HTTPS probes from the keyring.") from None
+    if result.returncode or not result.stdout.strip():
+        raise ValueError("HTTPS probes missing or keyring locked.")
+    try:
+        urls = result.stdout.decode("ascii").splitlines()
+        for url in urls:
+            # Each URL goes inside one quoted curl config value on stdin.
+            if not url.isprintable() or any(c in url for c in ('"', '\\', ' ')):
+                raise ValueError
+            parts = urlsplit(url)
+            if parts.scheme != "https" or not parts.hostname or parts.username is not None:
+                raise ValueError
+        return tuple(dict.fromkeys(urls))
+    except ValueError:
+        raise ValueError("Invalid HTTPS probe in the keyring.") from None
+
+
 @dataclass(frozen=True)
 class Config:
     vpn_profile: str
-    probe_url: str
+    probe_urls: tuple[str, ...] = field(repr=False)
     wifi_profiles: list[str]
     credential_command: list[str]
 
@@ -54,20 +86,21 @@ class Config:
     def load(cls, path):
         try:
             data = tomllib.loads(path.read_text())
-            config = cls(**data)
-            url = urlsplit(config.probe_url)
-            if url.scheme != "https" or not url.hostname or url.username or url.password:
+            key = data.pop("probe_urls_key", None)
+            if not isinstance(key, str) or not key or "\0" in key:
                 raise ValueError
-            if not isinstance(config.vpn_profile, str) or not config.vpn_profile:
+            if set(data) != {"vpn_profile", "wifi_profiles", "credential_command"}:
                 raise ValueError
-            for values in (config.wifi_profiles, config.credential_command):
+            if not isinstance(data["vpn_profile"], str) or not data["vpn_profile"]:
+                raise ValueError
+            for values in (data["wifi_profiles"], data["credential_command"]):
                 if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
                     raise ValueError
-            return config
         except FileNotFoundError:
             raise ValueError(f"Create the configuration at {path}.") from None
-        except (TypeError, ValueError, AttributeError):
+        except ValueError:
             raise ValueError("Invalid configuration. See the work-link README example.") from None
+        return cls(probe_urls=load_probe_urls(key), **data)
 
 
 class AuthBudget:
@@ -119,7 +152,8 @@ class Reporter:
 
     def __call__(self, label, message):
         if not self.quiet and (label, message) != self.last:
-            colors = {"Wi-Fi": "36", "VPN": "35", "Ready": "32", "Waiting": "33", "Blocked": "31"}
+            colors = {"Wi-Fi": "36", "VPN": "35", "Ready": "32", "Waiting": "33", "Blocked": "31",
+                      "Queued": "33", "Running": "36"}
             field = f"{label:>7}"
             if self.color:
                 field = f"\033[1;{colors.get(label, '37')}m{field}\033[0m"
@@ -213,6 +247,11 @@ class Snapshot:
     portal: bool = False
     choices: tuple = ()
     offline_by_choice: bool = False
+    vpn_path: str = ""
+    vpn_rx_packets: int | None = None
+    wifi_path: str = ""
+    wifi_uuid: str = ""
+    wifi_pending: bool = False
 
 
 def matches(profile, name):
@@ -220,23 +259,44 @@ def matches(profile, name):
 
 
 class Network:
+    wake_reason = None
+    wait_loop = None
+
     def client(self):
         client = NM.Client.new(None)
         if not client.get_nm_running():
             raise ValueError("NetworkManager is unavailable.")
         return client
 
+    @staticmethod
+    def vpn_rx_packets(client, vpn):
+        # NM lists the underlying Wi-Fi/Ethernet device on the VPN connection.
+        # The tunnel device shares the VPN's IP configuration object.
+        ip = vpn.get_ip4_config() or vpn.get_ip6_config()
+        if not ip:
+            return None
+        for device in client.get_devices():
+            if device.get_device_type() != NM.DeviceType.TUN:
+                continue
+            if ip not in (device.get_ip4_config(), device.get_ip6_config()):
+                continue
+            try:
+                return int(Path("/sys/class/net", device.get_iface(), "statistics/rx_packets").read_text())
+            except (OSError, ValueError):
+                return None  # The device can disappear during a reconnect.
+        return None
+
     def snapshot(self, config):
         client = self.client()
         active = client.get_active_connections()
-        wifi = next((c.get_id() for c in active if c.get_connection_type() == WIFI
-                     and c.get_state() == NM.ActiveConnectionState.ACTIVATED), "")
-        vpn = next((c.get_state().value_nick for c in active if c.get_vpn()
-                    and matches(c, config.vpn_profile)), "")
+        wireless = [c for c in active if c.get_connection_type() == WIFI]
+        wifi = next((c for c in wireless if c.get_state() == NM.ActiveConnectionState.ACTIVATED), None)
+        pending = any(c.get_state() == NM.ActiveConnectionState.ACTIVATING for c in wireless)
+        vpn = next((c for c in active if c.get_vpn() and matches(c, config.vpn_profile)), None)
         primary = self.uplink(client)
         wifi_enabled = client.networking_get_enabled() and client.wireless_get_enabled()
         choices = []
-        if not wifi and wifi_enabled:
+        if not wifi and not pending and wifi_enabled:
             for name in config.wifi_profiles:
                 for device in client.get_devices():
                     if (device.get_device_type() != NM.DeviceType.WIFI
@@ -248,12 +308,67 @@ class Network:
                             if choice not in choices:
                                 choices.append(choice)
         return Snapshot(
-            primary.get_path() if primary else "", wifi, vpn,
+            primary.get_path() if primary else "", wifi.get_id() if wifi else "", vpn.get_state().value_nick if vpn else "",
             client.get_connectivity() == NM.ConnectivityState.PORTAL, tuple(choices),
             offline_by_choice=not primary and not wifi_enabled,
+            vpn_path=vpn.get_path() if vpn else "",
+            vpn_rx_packets=self.vpn_rx_packets(client, vpn) if vpn else None,
+            wifi_path=wifi.get_path() if wifi else "",
+            wifi_uuid=wifi.get_uuid() if wifi else "",
+            wifi_pending=pending,
         )
 
-    def wait(self, seconds=12):
+    @staticmethod
+    def automatic_wifi(uuid):
+        # libnm exposes the profile and activation path but not who requested it.
+        # Only trust a positive autoconnect record. Leave ambiguous choices alone.
+        pattern = (rf'policy: auto-activating connection .*\({re.escape(uuid)}\)$'
+                   rf'|audit: op="connection-(add-)?activate" uuid="{re.escape(uuid)}".*result="success"')
+        try:
+            result = subprocess.run(
+                ["journalctl", "--boot", "--identifier=NetworkManager", "--output=cat", "--no-pager",
+                 "--lines=1", "--grep", pattern], capture_output=True, timeout=1)
+            return result.returncode == 0 and b"policy: auto-activating connection" in result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def session_signal(self, _bus, _sender, _path, _interface, signal, params):
+        values = params.unpack()
+        if signal == "PrepareForSleep" and not values[0]:
+            self.wake_reason = "Resumed"
+        elif signal == "PropertiesChanged" and values[1].get("LockedHint") is False:
+            self.wake_reason = "Session unlocked"
+        else:
+            return
+        if self.wait_loop:
+            self.wait_loop.quit()
+
+    @contextmanager
+    def session_events(self):
+        subscriptions = []
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            subscriptions.append(bus.signal_subscribe(
+                LOGIN, LOGIN + ".Manager", "PrepareForSleep", "/org/freedesktop/login1",
+                None, Gio.DBusSignalFlags.NONE, self.session_signal))
+            props = "org.freedesktop.DBus.Properties"
+            display = bus.call_sync(
+                LOGIN, "/org/freedesktop/login1/user/self", props, "Get",
+                GLib.Variant("(ss)", (LOGIN + ".User", "Display")), None,
+                Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
+            if display[0]:
+                subscriptions.append(bus.signal_subscribe(
+                    LOGIN, props, "PropertiesChanged", display[1], LOGIN + ".Session",
+                    Gio.DBusSignalFlags.NONE, self.session_signal))
+        except GLib.Error:
+            pass  # NetworkManager and the periodic check still work without logind.
+        try:
+            yield
+        finally:
+            for subscription in subscriptions:
+                bus.signal_unsubscribe(subscription)
+
+    def wait(self, seconds=12, listener=None):
         """Wake early on NetworkManager changes and periodically recheck HTTPS."""
         client = self.client()
         loop = GLib.MainLoop()
@@ -263,12 +378,20 @@ class Network:
 
         handlers = [
             client.connect(f"notify::{prop}", wake)
-            for prop in ("active-connections", "state", "wireless-enabled", "connectivity")
+            for prop in ("active-connections", "primary-connection", "activating-connection",
+                         "state", "wireless-enabled", "connectivity")
         ]
         timer = GLib.timeout_add(max(1, int(seconds * 1000)), wake)
+        incoming = None
         try:
+            if listener is not None:
+                self.wait_loop = loop
+                incoming = GLib.io_add_watch(listener.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, wake)
             loop.run()
         finally:
+            self.wait_loop = None
+            if incoming:
+                GLib.source_remove(incoming)
             GLib.source_remove(timer)
             for handler in handlers:
                 client.disconnect(handler)
@@ -419,19 +542,37 @@ class Network:
             raise ValueError("Specify a unique saved Wi-Fi profile name or UUID.")
         return self.wifi_up(profiles[0].get_uuid(), wait=45)
 
-    def probe(self, url):
-        try:
-            result = subprocess.run(
-                ["curl", "-q", "--noproxy", "*", "--proto", "=https", "--head",
-                 "--silent", "--output", "/dev/null", "--connect-timeout", "4",
-                 "--max-time", "6", "--write-out", "%{http_code}", "--", url],
-                capture_output=True, timeout=7,
-            )
-            return result.returncode == 0 and (
-                result.stdout.startswith((b"2", b"3")) or result.stdout == b"401"
-            )
-        except subprocess.TimeoutExpired:
-            return False
+    def probe(self, urls, *, vpn_active=False, quick=False):
+        # Slow DNS and TLS handshakes can take several seconds each over OpenVPN.
+        connect, total = (12, 16) if vpn_active else (4, 6)
+        if quick:
+            connect = total = 2
+        # Keep names out of argv and the journal. Each transfer has its own
+        # exit status, so one broken endpoint cannot mask a verified response.
+        config = ''.join(f'url = "{url}"\noutput = /dev/null\n' for url in urls)
+        # curl buffers --write-out on stdout even with --no-buffer. Send each
+        # result to its unbuffered stderr pipe so we can cancel the other transfers.
+        cmd = ["curl", "-q", "--noproxy", "*", "--proto", "=https", "--head",
+               "--silent", "--globoff", "--parallel", "--connect-timeout", str(connect),
+               "--max-time", str(total), "--write-out", "%{stderr}%{exitcode} %{http_code}\\n", "--config", "-"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as curl:
+            try:
+                curl.stdin.write(config.encode("ascii"))
+                curl.stdin.close()
+                deadline = time.monotonic() + total + 1
+                output = b""
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if not select.select([curl.stderr], [], [], remaining)[0]:
+                        break
+                    chunk = curl.stderr.read1(4096)
+                    if not chunk:
+                        break
+                    output += chunk
+                    if re.search(rb"(?m)^0 (?:[23][0-9]{2}|401)\n", output):
+                        return True
+                return False
+            finally:
+                curl.kill()  # The context manager waits for this child only.
 
     def vpn_up(self, profile_name, uplink, password, reserve):
         client = self.client()
@@ -459,8 +600,10 @@ class Network:
             agent.password = None
             agent.destroy()
 
-    def vpn_down(self, profile_name):
+    def vpn_down(self, profile_name, *, expected_path=None):
         for connection in self.client().get_active_connections():
+            if expected_path is not None and connection.get_path() != expected_path:
+                continue
             if connection.get_vpn() and matches(connection, profile_name):
                 cmd = ["nmcli", "--wait", "10", "connection", "down", "apath", connection.get_path()]
                 try:
@@ -609,6 +752,9 @@ class Keeper:
         self.retry_at = 0
         self.delay = 15
         self.wifi_retry_at = 0
+        self.wifi_path = ""
+        self.manual_wifi = False
+        self.fast_until = 0
         self.background = background
         self.failed_check = False
         self.notify = notify
@@ -616,6 +762,7 @@ class Keeper:
         self.rejected = False
         self.auth_retry_at = 0
         self.stale_since = None
+        self.stale_sample = None
         self.upgrade_at = 0
         self.upgrade_failed = {}
         self.clear_alert()
@@ -656,9 +803,52 @@ class Keeper:
         self.retry_at = self.clock() + self.delay
         self.delay = min(self.delay * 2, 120)
 
+    def wake(self, reason):
+        self.report("Waiting", f"{reason}. Checking the network.")
+        self.fast_until = self.clock() + WAKE_WINDOW
+        self.wifi_retry_at = self.retry_at = 0
+        self.delay = 15
+        self.stale_since = None
+        # auth_retry_at and the persistent attempt budget still apply.
+
+    def track_wifi(self, snapshot, automatic_uuid=None):
+        if snapshot.wifi_path == self.wifi_path:
+            return
+        self.wifi_path = snapshot.wifi_path
+        self.manual_wifi = bool(snapshot.wifi_path and snapshot.wifi_uuid != automatic_uuid
+                                and not self.network.automatic_wifi(snapshot.wifi_uuid))
+        self.wifi_retry_at = self.upgrade_at = 0
+        if self.manual_wifi:
+            self.report("Wi-Fi", f"Keeping {snapshot.wifi} until it disconnects.")
+
+    def check_stale_vpn(self, snapshot):
+        # Sample after the failed probe. A slow reply or a concurrent reconnect
+        # during the probe must prevent us from tearing down a working tunnel.
+        current = self.network.snapshot(self.config)
+        if (current.vpn != "activated" or current.uplink != snapshot.uplink
+                or current.vpn_path != snapshot.vpn_path):
+            self.stale_since = None
+            return
+        sample = current.vpn_path, current.vpn_rx_packets
+        if self.stale_since is None or sample != self.stale_sample:
+            self.stale_sample = sample
+            self.stale_since = self.clock()
+            return
+        if self.clock() - self.stale_since < STALE_VPN_DELAY:
+            return
+        # A silently dropped TCP session can stay "activated" for 15 minutes.
+        self.report("VPN", "Internal HTTPS stays unavailable. Restarting the VPN.")
+        self.vpn_restarted = True
+        self.network.vpn_down(self.config.vpn_profile, expected_path=current.vpn_path)
+        self.stale_since = None
+        self.failed_check = True
+        self.retry_at = 0
+
     def step(self, ask=False):
         snapshot = self.network.snapshot(self.config)
+        self.track_wifi(snapshot)
         if not snapshot.wifi and snapshot.choices and self.clock() >= self.wifi_retry_at:
+            selected = None
             for choice in snapshot.choices:
                 # GNOME or NetworkManager may have started a connection meanwhile.
                 current = self.network.snapshot(self.config)
@@ -669,21 +859,30 @@ class Keeper:
                     continue  # A failed switch to it left this Wi-Fi. Try the fallbacks first.
                 self.report("Wi-Fi", f"Connecting to {name}…")
                 if self.network.wifi_up(uuid, iface):
+                    selected = uuid
                     break
             self.wifi_retry_at = self.clock() + 30
             snapshot = self.network.snapshot(self.config)
-        elif snapshot.wifi and self.background and self.clock() >= self.upgrade_at:
+            self.track_wifi(snapshot, selected)
+        elif (snapshot.wifi and self.background and not self.manual_wifi and not snapshot.wifi_pending
+              and self.clock() >= self.upgrade_at):
             self.upgrade_at = self.clock() + UPGRADE_INTERVAL
             backed_off = {uuid for uuid, until in self.upgrade_failed.items() if self.clock() < until}
             choice = self.network.better_wifi(self.config, backed_off)
             if choice:
                 uuid, iface, name = choice
+                if snapshot.wifi_path:
+                    current = self.network.snapshot(self.config)
+                    if current.wifi_path != snapshot.wifi_path or current.wifi_pending:
+                        return False
                 self.report("Wi-Fi", f"{name} is in range. Switching from {snapshot.wifi}…")
-                if not self.network.wifi_up(uuid, iface):
+                switched = self.network.wifi_up(uuid, iface)
+                if not switched:
                     self.upgrade_failed[uuid] = self.clock() + UPGRADE_BACKOFF
                     # NetworkManager may have left the old network after a failed switch.
                     self.wifi_retry_at = 0
                 snapshot = self.network.snapshot(self.config)
+                self.track_wifi(snapshot, uuid if switched else None)
 
         if snapshot.uplink != self.uplink:
             self.uplink = snapshot.uplink
@@ -705,7 +904,9 @@ class Keeper:
             return False
         if snapshot.vpn != "activated":
             self.stale_since = None
-        if self.network.probe(self.config.probe_url):
+        quick = self.background and not snapshot.vpn and self.clock() < self.fast_until
+        if self.network.probe(self.config.probe_urls, vpn_active=snapshot.vpn == "activated", quick=quick):
+            self.fast_until = 0
             self.delay = 15
             self.failed_check = False
             self.stale_since = None
@@ -715,20 +916,11 @@ class Keeper:
             return True
         if snapshot.vpn:
             self.report("Waiting", "VPN is active or starting. Internal HTTPS is unavailable.")
-            self.unavailable()
-            if snapshot.vpn == "activated" and self.stale_since is None:
-                self.stale_since = self.clock()
-            if (self.background and snapshot.vpn == "activated" and not self.vpn_restarted
-                    and self.clock() - self.stale_since >= STALE_VPN_DELAY):
-                # A VPN over a silently dropped TCP session stays "activated"
-                # until TCP gives up, often 15 minutes later. Redial once.
-                self.vpn_restarted = True
-                self.report("VPN", "Internal HTTPS stays unavailable. Restarting the VPN.")
-                self.network.vpn_down(self.config.vpn_profile)
-                self.stale_since = None
-                self.failed_check = True
-                self.retry_at = 0
-            return False
+            if snapshot.vpn != "activated":
+                return self.unavailable()
+            if self.background and not self.vpn_restarted:
+                self.check_stale_vpn(snapshot)
+            return self.unavailable("Internal HTTPS remains unavailable with the VPN connected.")
         if snapshot.portal:
             self.report("Waiting", "Sign in to the Wi-Fi portal in GNOME.")
             self.clear_alert()
@@ -736,7 +928,7 @@ class Keeper:
         if self.background and not self.failed_check:
             # DNS and enterprise network policy can lag Wi-Fi activation.
             self.failed_check = True
-            self.retry_at = self.clock() + 4
+            self.retry_at = self.clock() + (1 if quick else 4)
             self.report("Waiting", "Internal HTTPS unavailable. Checking again before dialling.")
             return self.unavailable()
 
@@ -772,11 +964,13 @@ class Keeper:
             self.budget.write(0)
             self.rejected = False
             self.delay = 15
-            if self.network.probe(self.config.probe_url):
+            if self.network.probe(self.config.probe_urls, vpn_active=True, quick=self.background):
+                self.fast_until = 0
                 self.clear_alert()
                 self.report("Ready", "Internal HTTPS reachable through VPN.")
                 return True
             self.report("Waiting", "VPN connected. Waiting for internal HTTPS.")
+            self.retry_at = self.clock() + 1
             return self.unavailable()
         self.report("VPN", outcome.capitalize() + ".")
         self.defer()
@@ -802,6 +996,305 @@ def completion(prev, *words):
     return options + ([] if command else list(COMMANDS))
 
 
+# Abstract Unix sockets disappear on exit, including a crash. Both ends check
+# kernel-provided credentials before exchanging requests or interactive input.
+ADDRESS = f"\0work-link-{os.getuid()}"
+
+
+def check_peer(peer):
+    _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.getuid():
+        raise PermissionError("Unexpected work-link peer.")
+
+
+def send(peer, *message):
+    peer.sendall(json.dumps(message).encode())
+
+
+def receive(peer):
+    data = peer.recv(65536)
+    if not data:
+        raise ConnectionError("Work-link connection closed.")
+    message = json.loads(data)
+    if not isinstance(message, list) or not message:
+        raise ValueError("Invalid work-link message.")
+    return message
+
+
+def client_command(args, report):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+        try:
+            peer.connect(ADDRESS)
+        except (ConnectionRefusedError, FileNotFoundError):
+            return None  # Never replay a command after connecting.
+        check_peer(peer)
+        send(peer, args.command, args.wifi, args.ask, args.follow)
+        can_ask = args.ask
+        can_reload = args.command == "reload-driver"
+        while True:
+            kind, *values = receive(peer)
+            if kind == "exit":
+                return values[0]
+            if kind == "report":
+                report(*values)
+            elif kind == "ask" and can_ask:
+                can_ask = False
+                send(peer, credentials(None, True))
+            elif kind == "reload" and can_reload:
+                # sudo needs the terminal. Never accept commands or module names from the peer.
+                can_reload = False
+                send(peer, *Network().reload_driver())
+            else:
+                raise ValueError("Unexpected work-link response.")
+
+
+def status(config, network, budget, report):
+    snapshot = network.snapshot(config)
+    report("Wi-Fi", snapshot.wifi or "Disconnected")
+    report("VPN", f"{snapshot.vpn or 'disconnected'} · {budget.used()}/{AUTH_LIMIT} attempts used")
+    healthy = bool(snapshot.uplink and network.probe(config.probe_urls, vpn_active=snapshot.vpn == "activated"))
+    report("Ready" if healthy else "Waiting", f"Internal HTTPS {'reachable' if healthy else 'unavailable'}.")
+    return 0 if healthy else 1
+
+
+def reset_auth(budget, report):
+    with budget.lock():
+        budget.write(0)
+    report("VPN", "Authentication attempts reset.")
+    return 0
+
+
+def dial(args, keeper, peer=None):
+    config, network, budget, report = keeper.config, keeper.network, keeper.budget, keeper.report
+    with budget.lock():
+        if args.command == "reconnect" and budget.used() >= AUTH_LIMIT:
+            keeper.blocked()  # Keep the current link: a new VPN attempt is not allowed.
+            return 1
+        if args.command != "connect":
+            report("VPN", "Disconnecting…")
+            if not network.vpn_down(config.vpn_profile):
+                raise ValueError("VPN deactivation failed.")
+        if args.command == "reload-driver":
+            report("Wi-Fi", "Reloading the Wi-Fi driver…")
+            if peer:
+                send(peer, "reload")
+                modules, adapters = receive(peer)
+                if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules) or not isinstance(adapters, int):
+                    raise ValueError("Invalid driver response.")
+            else:
+                modules, adapters = network.reload_driver()
+            report("Wi-Fi", f"Reloaded {', '.join(modules)}. Waiting for Wi-Fi…")
+            network.wait_until(lambda: network.wifi_devices() >= adapters
+                               and (args.wifi or network.snapshot(config).uplink))
+        elif args.command == "reconnect" and not args.wifi:
+            report("Wi-Fi", "Reconnecting the uplink…")
+            if not network.uplink_up():
+                report("Waiting", "Uplink reactivation did not finish. Waiting for an uplink…")
+                network.wait_until(lambda: network.snapshot(config).uplink)
+        if args.wifi:
+            report("Wi-Fi", f"Connecting to {args.wifi}…")
+            if not network.choose_wifi(args.wifi):
+                raise ValueError("Wi-Fi activation failed.")
+            chosen = network.snapshot(config)
+            if chosen.wifi_path:
+                keeper.wifi_path = chosen.wifi_path
+                keeper.manual_wifi = True
+        # Explicit requests can skip ordinary backoff. The OTP cooldown and
+        # persistent budget are enforced independently inside step().
+        keeper.retry_at = 0
+        return 0 if keeper.step(ask=args.ask) else 1
+
+
+class Service:
+    def __init__(self, keeper):
+        self.keeper = keeper
+        self.log = keeper.report
+        self.recent = deque(maxlen=10)
+        self.followers = set()
+        self.pending = deque()
+        self.lock = threading.Lock()
+        self.activity = None
+        keeper.report = self.broadcast
+
+    def accept_clients(self, listener, signal):
+        # NetworkManager and subprocess calls can block. Only accept and report
+        # from this thread. All commands still execute on the GLib thread.
+        while True:
+            ready, _, _ = select.select([listener, signal], [], [])
+            if signal in ready:
+                return
+            peer, _ = listener.accept()
+            try:
+                check_peer(peer)
+                peer.setblocking(False)
+                with self.lock:
+                    if len(self.pending) >= 32:
+                        send(peer, "report", "Blocked", "The work-link queue is full.")
+                        send(peer, "exit", 1)
+                        peer.close()
+                        continue
+                    queued = bool(self.activity or self.pending)
+                    if queued:
+                        send(peer, "report", "Queued", self.activity or "Another command is pending.")
+                    self.pending.append((peer, queued))
+                signal.sendall(b"+")
+            except OSError:
+                peer.close()
+
+    def progress(self, message):
+        with self.lock:
+            self.activity = message
+            for peer, _ in self.pending:
+                try:
+                    send(peer, "report", "Queued", message)
+                except OSError:
+                    peer.close()  # A disconnected terminal must not stall the watcher.
+
+    def broadcast(self, label, message):
+        if self.activity:
+            self.progress(f"{label} · {message}")
+        if self.recent and self.recent[-1] == (label, message):
+            return
+        self.log(label, message)
+        self.recent.append((label, message))
+        for peer in self.followers.copy():
+            try:
+                send(peer, "report", label, message)
+            except OSError:
+                self.followers.remove(peer)
+                peer.close()
+
+    def command(self, peer, args):
+        keeper = self.keeper
+
+        def report(label, message):
+            send(peer, "report", label, message)
+            if args.command != "status":
+                self.broadcast(label, message)
+
+        def ask_terminal(_config, _ask):
+            send(peer, "ask")
+            password, = receive(peer)
+            if password is not None and (not isinstance(password, str) or len(password) > 4096
+                                         or any(c in password for c in "\r\n\0")):
+                raise ValueError("Invalid terminal response.")
+            return password
+
+        if args.command == "status":
+            return status(keeper.config, keeper.network, keeper.budget, report)
+        if args.command == "reset-auth":
+            reset_auth(keeper.budget, report)
+            keeper.rejected = False
+            keeper.retry_at = 0
+            keeper.clear_alert()
+            return 0
+        source = keeper.credential_source
+        try:
+            keeper.report = report
+            keeper.background = False
+            if args.ask:
+                keeper.credential_source = ask_terminal
+            return dial(args, keeper, peer)
+        finally:
+            keeper.credential_source = source
+            keeper.background = True
+            keeper.report = self.broadcast
+
+    def handle(self, peer, queued=False):
+        try:
+            peer.settimeout(2)
+            command, wifi, ask, follow = receive(peer)
+            if (command not in COMMANDS or not isinstance(ask, bool) or not isinstance(follow, bool)
+                    or (wifi is not None and not isinstance(wifi, str))
+                    or ((wifi or ask) and command not in DIALLING) or (follow and command != "status")):
+                raise ValueError("Invalid work-link request.")
+            if follow or command == "watch":
+                peer.setblocking(False)
+                for entry in self.recent:
+                    send(peer, "report", *entry)
+                self.followers.add(peer)
+                return
+            peer.settimeout(120)
+            self.progress("Checking connection status…" if command == "status" else f"Waiting for {command} to finish…")
+            if queued:
+                send(peer, "report", "Running", command)
+            try:
+                code = self.command(peer, argparse.Namespace(command=command, wifi=wifi, ask=ask))
+            except (GLib.Error, OSError, ValueError) as error:
+                send(peer, "report", "Blocked", str(error))
+                code = 1
+            send(peer, "exit", code)
+            return command != "status"
+        except (OSError, ValueError, RecursionError):
+            pass  # A malformed or disconnected client must not stop the watcher.
+        finally:
+            with self.lock:
+                self.activity = None
+            if peer not in self.followers:
+                peer.close()
+
+    def run(self, listener):
+        incoming, signal = socket.socketpair()
+        with incoming, signal:
+            worker = threading.Thread(target=self.accept_clients, args=(listener, signal), daemon=True)
+            worker.start()
+            try:
+                self.watch(incoming)
+            finally:
+                incoming.shutdown(socket.SHUT_WR)
+                worker.join()
+                for peer, _ in self.pending:
+                    peer.close()
+
+    def watch(self, incoming):
+        keeper = self.keeper
+        network = keeper.network
+        check_at = 0
+        with network.session_events():
+            while True:
+                if self.followers:
+                    for peer in select.select(list(self.followers), [], [], 0)[0]:
+                        self.followers.remove(peer)
+                        peer.close()
+                if network.wake_reason:
+                    keeper.wake(network.wake_reason)
+                    network.wake_reason = None
+                    check_at = 0
+                if select.select([incoming], [], [], 0)[0]:
+                    incoming.recv(1)
+                    with self.lock:
+                        peer, queued = self.pending.popleft()
+                        self.activity = "Processing a command…"
+                    if self.handle(peer, queued):
+                        check_at = 0
+                    continue
+                now = time.monotonic()
+                if now >= check_at:
+                    self.progress("Checking network access…")
+                    try:
+                        with keeper.budget.lock():
+                            keeper.step()
+                    except BlockingIOError:
+                        pass  # A standalone operation started before the watcher.
+                    except (GLib.Error, OSError, ValueError) as error:
+                        self.broadcast("Waiting", str(error))
+                        keeper.unavailable("The background service could not check the connection. See work-link status --follow.")
+                    finally:
+                        with self.lock:
+                            self.activity = None
+                    now = time.monotonic()
+                    check_at = now + (1 if now < keeper.fast_until and not keeper.uplink else 12)
+                    if keeper.retry_at > now:
+                        check_at = min(check_at, keeper.retry_at)
+                    continue
+                try:
+                    network.wait(check_at - now, incoming)
+                    if not select.select([incoming], [], [], 0)[0]:
+                        check_at = 0
+                except (GLib.Error, ValueError):
+                    select.select([incoming], [], [], min(check_at - now, 1))
+
+
 def main():
     if sys.argv[1:2] == ["--bash-completion"]:
         print(" ".join(completion(*sys.argv[2:] or [""])))
@@ -820,75 +1313,33 @@ def main():
     if args.command != "status" and (args.follow or args.quiet):
         parser.error("--follow and --quiet require status")
 
-    # Both callers must always use the same budget, even with different XDG environments.
-    budget = AuthBudget(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state" / NAME)
     report = Reporter(quiet=args.quiet)
     try:
-        if args.follow:
-            return subprocess.run(
-                ["journalctl", "--user", "--unit", UNIT, "--follow", "--output=cat", "--lines=10", "--no-pager"]
-            ).returncode
+        result = client_command(args, report)
+        if result is not None:
+            return result
+        budget = AuthBudget(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state" / NAME)
         if args.command == "reset-auth":
-            with budget.lock():
-                budget.write(0)
-            report("VPN", "Authentication attempts reset.")
-            return 0
+            return reset_auth(budget, report)
         config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
         network = Network()
         if args.command == "status":
-            snapshot = network.snapshot(config)
-            report("Wi-Fi", snapshot.wifi or "Disconnected")
-            report("VPN", f"{snapshot.vpn or 'disconnected'} · {budget.used()}/{AUTH_LIMIT} attempts used")
-            healthy = bool(snapshot.uplink and network.probe(config.probe_url))
-            report("Ready" if healthy else "Waiting",
-                   f"Internal HTTPS {'reachable' if healthy else 'unavailable'}.")
-            return 0 if healthy else 1
+            while True:
+                result = status(config, network, budget, report)
+                if not args.follow:
+                    return result
+                network.wait()
         keeper = Keeper(config, network, budget, report, background=args.command == "watch")
         if args.command in DIALLING:
-            with budget.lock():
-                if args.command == "reconnect" and budget.used() >= AUTH_LIMIT:
-                    keeper.blocked()  # Keep the current link: a new VPN attempt is not allowed.
-                    return 1
-                if args.command != "connect":
-                    report("VPN", "Disconnecting…")
-                    if not network.vpn_down(config.vpn_profile):
-                        raise ValueError("VPN deactivation failed.")
-                if args.command == "reload-driver":
-                    report("Wi-Fi", "Reloading the Wi-Fi driver…")
-                    modules, adapters = network.reload_driver()
-                    report("Wi-Fi", f"Reloaded {', '.join(modules)}. Waiting for Wi-Fi…")
-                    # An Ethernet uplink is no sign that the Wi-Fi devices are back.
-                    network.wait_until(lambda: network.wifi_devices() >= adapters
-                                       and (args.wifi or network.snapshot(config).uplink))
-                elif args.command == "reconnect" and not args.wifi:
-                    report("Wi-Fi", "Reconnecting the uplink…")
-                    if not network.uplink_up():
-                        # NetworkManager may still finish or fall back to another profile.
-                        report("Waiting", "Uplink reactivation did not finish. Waiting for an uplink…")
-                        network.wait_until(lambda: network.snapshot(config).uplink)
-                if args.wifi:
-                    report("Wi-Fi", f"Connecting to {args.wifi}…")
-                    if not network.choose_wifi(args.wifi):
-                        raise ValueError("Wi-Fi activation failed.")
-                return 0 if keeper.step(ask=args.ask) else 1
-        while True:
-            try:
-                with budget.lock():
-                    keeper.step()
-            except BlockingIOError:
-                pass  # a foreground command owns the policy and authentication budget
-            except (GLib.Error, OSError, ValueError) as error:
-                report("Waiting", str(error))
-                keeper.unavailable("The background service could not check the connection. See work-link status --follow.")
-            try:
-                remaining = keeper.retry_at - time.monotonic()
-                network.wait(min(remaining, 12) if remaining > 0 else 12)
-            except (GLib.Error, ValueError):
-                time.sleep(12)
+            return dial(args, keeper)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind(ADDRESS)
+            listener.listen(16)
+            Service(keeper).run(listener)
     except BlockingIOError:
         report("Waiting", "Another work-link operation is running.")
         return 1
-    except (GLib.Error, OSError, ValueError) as error:
+    except (GLib.Error, OSError, ValueError, CredentialError) as error:
         report("Blocked", str(error))
         return 1
     except KeyboardInterrupt:

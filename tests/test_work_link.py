@@ -1,9 +1,11 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.machinery
 import importlib.util
 from io import StringIO
 from pathlib import Path
 import sys
+import socket
+import threading
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -22,7 +24,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
         self.budget = work_link.AuthBudget(self.state)
-        self.config = work_link.Config("VPN", "https://internal.example.com/", ["Work", "Home"], [])
+        self.config = work_link.Config("VPN", ("https://internal.example.com/",), ["Work", "Home"], [])
         self.network = Mock()
         self.network.snapshot.return_value = work_link.Snapshot(uplink="/uplink/1", wifi="Guest")
         self.network.probe.return_value = False
@@ -115,6 +117,44 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.assertTrue(self.step())
         self.credential.assert_not_called()
 
+    def test_wake_checks_twice_quickly_and_preserves_otp_cooldown(self):
+        self.keeper.background = True
+        self.keeper.retry_at = self.keeper.wifi_retry_at = self.now + 120
+        self.keeper.wake("Resumed")
+        self.assertFalse(self.step())
+        self.network.probe.assert_called_once_with(self.config.probe_urls, vpn_active=False, quick=True)
+        self.assertEqual(self.keeper.retry_at, self.now + 1)
+        self.credential.assert_not_called()
+        self.now += 1
+        self.assertFalse(self.step())  # rejected
+        self.keeper.wake("Session unlocked")
+        self.assertFalse(self.step())
+        self.assertEqual(self.budget.used(), 1)
+        self.credential.assert_called_once()
+
+    def test_resume_avoids_dialling_on_native_network_and_keeps_active_vpn_deadline(self):
+        self.keeper.background = True
+        self.keeper.wake("Resumed")
+        self.network.probe.side_effect = [False, True, True]
+        self.assertFalse(self.step())
+        self.now += 1
+        self.assertTrue(self.step())
+        self.credential.assert_not_called()
+        self.keeper.wake("Session unlocked")
+        self.network.snapshot.return_value = work_link.Snapshot(uplink="/uplink/1", vpn="activated")
+        self.assertTrue(self.step())
+        self.network.probe.assert_called_with(self.config.probe_urls, vpn_active=True, quick=False)
+
+    def test_vpn_dns_lag_gets_early_recheck(self):
+        self.keeper.background = True
+        self.network.vpn_up.side_effect = None
+        self.network.vpn_up.return_value = "connected"
+        self.assertFalse(self.step())
+        self.now += 4
+        self.assertFalse(self.step())
+        self.network.probe.assert_called_with(self.config.probe_urls, vpn_active=True, quick=True)
+        self.assertEqual(self.keeper.retry_at, self.now + 1)
+
     def test_temporary_lookup_failure_retries_after_five_seconds_without_spending_attempts(self):
         def timeout(*_args):
             self.now += 10
@@ -195,18 +235,55 @@ class ConnectionPolicyTest(unittest.TestCase):
     def test_stale_vpn_is_restarted_once_per_outage(self):
         self.keeper.background = True
         self.keeper.notify = Mock()
-        self.network.snapshot.return_value = work_link.Snapshot(uplink="/uplink/1", wifi="Guest", vpn="activated")
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/uplink/1", wifi="Guest", vpn="activated", vpn_path="/vpn/1", vpn_rx_packets=100)
         self.assertFalse(self.step())
         self.now += work_link.STALE_VPN_DELAY - 1
         self.assertFalse(self.step())
         self.network.vpn_down.assert_not_called()
         self.now += 1
         self.assertFalse(self.step())
-        self.network.vpn_down.assert_called_once_with("VPN")
+        self.network.vpn_down.assert_called_once_with("VPN", expected_path="/vpn/1")
         self.now += work_link.STALE_VPN_DELAY
         self.assertFalse(self.step())
         self.network.vpn_down.assert_called_once()
         self.network.vpn_up.assert_not_called()
+
+    def test_incoming_packets_during_failed_probe_extend_grace_without_reporting_ready(self):
+        self.keeper.background = True
+        self.keeper.notify = Mock()
+        def active(packets):
+            return work_link.Snapshot(uplink="/uplink/1", vpn="activated", vpn_path="/vpn/1",
+                                      vpn_rx_packets=packets)
+
+        self.network.snapshot.return_value = active(100)
+        self.assertFalse(self.step())
+        self.network.probe.assert_called_once_with(self.config.probe_urls, vpn_active=True, quick=False)
+        self.now += work_link.ALERT_DELAY
+        self.network.snapshot.side_effect = [active(100), active(101)]
+        self.assertFalse(self.step())
+        self.keeper.notify.assert_called_once()
+        self.network.vpn_down.assert_not_called()
+        self.credential.assert_not_called()
+        self.network.snapshot.side_effect = None
+        self.network.snapshot.return_value = active(101)
+        self.now += work_link.STALE_VPN_DELAY - 1
+        self.assertFalse(self.step())
+        self.network.vpn_down.assert_not_called()
+        self.now += 1
+        self.assertFalse(self.step())
+        self.network.vpn_down.assert_called_once_with("VPN", expected_path="/vpn/1")
+
+    def test_vpn_replaced_during_probe_is_left_alone(self):
+        self.keeper.background = True
+        old = work_link.Snapshot(uplink="/uplink/1", vpn="activated", vpn_path="/vpn/1")
+        new = work_link.Snapshot(uplink="/uplink/1", vpn="activated", vpn_path="/vpn/2")
+        self.network.snapshot.return_value = old
+        self.assertFalse(self.step())
+        self.now += work_link.STALE_VPN_DELAY
+        self.network.snapshot.side_effect = [old, new]
+        self.assertFalse(self.step())
+        self.network.vpn_down.assert_not_called()
 
     def test_new_vpn_gets_full_grace_period_after_long_outage(self):
         self.keeper.background = True
@@ -262,6 +339,44 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.assertTrue(self.step())
         self.network.better_wifi.assert_not_called()
         self.network.wifi_up.assert_not_called()
+
+    def test_manual_wifi_keeps_vpn_policy_until_disconnect_then_resumes_fallbacks(self):
+        self.keeper.background = True
+        self.network.automatic_wifi.return_value = False
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/guest", wifi="Guest", wifi_path="/guest", wifi_uuid="guest")
+        self.network.better_wifi.return_value = ("home", "wlan0", "Home")
+        self.network.vpn_up.side_effect = None
+        self.network.vpn_up.return_value = "connected"
+        self.network.probe.side_effect = [False, False, True, True, True]
+        self.assertFalse(self.step())
+        self.now += 4
+        self.assertTrue(self.step())
+        self.network.vpn_up.assert_called_once()
+        self.now += work_link.UPGRADE_INTERVAL
+        self.keeper.wake("Session unlocked")
+        self.assertTrue(self.step())
+        self.network.better_wifi.assert_not_called()
+        self.network.wifi_up.assert_not_called()
+        self.network.automatic_wifi.assert_called_once_with("guest")
+        down = work_link.Snapshot(choices=(("home", "wlan0", "Home"),))
+        home = work_link.Snapshot(uplink="/home", wifi="Home", wifi_path="/home", wifi_uuid="home")
+        self.network.snapshot.side_effect = [down, down, home]
+        self.assertTrue(self.step())
+        self.network.wifi_up.assert_called_once_with("home", "wlan0")
+        self.assertFalse(self.keeper.manual_wifi)
+
+    def test_autoconnect_gets_upgrades_but_manual_reactivation_of_same_profile_does_not(self):
+        self.keeper.background = True
+        self.network.probe.return_value = True
+        self.network.automatic_wifi.side_effect = [True, False]
+        for path in ("/auto", "/manual"):
+            self.network.snapshot.return_value = work_link.Snapshot(
+                uplink=path, wifi="Guest", wifi_path=path, wifi_uuid="guest")
+            self.assertTrue(self.step())
+            self.now += work_link.UPGRADE_INTERVAL
+        self.network.better_wifi.assert_called_once()
+        self.assertTrue(self.keeper.manual_wifi)
 
     def test_uplink_change_keeps_one_time_code_cooldown(self):
         self.assertFalse(self.step())
@@ -354,7 +469,284 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.network.vpn_up.assert_not_called()
 
 
-class NetworkAdapterTest(unittest.TestCase):
+class ServiceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.network = Mock()
+        self.network.snapshot.return_value = work_link.Snapshot(uplink="/one", wifi="Home")
+        self.network.probe.return_value = True
+        self.network.better_wifi.return_value = None
+        self.config = work_link.Config("VPN", ("https://internal.example/",), [], [])
+        self.budget = work_link.AuthBudget(Path(tmp.name))
+        self.keeper = work_link.Keeper(self.config, self.network, self.budget, Mock(), Mock(), background=True)
+        self.service = work_link.Service(self.keeper)
+
+    def cli(self, *argv):
+        client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        client.settimeout(2)
+        worker = threading.Thread(target=self.service.handle, args=(server,))
+        with (client, patch.object(socket.socket, "connect"), patch.object(socket, "socket", return_value=client),
+              patch.object(sys, "argv", ["work-link", *argv]), redirect_stdout(StringIO()) as stdout,
+              patch.object(work_link.Config, "load", side_effect=AssertionError("unexpected standalone execution"))):
+            worker.start()
+            result = work_link.main()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            return result, stdout.getvalue()
+
+    def test_commands_use_watcher_state_and_preserve_exit_codes(self):
+        self.assertEqual(self.cli()[0], 0)
+        self.assertIn("reachable", self.cli("status")[1])
+        self.assertEqual(self.cli("status", "-q"), (0, ""))
+        self.network.probe.return_value = False
+        self.assertEqual(self.cli("status", "-q"), (1, ""))
+        self.budget.write(2)
+        self.assertEqual(self.cli("reconnect")[0], 1)
+        self.network.vpn_down.assert_not_called()
+        self.assertEqual(self.cli("reset-auth")[0], 0)
+        self.assertEqual(self.budget.used(), 0)
+        self.assertTrue(self.keeper.background)
+
+    def test_queued_status_sees_progress_before_its_turn(self):
+        # Hold a background operation open until the client has seen each step.
+        started = threading.Event()
+        advance = threading.Event()
+        finish = threading.Event()
+        errors = []
+
+        def step():
+            self.keeper.report("VPN", "Getting credentials…")
+            started.set()
+            advance.wait(3)
+            self.keeper.report("VPN", "Connecting…")
+            finish.wait(3)
+
+        def run():
+            try:
+                self.service.run(listener)
+            except KeyboardInterrupt:
+                pass
+            except Exception as error:
+                errors.append(error)
+
+        self.keeper.step = step
+        self.network.wake_reason = None
+        self.network.session_events.return_value = nullcontext()
+        self.network.wait.side_effect = KeyboardInterrupt
+        with (socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener,
+              socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client):
+            listener.bind("")  # Kernel-selected private test address.
+            listener.listen()
+            client.settimeout(3)
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(3))
+                client.connect(listener.getsockname())
+                work_link.send(client, "status", None, False, False)
+                self.assertEqual(work_link.receive(client), ["report", "Queued", "VPN · Getting credentials…"])
+                advance.set()
+                self.assertEqual(work_link.receive(client), ["report", "Queued", "VPN · Connecting…"])
+                self.network.probe.assert_not_called()
+                finish.set()
+                self.assertEqual(work_link.receive(client), ["report", "Running", "status"])
+                self.assertEqual(work_link.receive(client)[1], "Wi-Fi")
+                self.assertEqual(work_link.receive(client)[1], "VPN")
+                self.assertEqual(work_link.receive(client)[1], "Ready")
+                self.assertEqual(work_link.receive(client), ["exit", 0])
+            finally:
+                advance.set()
+                finish.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.network.probe.assert_called_once()
+
+    def test_requested_wifi_is_pinned_and_prompt_runs_only_in_client(self):
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/new", wifi="Other", wifi_path="/new", wifi_uuid="new")
+        self.network.probe.side_effect = [False, True]
+        self.network.vpn_up.return_value = "connected"
+        original = self.keeper.credential_source
+        with patch.object(work_link, "credentials", return_value="fake credential") as prompt:
+            code, output = self.cli("reconnect", "--wifi", "Other", "--ask")
+        self.assertEqual(code, 0)
+        self.network.choose_wifi.assert_called_once_with("Other")
+        self.assertTrue(self.keeper.manual_wifi)
+        prompt.assert_called_once_with(None, True)
+        self.assertIs(self.keeper.credential_source, original)
+        self.assertNotIn("fake credential", output + repr(self.service.recent))
+
+    def test_reload_uses_callers_terminal_for_sudo(self):
+        with patch.object(work_link, "Network") as local:
+            local.return_value.reload_driver.return_value = (["wifi"], 1)
+            self.assertEqual(self.cli("reload-driver")[0], 0)
+            local.return_value.reload_driver.assert_called_once()
+            self.network.reload_driver.assert_not_called()
+            self.network.vpn_down.assert_called_once_with("VPN")
+
+    def test_follow_and_second_watch_attach_to_progress(self):
+        self.service.broadcast("Ready", "Connected")
+        for command in ("watch", "status"):
+            client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with client, server:
+                client.settimeout(1)
+                work_link.send(client, command, None, False, command == "status")
+                self.service.handle(server)
+                self.assertEqual(work_link.receive(client), ["report", "Ready", "Connected"])
+                self.service.broadcast("Waiting", command)
+                self.assertEqual(work_link.receive(client), ["report", "Waiting", command])
+                self.service.followers.remove(server)
+                self.service.recent.pop()
+
+    def test_only_absent_service_falls_back(self):
+        with (patch.object(sys, "argv", ["work-link", "connect"]), redirect_stdout(StringIO()),
+              patch.object(socket.socket, "connect", side_effect=ConnectionRefusedError),
+              patch.object(work_link.Config, "load", return_value=self.config) as load,
+              patch.object(work_link, "AuthBudget", return_value=self.budget),
+              patch.object(work_link, "Network", return_value=self.network)):
+            self.assertEqual(work_link.main(), 0)
+            load.assert_called_once()
+        with (patch.object(sys, "argv", ["work-link", "reconnect"]), redirect_stdout(StringIO()),
+              patch.object(socket.socket, "connect"), patch.object(work_link, "check_peer"),
+              patch.object(work_link, "send", side_effect=BrokenPipeError), patch.object(work_link.Config, "load") as load):
+            self.assertEqual(work_link.main(), 1)
+            load.assert_not_called()
+
+    def test_rejects_foreign_peer_before_sending(self):
+        peer = Mock()
+        peer.getsockopt.return_value = work_link.struct.pack("3i", 1, work_link.os.getuid() + 1, 1)
+        with self.assertRaises(PermissionError):
+            work_link.check_peer(peer)
+
+
+class StandaloneTest(unittest.TestCase):
+    def setUp(self):
+        # Never route test commands to the real user service.
+        client = patch.object(work_link, "client_command", return_value=None)
+        client.start()
+        self.addCleanup(client.stop)
+
+
+class ProbeConfigTest(StandaloneTest):
+    settings = 'vpn_profile = "VPN"\nwifi_profiles = []\ncredential_command = []\n'
+
+    def test_reads_urls_from_keyring_only(self):
+        path = Mock()
+        path.read_text.return_value = self.settings + 'probe_urls_key = "probe-urls"'
+        with patch.object(work_link.subprocess, "run") as run:
+            run.return_value = work_link.subprocess.CompletedProcess(
+                [], 0, stdout=b"https://one.example/\nhttps://two.example/\nhttps://one.example/\n")
+            config = work_link.Config.load(path)
+            self.assertEqual(config.probe_urls, ("https://one.example/", "https://two.example/"))
+            self.assertNotIn("one.example", repr(config))
+            self.assertEqual(run.call_args.args[0], ["secret-tool", "lookup", "type", "work-link", "name", "probe-urls"])
+
+    def test_rejects_plaintext_probes(self):
+        path = Mock()
+        with patch.object(work_link.subprocess, "run") as run:
+            for setting in ('probe_url = "https://one.example/"',
+                            'probe_urls_key = "probe-urls"\nprobe_urls = ["https://one.example/"]'):
+                path.read_text.return_value = self.settings + setting
+                with self.assertRaises(ValueError):
+                    work_link.Config.load(path)
+            run.assert_not_called()
+
+    def test_invalid_keyring_data_fails_without_exposing_urls(self):
+        for secret in (b"", b"http://private/", b"https://user:pass@private/", b"https://private/\n--insecure",
+                       b'https://private/"', b"https://private/\\", b"https://private/\x00", b"\xff"):
+            with patch.object(work_link.subprocess, "run") as run:
+                run.return_value = work_link.subprocess.CompletedProcess([], 0, stdout=secret)
+                with self.assertRaises(ValueError) as caught:
+                    work_link.load_probe_urls("probe-urls")
+                self.assertNotIn("private", str(caught.exception))
+
+    def test_unavailable_keyring_stops_before_network_changes(self):
+        with (patch.object(sys, "argv", ["work-link", "reconnect"]),
+              patch.object(work_link.Path, "read_text", return_value=self.settings + 'probe_urls_key = "probe-urls"'),
+              patch.object(work_link.subprocess, "run") as run, patch.object(work_link, "Network") as network,
+              redirect_stdout(StringIO()) as output):
+            run.return_value = work_link.subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"private")
+            self.assertEqual(work_link.main(), 1)
+            self.assertIn("keyring", output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+            network.assert_not_called()
+
+
+class NetworkAdapterTest(StandaloneTest):
+    def test_logind_wakes_only_on_resume_and_graphical_session_unlock(self):
+        network = work_link.Network()
+        network.wait_loop = Mock()
+        bus = Mock()
+        display = "/org/freedesktop/login1/session/_31"
+        bus.call_sync.return_value = work_link.GLib.Variant("(v)", (work_link.GLib.Variant("(so)", ("1", display)),))
+        with patch.object(work_link.Gio, "bus_get_sync", return_value=bus), network.session_events():
+            sleep, lock = bus.signal_subscribe.call_args_list
+            self.assertEqual(lock.args[3], display)
+            for subscription, signal in ((sleep, "PrepareForSleep"), (lock, "PropertiesChanged")):
+                self.assertEqual(subscription.args[2], signal)
+                for active in (True, False):
+                    flag = work_link.GLib.Variant("b", active)
+                    params = (work_link.GLib.Variant("(b)", (active,)) if subscription is sleep else
+                              work_link.GLib.Variant("(sa{sv}as)", (work_link.LOGIN + ".Session",
+                                                                      {"LockedHint": flag}, [])))
+                    subscription.args[-1](bus, None, display, None, signal, params)
+                    self.assertEqual(network.wait_loop.quit.called, not active)
+                    self.assertEqual(bool(network.wake_reason), not active)
+                    network.wake_reason = None
+                    network.wait_loop.quit.reset_mock()
+        self.assertEqual(bus.signal_unsubscribe.call_count, 2)
+
+    def test_wifi_requires_positive_evidence_of_automatic_activation(self):
+        with patch.object(work_link.subprocess, "run") as run:
+            for record, automatic in ((b"policy: auto-activating connection 'Home' (uuid)", True),
+                                      (b'audit: op="connection-activate" uuid="uuid" result="success"', False),
+                                      (b'audit: op="connection-add-activate" uuid="uuid" result="success"', False),
+                                      (b"", False)):
+                run.return_value = work_link.subprocess.CompletedProcess([], 0, stdout=record)
+                self.assertEqual(work_link.Network.automatic_wifi("uuid"), automatic)
+            run.side_effect = FileNotFoundError
+            self.assertFalse(work_link.Network.automatic_wifi("uuid"))
+
+    def test_receive_counter_uses_only_the_matching_tunnel(self):
+        client, vpn, wifi, other, tunnel = Mock(), Mock(), Mock(), Mock(), Mock()
+        client.get_devices.return_value = [wifi, other, tunnel]
+        wifi.get_device_type.return_value = work_link.NM.DeviceType.WIFI
+        other.get_device_type.return_value = tunnel.get_device_type.return_value = work_link.NM.DeviceType.TUN
+        tunnel.get_iface.return_value = "tun3"
+        wifi.get_ip4_config.return_value = tunnel.get_ip4_config.return_value = vpn.get_ip4_config()
+        with patch.object(work_link, "Path") as path:
+            path.return_value.read_text.return_value = "123\n"
+            self.assertEqual(work_link.Network.vpn_rx_packets(client, vpn), 123)
+            path.assert_called_once_with("/sys/class/net", "tun3", "statistics/rx_packets")
+            path.return_value.read_text.side_effect = FileNotFoundError
+            self.assertIsNone(work_link.Network.vpn_rx_packets(client, vpn))
+
+    def test_stale_restart_cannot_disconnect_a_replacement_with_the_same_name(self):
+        network = work_link.Network()
+        connection = Mock()
+        connection.get_id.return_value = "VPN"
+        connection.get_path.return_value = "/vpn/2"
+        with patch.object(network, "client") as client, patch.object(work_link.subprocess, "run") as run:
+            client.return_value.get_active_connections.return_value = [connection]
+            network.vpn_down("VPN", expected_path="/vpn/1")
+            run.assert_not_called()
+
+    def test_only_active_vpn_probes_get_longer_deadlines(self):
+        with (patch.object(work_link.subprocess, "Popen") as start,
+              patch.object(work_link.select, "select", return_value=([], [], [])) as wait,
+              patch.object(work_link.time, "monotonic", return_value=100)):
+            curl = start.return_value.__enter__.return_value
+            for active, connect, total in [(False, 4, 6), (True, 12, 16)]:
+                self.assertFalse(work_link.Network().probe(("https://internal.example.com/",), vpn_active=active))
+                args = start.call_args.args[0]
+                self.assertEqual(args[args.index("--connect-timeout") + 1], str(connect))
+                self.assertEqual(args[args.index("--max-time") + 1], str(total))
+                wait.assert_called_with([curl.stderr], [], [], total + 1)
+                curl.kill.assert_called_once_with()
+                curl.kill.reset_mock()
+
     def test_credential_helper_diagnostics_expose_only_the_failure_category(self):
         cases = [
             ("ssh", 255, b"private-host: Permission denied (publickey).", b"", "SSH authentication failed", False),
@@ -387,16 +779,17 @@ class NetworkAdapterTest(unittest.TestCase):
         self.assertTrue(caught.exception.temporary)
 
     def test_watch_wakes_at_pending_retry_deadline(self):
-        with (patch.object(sys, "argv", ["work-link", "watch"]),
-              patch.object(work_link, "AuthBudget"),
-              patch.object(work_link.Config, "load"),
-              patch.object(work_link, "Keeper") as keeper,
-              patch.object(work_link.time, "monotonic", return_value=101),
-              patch.object(work_link, "Network") as network):
-            keeper.return_value.retry_at = 105
-            network.return_value.wait.side_effect = KeyboardInterrupt
-            self.assertEqual(work_link.main(), 130)
-            network.return_value.wait.assert_called_once_with(4)
+        keeper = Mock(retry_at=105, fast_until=0)
+        keeper.network.wake_reason = None
+        keeper.network.session_events.return_value = nullcontext()
+        keeper.budget.lock.return_value = nullcontext()
+        listener = Mock()
+        with (patch.object(work_link.time, "monotonic", return_value=101),
+              patch.object(work_link.select, "select", return_value=([], [], []))):
+            keeper.network.wait.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                work_link.Service(keeper).watch(listener)
+            keeper.network.wait.assert_called_once_with(4, listener)
 
     def run_main(self, *argv, used=0, uplink_up=True):
         with (patch.object(sys, "argv", ["work-link", *argv]),
@@ -406,6 +799,9 @@ class NetworkAdapterTest(unittest.TestCase):
               patch.object(work_link, "Keeper") as keeper,
               patch.object(work_link, "Network") as network,
               redirect_stdout(StringIO())):
+            keeper.return_value.network = network.return_value
+            keeper.return_value.config = work_link.Config.load.return_value
+            keeper.return_value.budget = work_link.AuthBudget(Path("."))
             network.return_value.vpn_down.return_value = True
             network.return_value.uplink_up.return_value = uplink_up
             network.return_value.reload_driver.return_value = ["iwlwifi"], 1
@@ -521,16 +917,15 @@ class NetworkAdapterTest(unittest.TestCase):
             self.assertEqual(work_link.main(), 0)
         self.assertIn("connect", stdout.getvalue().split())
 
-    def test_status_follow_streams_unit_journal(self):
+    def test_standalone_follow_checks_current_status_without_dialling(self):
         for flag in ("-f", "--follow"):
-            with (self.subTest(flag=flag),
-                  patch.object(sys, "argv", ["work-link", "status", flag]),
-                  patch.object(work_link.subprocess, "run") as run):
-                run.return_value.returncode = 0
-                self.assertEqual(work_link.main(), 0)
-                command = run.call_args.args[0]
-                self.assertEqual(command[:4], ["journalctl", "--user", "--unit", "work-link.service"])
-                self.assertIn("--follow", command)
+            with (self.subTest(flag=flag), patch.object(sys, "argv", ["work-link", "status", flag]),
+                  patch.object(work_link.Config, "load"), patch.object(work_link, "Network") as network,
+                  patch.object(work_link.AuthBudget, "used", return_value=0), redirect_stdout(StringIO())):
+                network.return_value.wait.side_effect = KeyboardInterrupt
+                self.assertEqual(work_link.main(), 130)
+                network.return_value.probe.assert_called_once()
+                network.return_value.vpn_up.assert_not_called()
 
     def test_quiet_status_keeps_exit_codes_and_prints_nothing(self):
         with (patch.object(sys, "argv", ["work-link", "status", "--quiet"]),
@@ -593,15 +988,35 @@ class NetworkAdapterTest(unittest.TestCase):
     def test_login_failure_with_concurrent_vpn_plugin_is_ambiguous(self):
         self.assertEqual(self.activate_with_plugin_signals([":1.2", ":1.3"]), "activation failed")
 
-    def test_probe_requires_valid_tls_and_uses_https_only(self):
-        with patch.object(work_link.subprocess, "run") as run:
-            run.return_value = work_link.subprocess.CompletedProcess([], 60, stdout=b"302")
-            self.assertFalse(work_link.Network().probe("https://internal.example.com/"))
-            args = run.call_args.args[0]
+    def test_probe_keeps_urls_out_of_argv_and_requires_verified_https(self):
+        urls = ("https://one.example/", "https://two.example/")
+        with (patch.object(work_link.subprocess, "Popen") as start,
+              patch.object(work_link.select, "select", return_value=([1], [], []))):
+            curl = start.return_value.__enter__.return_value
+            curl.stderr.read1.side_effect = [b"60 302\n0 503\n", b""]
+            self.assertFalse(work_link.Network().probe(urls))
+            args = start.call_args.args[0]
             self.assertNotIn("--insecure", args)
             self.assertIn("=https", args)
-            run.return_value = work_link.subprocess.CompletedProcess([], 0, stdout=b"302")
-            self.assertTrue(work_link.Network().probe("https://internal.example.com/"))
+            self.assertIn("--parallel", args)
+            self.assertIn("--globoff", args)
+            self.assertIn("%{stderr}%{exitcode} %{http_code}\\n", args)
+            self.assertEqual(args[-2:], ["--config", "-"])
+            for url in urls:
+                self.assertNotIn(url, " ".join(args))
+                self.assertIn(f'url = "{url}"\noutput = /dev/null\n'.encode(), curl.stdin.write.call_args.args[0])
+
+    def test_first_complete_success_cancels_pending_probes(self):
+        urls = ("https://one.example/", "https://two.example/", "https://slow.example/")
+        with (patch.object(work_link.subprocess, "Popen") as start,
+              patch.object(work_link.select, "select", return_value=([1], [], []))):
+            curl = start.return_value.__enter__.return_value
+            for status in (b"200", b"302", b"401"):
+                curl.stderr.read1.side_effect = [b"28 000\n0 " + status[:1], status[1:] + b"\n",
+                                                 AssertionError("waited for slow endpoint")]
+                self.assertTrue(work_link.Network().probe(urls))
+                curl.kill.assert_called_once_with()
+                curl.kill.reset_mock()
 
 
 if __name__ == "__main__":

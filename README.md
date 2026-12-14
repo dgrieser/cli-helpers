@@ -2539,7 +2539,7 @@ Keep machine-specific values under `${XDG_CONFIG_HOME:-$HOME/.config}`. For `cli
 | `cli-helpers/browser-router.conf`, `cli-helpers/chrome-search-engines.json` | Private auth hosts and additional search engines, respectively. |
 | `cli-helpers/updater.conf`, `cli-helpers/opencode.json` | Private software sources and optional OpenCode defaults. The updater preserves an existing OpenCode config. |
 | `cli-helpers/ssh.conf`, `cli-helpers/gnome.conf` | Optional `skip_history_host` and `terminal_profile_label`, respectively. |
-| `work-link/config.toml` | Wi-Fi preferences, VPN profile, internal HTTPS probe, and a command to obtain VPN credentials. |
+| `work-link/config.toml` | Wi-Fi preferences, VPN profile, keyring entry name for HTTPS probes, and a command to obtain VPN credentials. |
 
 For example, a NetworkManager config could use:
 
@@ -2555,20 +2555,34 @@ Store the OpenVPN profile through `keyring-cli nm-store "Work VPN"`. For Slack, 
 
 ### `work-link`
 
-Keeps an internal HTTPS endpoint reachable through NetworkManager. Leave Wi-Fi selection in GNOME. The service keeps any active or connecting Wi-Fi profile, including a new network, and tries available preferred profiles if Wi-Fi disconnects. While Wi-Fi is the uplink, every two minutes the service checks the scan results of NetworkManager for a profile listed before the current one. It switches when such a profile has at least 50% signal, and waits ten minutes before it tries a failed profile again. It requests a scan only if NetworkManager has not scanned for two minutes. It respects the Wi-Fi radio switch and lets GNOME handle captive portal login. GNOME displays the existing Wi-Fi and VPN indicators.
+Keeps internal HTTPS services reachable through NetworkManager. When you select Wi-Fi in GNOME or with `--wifi`, the watcher keeps that connection until it disconnects and continues managing the VPN. It checks the NetworkManager journal once per new Wi-Fi activation to distinguish automatic connections from user choices. If the record is unavailable, it keeps the connection. When Wi-Fi disconnects, it tries available preferred profiles in order. It respects the radio switch and lets GNOME handle captive portal login.
+
+On automatically selected Wi-Fi, the watcher checks every two minutes for a higher-ranked profile with at least 50% signal. It waits ten minutes before retrying a failed switch and requests a scan only if NetworkManager has not scanned for two minutes.
+
+The watcher listens to logind for resume and graphical session unlock. For up to 30 seconds after either event, it checks for a missing uplink every second and gives each pre-VPN HTTPS check two seconds. Two failed checks a second apart allow dialling. After VPN activation, a failed two-second check gets another check one second later while DNS settles. An active VPN keeps its normal timeout. The authentication limit and one-time code cooldown still apply.
 
 The VPN starts when the verified HTTPS probe fails on a connected uplink. After a temporary credential helper failure, the watcher waits five seconds before rechecking internal HTTPS and retrying the lookup if needed. The journal records elapsed lookup time and the failure category. SSH authentication errors, host key failures, and malformed credentials use a longer backoff of up to two minutes. Each VPN activation that could have submitted credentials uses one of two persistent attempt slots, including the restart of a stale VPN. Ambiguous failures also count. A successful VPN activation clears the counter. After two failures, check access before running `work-link reset-auth`. The service and CLI share the counter. Manual VPN attempts from other applications have their own lifecycle.
 
-Install `python3-gi`, `gir1.2-nm-1.0`, `curl` and the NetworkManager OpenVPN plugin. Use a saved OpenVPN password profile with password storage set to **Ask every time**, and VPN persistence disabled. Create `${XDG_CONFIG_HOME:-$HOME/.config}/work-link/config.toml`:
+Install `python3-gi`, `gir1.2-nm-1.0`, `libsecret-tools`, `curl` and the NetworkManager OpenVPN plugin. Use a saved OpenVPN password profile with password storage set to **Ask every time**, and VPN persistence disabled. Create `${XDG_CONFIG_HOME:-$HOME/.config}/work-link/config.toml`:
 
 ```toml
 vpn_profile = "Work VPN"
-probe_url = "https://internal.example.com/"
+probe_urls_key = "probe-urls"
 wifi_profiles = ["Work", "Home", "Phone hotspot"]
 credential_command = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "credential-host", "get-vpn-credential"]
 ```
 
-Profile names or UUIDs refer to NetworkManager profiles. List preferred Wi-Fi profiles in fallback order. Pick an internal endpoint that answers HTTPS HEAD with 2xx, 3xx or 401. The credential command runs without a shell or terminal and prints one line containing the complete VPN credential. Keep its settings local. Use an empty array to supply credentials only with `work-link connect --ask`.
+Store the HTTPS URLs as one keyring secret, one URL per line. The keyring attributes are `type=work-link` and `name=probe-urls`. Use the name from `probe_urls_key`. To enter URLs in Bash without putting them in shell history or command arguments, run the following and finish with an empty line.
+
+```bash
+while IFS= read -rs -p 'HTTPS URL (empty to finish): ' url && [[ -n $url ]]; do
+    printf '%s\n' "$url"
+done | secret-tool store --label="Work link HTTPS probes" type work-link name probe-urls
+```
+
+When migrating, include the old endpoint in the secret and replace `probe_url` with `probe_urls_key` in the TOML file. Restart the watcher with `systemctl --user restart work-link.service` after editing the secret. A missing or invalid secret stops the check before any network changes. The watcher reads the URLs at startup and passes them to curl on stdin. Checks run in parallel. The first verified HTTPS HEAD response with status 2xx, 3xx or 401 cancels the remaining checks.
+
+Profile names or UUIDs refer to NetworkManager profiles. List preferred Wi-Fi profiles in fallback order. The credential command runs without a shell or terminal and prints one line containing the complete VPN credential. Keep its settings local. Use an empty array to supply credentials only with `work-link connect --ask`.
 
 After installing `work-link`, run as the desktop user:
 
@@ -2578,9 +2592,15 @@ systemctl --user daemon-reload
 systemctl --user enable --now work-link.service
 ```
 
-`work-link` checks access and makes one connection attempt if needed. `work-link connect --wifi "Phone hotspot" --ask` explicitly switches Wi-Fi and prompts for the VPN password and one-time code. `work-link reconnect` forces a fresh connection: it stops the VPN, reactivates the current uplink profile (or switches to `--wifi`), and connects again. It keeps the current link if both VPN attempts are used. `work-link reload-driver` stops the VPN, unloads the kernel modules of the Wi-Fi devices and the modules using them (e.g. `iwlmvm` and `iwlwifi`) with `sudo modprobe`, loads them again (also after a failed unload, so no adapter stays without its driver), waits up to 30 seconds for the Wi-Fi devices and an uplink (only the Wi-Fi devices with `--wifi`), and connects. Both accept `--wifi` and `--ask` like `connect`. `work-link status` checks current access. Use `status --quiet` (or `-q`) for an exit-code-only check, or `status --follow` (or `-f`) to stream background progress.
+All commands first contact the running watcher over a local Unix socket. Both ends verify the user ID. The watcher handles one operation at a time and shares its current configuration and retry state. While a command waits, `Queued` shows the current operation and its progress. `Running` marks the start of your command. `status --quiet` suppresses these messages. Password prompts and `sudo` run in the calling terminal. If the watcher is absent, commands run standalone. An interrupted request is never replayed automatically.
 
-The service detects a rejected VPN login from the OpenVPN plugin and waits for a new one-time code before the next attempt. If the VPN stays active but internal HTTPS fails for a minute, the service restarts the VPN once. Routine reconnects appear in the service journal. If the service keeps failing to obtain credentials or check the connection for ten minutes, it sends one transient GNOME notification per outage, at most once every 30 minutes. It notifies immediately when the VPN attempt limit is reached, and says so when the VPN rejected the login. Notifications use `notify-send` from `libnotify-bin`. Stop automatic connection with `systemctl --user disable --now work-link.service`.
+`work-link status --follow` and a second `work-link watch` replay up to ten recent progress messages and stream subsequent changes. Without a watcher, `status --follow` checks access periodically without dialling, and `watch` starts the watcher. Use `journalctl --user -u work-link.service` for earlier service logs.
+
+`work-link` checks access and makes one connection attempt if needed. `work-link connect --wifi "Phone hotspot" --ask` explicitly switches Wi-Fi and prompts for the VPN password and one-time code. `work-link reconnect` forces a fresh connection: it stops the VPN, reactivates the current uplink profile (or switches to `--wifi`), and connects again. It keeps the current link if both VPN attempts are used. `work-link reload-driver` stops the VPN, unloads the kernel modules of the Wi-Fi devices and the modules using them (e.g. `iwlmvm` and `iwlwifi`) with `sudo modprobe`, loads them again (also after a failed unload, so no adapter stays without its driver), waits up to 30 seconds for the Wi-Fi devices and an uplink (only the Wi-Fi devices with `--wifi`), and connects. Both accept `--wifi` and `--ask` like `connect`. `work-link status` checks current access. Use `status --quiet` (or `-q`) for an exit-code-only check.
+
+Routine HTTPS checks allow up to six seconds before connecting and 16 seconds with the work VPN active. If HTTPS keeps failing, the service restarts the same VPN once after a minute without incoming tunnel packets. When the tunnel counter is unavailable, the service uses the minute of failed checks alone. Incoming traffic delays a restart, but only a successful HTTPS check reports `Ready`.
+
+The service detects a rejected VPN login from the OpenVPN plugin and waits for a new one-time code before the next attempt. Routine reconnects appear in the service journal. If the service keeps failing to obtain credentials or check the connection for ten minutes, it sends one transient GNOME notification per outage, at most once every 30 minutes. It notifies immediately when the VPN attempt limit is reached, and says so when the VPN rejected the login. Notifications use `notify-send` from `libnotify-bin`. Stop automatic connection with `systemctl --user disable --now work-link.service`.
 
 Run the connection and config tests with `/usr/bin/python3 -m unittest discover -s tests`.
 
