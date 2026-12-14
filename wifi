@@ -30,7 +30,7 @@ Options:
   -h, --help                show this help message
   -m, --map SSID            map SSID to NAME
   -r, --reconnect           force reconnect
-  -k, --reload-module       reload kernel module
+  -k, --reload-module       reload Wi-Fi driver, keeping the wireless stack loaded
   -d, --disconnect          disconnect
   -f, --force               force reconnect
   --list-available-ssids    list available SSIDs
@@ -85,12 +85,34 @@ map_available_ssids_to_names() {
 }
 
 reload_kernel_module() {
-    local module=""
-    module="$(lspci -k 2>/dev/null | grep -A3 -i 'network' | grep -i 'kernel modules' | sed -E 's/^.+:\s*(.+)$/\1/')"
-    [ -z "${module}" ] && fail "Failed to find networking kernel module"
-    sudo modprobe -r "${module}" || fail "Failed unload kernel module ${module}"
-    sudo modprobe "${module}" || fail "Failed to reload kernel module ${module}"
-    return 0
+    local link module holder failed=0
+    local -a modules holders=()
+    # Prefer the bound Wi-Fi driver. A failed driver may leave only the PCI device.
+    mapfile -t modules < <(
+        for link in /sys/class/ieee80211/*/device/driver/module; do
+            [ -L "${link}" ] && basename "$(readlink "${link}")"
+        done | sort -u
+    )
+    if (( ${#modules[@]} == 0 )); then
+        mapfile -t modules < <(LC_ALL=C lspci -vmmk -d ::0280 | awk '$1 == "Module:" {print $2}' | sort -u)
+    fi
+    (( ${#modules[@]} )) || fail "No Wi-Fi driver found. Check whether the adapter still appears in lspci."
+    (( ${#modules[@]} == 1 )) || fail "Multiple candidate Wi-Fi drivers: ${modules[*]}"
+    module="${modules[0]}"
+
+    # modprobe -r can also remove cfg80211, invalidating wpa_supplicant's
+    # nl80211 state. Remove only the driver and its holders (e.g. iwlmvm).
+    if [ -d "/sys/module/${module}" ]; then
+        for holder in "/sys/module/${module}/holders/"*; do
+            [ -L "${holder}" ] && holders+=("${holder##*/}")
+        done
+        trap 'failed=1' INT TERM HUP
+        sudo rmmod -- "${holders[@]}" "${module}" || failed=1
+        trap - INT TERM HUP
+    fi
+    # A failed unload may already have removed a holder.
+    sudo modprobe --all -- "${module}" "${holders[@]}" || fail "Failed to load Wi-Fi driver ${module}"
+    (( failed == 0 )) || fail "Could not fully unload ${module}. Reloaded the modules."
 }
 
 # no arg, show current wifi (mapped)

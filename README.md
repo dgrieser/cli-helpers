@@ -2580,7 +2580,9 @@ while IFS= read -rs -p 'HTTPS URL (empty to finish): ' url && [[ -n $url ]]; do
 done | secret-tool store --label="Work link HTTPS probes" type work-link name probe-urls
 ```
 
-When migrating, include the old endpoint in the secret and replace `probe_url` with `probe_urls_key` in the TOML file. Restart the watcher with `systemctl --user restart work-link.service` after editing the secret. A missing or invalid secret stops the check before any network changes. The watcher reads the URLs at startup and passes them to curl on stdin. Checks run in parallel. The first verified HTTPS HEAD response with status 2xx, 3xx or 401 cancels the remaining checks.
+When migrating, include the old endpoint in the secret and replace `probe_url` with `probe_urls_key` in the TOML file. Restart the watcher with `systemctl --user restart work-link.service` after editing the secret. A missing or invalid secret stops the check before any network changes. The watcher reads the URLs at startup and passes them to curl on stdin.
+
+Checks run in parallel. The first verified HTTPS HEAD response with status 2xx, 3xx or 401 from a private IPv4 address (RFC 1918) or IPv6 unique local address (`fc00::/7`) cancels the remaining checks. The watcher checks the actual peer address reported by curl. Public responses are ignored, even when the VPN is active, so a public login page cannot mask loss of internal access.
 
 Profile names or UUIDs refer to NetworkManager profiles. List preferred Wi-Fi profiles in fallback order. The credential command runs without a shell or terminal and prints one line containing the complete VPN credential. Keep its settings local. Use an empty array to supply credentials only with `work-link connect --ask`.
 
@@ -2596,7 +2598,7 @@ All commands first contact the running watcher over a local Unix socket. Both en
 
 `work-link status --follow` and a second `work-link watch` replay up to ten recent progress messages and stream subsequent changes. Without a watcher, `status --follow` checks access periodically without dialling, and `watch` starts the watcher. Use `journalctl --user -u work-link.service` for earlier service logs.
 
-`work-link` checks access and makes one connection attempt if needed. `work-link connect --wifi "Phone hotspot" --ask` explicitly switches Wi-Fi and prompts for the VPN password and one-time code. `work-link reconnect` forces a fresh connection: it stops the VPN, reactivates the current uplink profile (or switches to `--wifi`), and connects again. It keeps the current link if both VPN attempts are used. `work-link reload-driver` stops the VPN, unloads the kernel modules of the Wi-Fi devices and the modules using them (e.g. `iwlmvm` and `iwlwifi`) with `sudo modprobe`, loads them again (also after a failed unload, so no adapter stays without its driver), waits up to 30 seconds for the Wi-Fi devices and an uplink (only the Wi-Fi devices with `--wifi`), and connects. Both accept `--wifi` and `--ask` like `connect`. `work-link status` checks current access. Use `status --quiet` (or `-q`) for an exit-code-only check.
+`work-link` checks access and makes one connection attempt if needed. `work-link connect --wifi "Phone hotspot" --ask` explicitly switches Wi-Fi and prompts for the VPN password and one-time code. `work-link reconnect` forces a fresh connection: it stops the VPN, reactivates the current uplink profile (or switches to `--wifi`), and connects again. It keeps the current link if both VPN attempts are used. `work-link reload-driver` stops the VPN, unloads the kernel modules of the Wi-Fi devices and the modules using them (e.g. `iwlmvm` and `iwlwifi`) with `sudo rmmod`, loads them again with `sudo modprobe` (also after a failed unload, so no adapter stays without its driver), waits up to 30 seconds for the Wi-Fi devices and an uplink (only the Wi-Fi devices with `--wifi`), and connects. Both accept `--wifi` and `--ask` like `connect`. `work-link status` checks current access. Use `status --quiet` (or `-q`) for an exit-code-only check.
 
 Routine HTTPS checks allow up to six seconds before connecting and 16 seconds with the work VPN active. If HTTPS keeps failing, the service restarts the same VPN once after a minute without incoming tunnel packets. When the tunnel counter is unavailable, the service uses the minute of failed checks alone. Incoming traffic delays a restart, but only a successful HTTPS check reports `Ready`.
 
@@ -2614,7 +2616,7 @@ Manages Wi-Fi connections via NetworkManager using friendly names mapped to SSID
 | `NAME` | Connection to connect to: one of `mobile`, `work`, `home`, or `auto`. With no arguments, prints the current connection's mapped name. |
 | `-m, --map SSID` | Print the friendly name mapped to the given SSID. |
 | `-r, --reconnect` | Force a reconnect by toggling the radio off and back on. |
-| `-k, --reload-module` | Reload the wireless kernel module. |
+| `-k, --reload-module` | Reload the Wi-Fi driver and its dependent modules. Like `work-link reload-driver`, this keeps `cfg80211` and `mac80211` loaded so `wpa_supplicant` can keep using `nl80211`. |
 | `-d, --disconnect` | Toggle the radio off and on (disconnect). |
 | `-f, --force` | Force reconnect even if already connected to the target SSID. |
 | `--list-available-ssids` | List currently available SSIDs. |
@@ -2745,6 +2747,19 @@ debian-dist-check buster          # only buster
 debian-dist-check -p -c stretch   # the sources.list for stretch
 sudo debian-dist-check --fix      # fix this system's sources.list
 ```
+
+### `fix-wifi`
+
+Recover a single Wi-Fi adapter managed by NetworkManager and `wpa_supplicant`. Run from a local terminal as your desktop user. Recovery can interrupt Wi-Fi and the VPN. The script calls `sudo` for privileged steps.
+
+| Command | Behavior |
+|---|---|
+| `fix-wifi --check` | Read-only check of the connection, recent scan and firmware errors, hardware blocks and PCI presence. Also accepts `--dry-run`. |
+| `fix-wifi` | Leave a healthy connection alone. Otherwise enable the radio if needed, check scanning, restart `wpa_supplicant`, reload the driver with `wifi -k` and, if needed, reset the verified PCI device. Stop once Wi-Fi recovers. |
+| `fix-wifi --force` | Start recovery even when Wi-Fi appears connected or networks are visible. |
+| `fix-wifi --reset-bridge` | If the card disappeared and a targeted rescan failed, allow a downstream bus reset followed by another rescan. This affects the entire bus. The script requires an empty, single-bus bridge whose only recorded device this boot was the Wi-Fi card. |
+
+PCI recovery supports Intel AX210 (`8086:2725`) and MediaTek MT7922 (`14c3:0616`). It uses sysfs and the current boot's kernel journal to find the adapter. A missing device can require a power cycle if the bus reset fails. Exit status 0 means NetworkManager reports Wi-Fi connected without detected recent scan or firmware errors. Internet and VPN access are separate checks.
 
 ### `fix-mt7922-6ghz-roaming`
 Makes 6 GHz Wi-Fi work on the PCIe MediaTek MT7922 (`14c3:0616`, driver `mt7921e`). It disables firmware CLC with the shared `mt7921_common` module option and installs a udev rule that sets a system-wide regulatory hint only when the MT7922 radio appears. Applying the fix can briefly drop Wi-Fi to reload the driver. On other adapters it scopes the old rule to MT7922, retaining its country, and moves the old module config aside if it contains only the generated option. Logs go to `~/.local/state/fix-mt7922-6ghz-roaming.log`. Use the country you are in when applying the fix. `00` selects the world domain.

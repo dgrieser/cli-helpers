@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import fcntl
 from getpass import getpass
+from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,21 @@ VPN_PLUGIN = "org.freedesktop.NetworkManager.VPN.Plugin"
 WIFI = "802-11-wireless"
 DIALLING = ("connect", "reconnect", "reload-driver")
 COMMANDS = (*DIALLING, "watch", "status", "reset-auth")
+INTERNAL_NETWORKS = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+
+
+def internal_response(line):
+    """A public front end can return a valid HTTPS response even off VPN."""
+    match = re.fullmatch(rb"0 (?:[23][0-9]{2}|401) ([0-9a-fA-F:.]+)", line)
+    if not match:
+        return False
+    try:
+        address = ip_address(match[1].decode("ascii"))
+    except ValueError:
+        return False
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return any(address in network for network in INTERNAL_NETWORKS)
 
 
 def user_path(variable, default):
@@ -526,7 +542,8 @@ class Network:
         load = unload[::-1]
         unloaded = False
         try:
-            unloaded = subprocess.run(["sudo", "modprobe", "--remove", "--", *unload]).returncode == 0
+            # Keep cfg80211 registered while wpa_supplicant is running, as in wifi -k.
+            unloaded = subprocess.run(["sudo", "rmmod", "--", *unload]).returncode == 0
         finally:
             loaded = subprocess.run(["sudo", "modprobe", "--all", "--", *load]).returncode == 0
         if not loaded:
@@ -554,7 +571,8 @@ class Network:
         # result to its unbuffered stderr pipe so we can cancel the other transfers.
         cmd = ["curl", "-q", "--noproxy", "*", "--proto", "=https", "--head",
                "--silent", "--globoff", "--parallel", "--connect-timeout", str(connect),
-               "--max-time", str(total), "--write-out", "%{stderr}%{exitcode} %{http_code}\\n", "--config", "-"]
+               "--max-time", str(total), "--write-out", "%{stderr}%{exitcode} %{http_code} %{remote_ip}\\n",
+               "--config", "-"]
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as curl:
             try:
                 curl.stdin.write(config.encode("ascii"))
@@ -567,8 +585,8 @@ class Network:
                     chunk = curl.stderr.read1(4096)
                     if not chunk:
                         break
-                    output += chunk
-                    if re.search(rb"(?m)^0 (?:[23][0-9]{2}|401)\n", output):
+                    *lines, output = (output + chunk).split(b"\n")
+                    if any(internal_response(line) for line in lines):
                         return True
                 return False
             finally:

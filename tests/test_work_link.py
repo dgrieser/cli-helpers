@@ -893,7 +893,7 @@ class NetworkAdapterTest(StandaloneTest):
     def test_reload_driver_unloads_holders_first_and_loads_them_back(self):
         result, commands = self.reload_iwlwifi(0, 0)
         self.assertEqual(result, (["iwlwifi", "iwlmvm"], 1))
-        self.assertEqual(commands, [["sudo", "modprobe", "--remove", "--", "iwlmvm", "iwlwifi"],
+        self.assertEqual(commands, [["sudo", "rmmod", "--", "iwlmvm", "iwlwifi"],
                                     ["sudo", "modprobe", "--all", "--", "iwlwifi", "iwlmvm"]])
 
     def test_reload_driver_loads_modules_back_after_a_partial_unload(self):
@@ -993,18 +993,33 @@ class NetworkAdapterTest(StandaloneTest):
         with (patch.object(work_link.subprocess, "Popen") as start,
               patch.object(work_link.select, "select", return_value=([1], [], []))):
             curl = start.return_value.__enter__.return_value
-            curl.stderr.read1.side_effect = [b"60 302\n0 503\n", b""]
+            curl.stderr.read1.side_effect = [b"60 302 10.1.1.1\n0 503 10.1.1.2\n", b""]
             self.assertFalse(work_link.Network().probe(urls))
             args = start.call_args.args[0]
             self.assertNotIn("--insecure", args)
             self.assertIn("=https", args)
             self.assertIn("--parallel", args)
             self.assertIn("--globoff", args)
-            self.assertIn("%{stderr}%{exitcode} %{http_code}\\n", args)
+            self.assertIn("%{stderr}%{exitcode} %{http_code} %{remote_ip}\\n", args)
             self.assertEqual(args[-2:], ["--config", "-"])
             for url in urls:
                 self.assertNotIn(url, " ".join(args))
                 self.assertIn(f'url = "{url}"\noutput = /dev/null\n'.encode(), curl.stdin.write.call_args.args[0])
+
+    def test_public_success_and_three_timeouts_do_not_establish_access(self):
+        urls = tuple(f"https://probe{i}.example/" for i in range(4))
+        with (patch.object(work_link.subprocess, "Popen") as start,
+              patch.object(work_link.select, "select", return_value=([1], [], []))):
+            curl = start.return_value.__enter__.return_value
+            for active in (False, True):
+                curl.stderr.read1.side_effect = [b"0 200 8.8.8.8\n", b"28 000 \n" * 3, b""]
+                self.assertFalse(work_link.Network().probe(urls, vpn_active=active))
+
+    def test_only_internal_peer_addresses_count(self):
+        for peer in ("10.0.0.1", "172.16.0.1", "192.168.10.2", "fd00::1", "::ffff:10.1.2.3"):
+            self.assertTrue(work_link.internal_response(f"0 302 {peer}".encode()), peer)
+        for peer in ("", "10.1", "172.32.0.1", "127.0.0.1", "169.254.1.1", "::1", "2606:4700:4700::1111"):
+            self.assertFalse(work_link.internal_response(f"0 302 {peer}".encode()), peer)
 
     def test_first_complete_success_cancels_pending_probes(self):
         urls = ("https://one.example/", "https://two.example/", "https://slow.example/")
@@ -1012,7 +1027,8 @@ class NetworkAdapterTest(StandaloneTest):
               patch.object(work_link.select, "select", return_value=([1], [], []))):
             curl = start.return_value.__enter__.return_value
             for status in (b"200", b"302", b"401"):
-                curl.stderr.read1.side_effect = [b"28 000\n0 " + status[:1], status[1:] + b"\n",
+                curl.stderr.read1.side_effect = [b"0 200 8.8.8.8\n0 " + status[:1], status[1:] + b" 10.1.",
+                                                 b"2.3\n",
                                                  AssertionError("waited for slow endpoint")]
                 self.assertTrue(work_link.Network().probe(urls))
                 curl.kill.assert_called_once_with()

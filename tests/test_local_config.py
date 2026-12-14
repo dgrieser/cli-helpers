@@ -85,6 +85,38 @@ test "${#failed[@]}" = 0
         self.assertEqual(self.bash('exec "$1"', ROOT / "wifi", env=env).strip(), "work")
         self.assertEqual(self.bash('exec "$1" --map "Other network"', ROOT / "wifi", env=env).strip(), "work")
 
+    def wifi_reload(self, *, pci="", unload=0, option="-k"):
+        self.stub("iw", "exit 0")
+        self.stub("lspci", 'echo "$PCI"')
+        self.stub("sudo", 'echo "$*"; if [ "$1" = rmmod ]; then exit "$UNLOAD"; fi')
+        script = self.stub("wifi", (ROOT / "wifi").read_text().replace("/sys/", f"{self.path}/sys/"))
+        env = dict(os.environ, XDG_CONFIG_HOME=str(self.path), PATH=f"{self.path}:{os.environ['PATH']}",
+                   PCI=pci, UNLOAD=str(unload))
+        return subprocess.run([script, option], env=env, text=True, capture_output=True)
+
+    def test_wifi_reload_keeps_wireless_stack_and_restores_partial_removal(self):
+        module = self.path / "sys/module/iwlwifi"
+        (module / "holders").mkdir(parents=True)
+        (module / "holders/iwlmvm").symlink_to(self.path / "sys/module/iwlmvm")
+        driver = self.path / "sys/class/ieee80211/phy0/device/driver"
+        driver.mkdir(parents=True)
+        (driver / "module").symlink_to(module)
+        for unload in (0, 1):
+            result = self.wifi_reload(unload=unload)
+            self.assertEqual(result.returncode, unload, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                "rmmod -- iwlmvm iwlwifi", "modprobe --all -- iwlwifi iwlmvm",
+            ])
+
+    def test_wifi_reload_missing_driver_and_missing_adapter(self):
+        result = self.wifi_reload(pci="Module:\tmt7921e", option="--reload-module")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "modprobe --all -- mt7921e")
+        for pci in ("", "Module:\tiwlwifi\nModule:\tmt7921e"):
+            result = self.wifi_reload(pci=pci)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
     def vpn_dispatcher(self):
         config = self.path / "networkmanager.conf"
         config.write_text("vpn_profile=Work VPN\nvpn_domains=corp.example ops.example\n")

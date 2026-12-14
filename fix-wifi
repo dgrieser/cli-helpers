@@ -1,0 +1,251 @@
+#!/usr/bin/python3
+"""Recover a single NetworkManager Wi-Fi adapter without rebooting."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+PCI = Path("/sys/bus/pci")
+NET = Path("/sys/class/net")
+RFKILL = Path("/sys/class/rfkill")
+WIFI = Path(__file__).resolve().with_name("wifi")
+# Only use PCI recovery for cards whose identities we can verify.
+CARDS = {"8086:2725": "AX210", "14c3:0616": "MT7922"}
+BDF = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
+FAULTS = r"SIOCSIWSCAN.*Input/output error|SCAN_REQ_UMAC|Microcode SW error|scheduling reset \(mode="
+
+
+def run(*args, timeout=15, data=None, check=True):
+    result = subprocess.run(args, text=True, input=data, stdout=subprocess.PIPE,
+                            timeout=timeout, env=dict(os.environ, LC_ALL="C"))
+    if check and result.returncode:
+        raise RuntimeError(f"{' '.join(map(str, args))} failed (exit {result.returncode})")
+    return result.stdout.strip()
+
+
+def root(*args, data=None):
+    prefix = [] if os.geteuid() == 0 else ["sudo", "--"]
+    run(*prefix, *args, data=data, timeout=90)
+
+
+def write(path, value="1"):
+    if not path.exists():
+        raise RuntimeError(f"{path} unavailable")
+    root("tee", str(path), data=value + "\n")
+
+
+def journal(*options):
+    return run("journalctl", "-b", "--no-pager", "-q", "-o", "cat", *options, check=False)
+
+
+def faults(since):
+    # One crash can produce several kernel and supplicant messages. Ignore
+    # messages from before the last restart if called twice in quick succession.
+    started = "Started wpa_supplicant.service"
+    log = journal("--since", f"@{since:.6f}", "-g", FAULTS + "|" + re.escape(started),
+                  "_TRANSPORT=kernel", "+", "_COMM=wpa_supplicant", "+", "_PID=1")
+    return bool(re.search(FAULTS, log.rpartition(started)[2]))
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def card_id(device):
+    return ":".join(read(device / key).removeprefix("0x") for key in ("vendor", "device"))
+
+
+def find_card():
+    # A function reset can leave no interface, driver binding or even PCI device.
+    pattern = rf"^pci ({BDF}): \[([a-f0-9]{{4}}:[a-f0-9]{{4}})\] .*class 0x0280"
+    log = journal("-k", "-g", pattern)
+    cards = {(slot, ident) for slot, ident in re.findall(pattern, log, re.M) if ident in CARDS}
+    for dev in (PCI / "devices").glob("*"):
+        if read(dev / "class") == "0x028000" and (ident := card_id(dev)) in CARDS:
+            cards.add((dev.name, ident))
+    if len(cards) > 1:
+        raise RuntimeError("Multiple Wi-Fi cards detected. Refusing automatic PCI recovery.")
+    if cards:
+        slot, ident = cards.pop()
+        return PCI / "devices" / slot, ident
+    return None, None
+
+
+def interface():
+    names = [p.name for p in NET.iterdir() if (p / "phy80211").exists() and read(p / "type") == "1"]
+    if len(names) > 1:
+        raise RuntimeError("Multiple wireless interfaces. Refusing to interrupt other connections.")
+    return names[0] if names else None
+
+
+def state(name):
+    if not name:
+        return "missing"
+    rows = run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status")
+    prefix = f"{name}:wifi:"
+    for row in rows.splitlines():
+        if row.startswith(prefix):
+            return row.removeprefix(prefix)
+    return "unavailable"
+
+
+def wait_for(predicate, seconds):
+    end = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(1)
+    return True
+
+
+def connected():
+    return state(interface()).startswith("connected")
+
+
+def verify(since):
+    if wait_for(connected, 15):
+        time.sleep(2)
+        if connected() and not faults(since):
+            print(f"Wi-Fi connected on {interface()}. No new firmware or scan errors.")
+            return True
+    return False
+
+
+def check_scan():
+    name = interface()
+    if not name or state(name) != "disconnected":
+        return False
+    before = time.time()
+    print("Checking for visible access points.")
+    aps = run("nmcli", "--wait", "10", "-g", "BSSID", "device", "wifi", "list",
+              "ifname", name, "--rescan", "yes", check=False)
+    if not aps or faults(before):
+        return False
+    if verify(before):
+        return True
+    if not faults(before):
+        raise RuntimeError("Networks visible. Check the saved profile or credentials before forcing recovery.")
+    return False
+
+
+def rediscover(device, ident, reset_bridge):
+    bus = device.name.rsplit(":", 1)[0]
+    ports = list((PCI / "devices").glob(f"*/pci_bus/{bus}"))
+    if len(ports) != 1:
+        raise RuntimeError(f"Cannot identify a unique parent for PCI bus {bus}.")
+    port = ports[0]
+    bridge = port.parent.parent
+    print(f"Rescanning PCI bus {bus} below {bridge.name}.")
+    write(port / "rescan")
+    if not wait_for(device.exists, 3):
+        if not reset_bridge:
+            raise RuntimeError("Adapter still missing. Retry with --reset-bridge for an isolated bus reset.")
+        # Require a single-bus bridge, no current children, and no other endpoints
+        # on that bus in this boot's PCI enumeration. Never reset a shared port.
+        history = journal("-k", "-g", rf"^pci {bus}:.*: \[")
+        slots = set(re.findall(rf"^pci ({BDF}): \[", history, re.M))
+        if (slots != {device.name} or read(bridge / "class") != "0x060400"
+                or read(bridge / "secondary_bus_number") != str(int(bus[-2:], 16))
+                or read(bridge / "subordinate_bus_number") != read(bridge / "secondary_bus_number")
+                or any((PCI / "devices").glob(f"{bus}:*"))):
+            raise RuntimeError("Cannot prove the bridge is dedicated and empty. Refusing reset.")
+        print(f"Resetting the empty downstream bus of {bridge.name}.")
+        write(bridge / "reset_subordinate")
+        write(port / "rescan")
+        if not wait_for(device.exists, 5):
+            raise RuntimeError("Card did not reappear after bus reset. A full power cycle may be needed.")
+    if card_id(device) != ident:
+        raise RuntimeError("PCI identity changed. Stopping.")
+    wait_for(interface, 5)
+
+
+def reset_device(device, ident):
+    if card_id(device) != ident or not (device / "reset").exists():
+        raise RuntimeError("No verified PCI function reset available.")
+    print(f"Resetting {CARDS[ident]} at {device.name}.")
+    try:
+        if (device / "driver").exists():
+            write(device / "driver/unbind", device.name)
+        write(device / "reset")
+    finally:
+        if card_id(device) == ident and not (device / "driver").exists():
+            write(PCI / "drivers_probe", device.name)
+
+
+def recover(args):
+    run("nmcli", "-t", "-f", "RUNNING", "general")
+    name = interface()
+    status = state(name)
+    device, ident = find_card()
+    errors = faults(time.time() - 180)
+    blocked = any(read(p / "type") == "wlan" and read(p / "hard") == "1" for p in RFKILL.glob("rfkill*"))
+    print(f"{name or 'Wi-Fi interface'}: {status}. Recent scan/firmware errors: {'yes' if errors else 'no'}.")
+    if device:
+        print(f"{CARDS[ident]} at {device.name}: {'present' if device.exists() else 'missing from PCI'}.")
+        if device.exists() and card_id(device) != ident:
+            raise RuntimeError("The recorded PCI slot now belongs to another device.")
+    if blocked:
+        raise RuntimeError("Hardware radio block. Check the physical switch or firmware settings.")
+    if status == "unmanaged":
+        raise RuntimeError("Wi-Fi is unmanaged by NetworkManager.")
+    healthy = status.startswith("connected") and not errors
+    if args.check or (healthy and not args.force):
+        return 0 if healthy else 1
+    if name and device and (NET / name / "device").resolve() != device.resolve():
+        raise RuntimeError("Wi-Fi interface does not match the recorded PCI card.")
+    if not name and not device:
+        raise RuntimeError("No Wi-Fi interface or recognized PCI card in this boot.")
+    if run("nmcli", "radio", "wifi") == "disabled":
+        print("Enabling Wi-Fi.")
+        before = time.time()
+        run("nmcli", "radio", "wifi", "on")
+        if not errors and not args.force and verify(before):
+            return 0
+    if not errors and not args.force and check_scan():
+        return 0
+
+    print("Restarting wpa_supplicant to restore native nl80211 scanning.")
+    before = time.time()
+    root("systemctl", "restart", "wpa_supplicant.service")
+    if device and not device.exists():
+        rediscover(device, ident, args.reset_bridge)
+    if interface() and (verify(before) or (not args.force and not faults(before) and check_scan())):
+        return 0
+
+    print("Reloading the Wi-Fi driver with wifi -k.")
+    before = time.time()
+    run(str(WIFI), "-k", timeout=120)
+    if verify(before) or (not args.force and not faults(before) and check_scan()):
+        return 0
+    if device:
+        before = time.time()
+        if device.exists():
+            reset_device(device, ident)
+        else:
+            rediscover(device, ident, args.reset_bridge)
+        if verify(before):
+            return 0
+    raise RuntimeError("No stable Wi-Fi connection. Check journalctl -b -k and the saved Wi-Fi profile.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", "--dry-run", action="store_true", help="report status without changing anything")
+    parser.add_argument("-f", "--force", action="store_true", help="restart the supplicant even if Wi-Fi looks healthy")
+    parser.add_argument("--reset-bridge", action="store_true", help="allow reset of an empty, dedicated PCI bus if rediscovery fails")
+    try:
+        return recover(parser.parse_args())
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"fix-wifi: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
