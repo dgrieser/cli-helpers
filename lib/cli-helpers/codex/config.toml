@@ -30,6 +30,7 @@ starfield = false
 
 [features]
 hooks = true
+mentions_v2 = false
 
 [plugins."github@openai-curated"]
 enabled = true
