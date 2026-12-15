@@ -30,7 +30,7 @@ Targets:
     commit [SHA]        Review commit SHA, any commit ref (default: HEAD)
 
 Options:
-    --deep              Use the review-deep profile (GPT-6.2 Astra, high reasoning)
+    --deep              Use the review-deep profile (GPT-6.3 Astra, high reasoning)
     -p, --print         Print only the response, even in a terminal
     -h, --help          Display this help
 

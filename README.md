@@ -918,7 +918,7 @@ codex-chat --print-history
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Codex CLI.
 
 ### `codex-review`
-Runs a Codex review of the current Git repository with `codex exec review`. The default `review` profile uses GPT-6.2 Sol with medium reasoning. `CODEX_REVIEW_PROFILE` can select another profile for standard reviews. `--deep` selects `review-deep`, which uses GPT-6.2 Astra with high reasoning. Codex TUI presets 1 and 2 use the same model and reasoning settings.
+Runs a Codex review of the current Git repository with `codex exec review`. The default `review` profile uses GPT-6.1 Sol with medium reasoning. `CODEX_REVIEW_PROFILE` can select another profile for standard reviews. `--deep` selects `review-deep`, which uses GPT-6.3 Astra with high reasoning. Setup copies the model and reasoning settings from these profiles into Codex TUI presets 1 and 2.
 
 Without a target, the review is chosen from the state of the repository:
 
@@ -947,7 +947,7 @@ Otherwise, for example in a pipe, or with `--print`, only the response goes to s
 | `base [BRANCH]` | Review changes against a base branch, local or remote. Without `BRANCH`, or with `default`, the default branch as detected by `git-default`. |
 | `uncommitted` | Review staged, unstaged, and untracked changes. |
 | `commit [SHA]` | Review the changes of one commit; `SHA` can be any commit ref (default: `HEAD`). |
-| `--deep` | Use GPT-6.2 Astra with high reasoning. |
+| `--deep` | Use GPT-6.3 Astra with high reasoning. |
 | `-p, --print` | Print only the response, even in a terminal. |
 | `-h, --help` | Show the help message and exit. |
 | `--bash-completion` | Output shell-completion candidates (flags and review targets, `default` and branches after `base`, `HEAD`, local branches and tags after `commit`). |
