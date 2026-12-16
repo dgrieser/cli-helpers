@@ -482,99 +482,91 @@ def test_prompt_names_what_is_listed():
     assert prompt('all', True) == 'all 7d > '
 
 
-def preview_checks(tmp_path, *events):
-    """Runs the check of the preview the way fzf does, an event after the
-    other: the row under the cursor (None: nothing is listed, and fzf runs no
-    command that names a field), the width of the preview window and whether
-    the event is the key that toggles the preview. Returns whether each of
-    them started a preview."""
-    state_file = str(tmp_path / 'state')
-    started = []
-    for row, columns, kind in events:
-        environment = {'PATH': os.environ['PATH'], 'FZF_PREVIEW_COLUMNS': columns}
-        output = ''
-        if kind in ('toggle', 'width', 'resize'):
-            # the keys of the preview and a resize run the toggle first; a
-            # resize that follows the toggle still names its action, but no key
-            action = {'toggle': 'toggle-preview', 'width': 'change-preview-window',
-                      'resize': 'toggle-preview'}[kind]
-            subprocess.run(
-                ['sh', '-c', NAMESPACE['preview_toggle_command'](state_file)], check=True,
-                env={**environment, 'FZF_ACTION': action, 'FZF_KEY': '' if kind == 'resize' else 'k'})
-        if row:
-            # fzf puts the fields in, quoted, and leaves the escaped ones alone
-            script = NAMESPACE['preview_check_command'](state_file).replace('\\{', '\0') \
-                .replace('{2}', f"'{row[0]}'").replace('{3}', f"'{row[1]}'").replace('\0', '{')
-            output = subprocess.run(
-                ['sh', '-c', script], capture_output=True, text=True, check=True,
-                env={**environment, 'FZF_ACTION': 'transform', 'FZF_KEY': 'k'}).stdout
-            if output and columns:
-                # the preview that was started notes the width of its window
-                with patch.dict(os.environ, {'FZF_PREVIEW_COLUMNS': columns}):
-                    NAMESPACE['note_preview_width'](state_file, row[1])
-        started.append(output.startswith('preview(') and '{2} {3}' in output)
-        assert output == '' or started[-1]
-    return started
+def preview_key(tmp_path, row, width):
+    import shlex
+    command = NAMESPACE['preview_key_command'](str(tmp_path / 'state'))
+    command = command.replace('{2}', shlex.quote(row[0])).replace('{3}', shlex.quote(row[1]))
+    return subprocess.check_output(['sh', '-c', command], text=True,
+                                   env=dict(os.environ, FZF_PREVIEW_COLUMNS=width))
 
 
-A = ('claude', '/a b')
-C = ('codex', '/c')
+def test_preview_identity_and_recovery(tmp_path):
+    a = ('claude', "/a b/it's here")
+    b = ('codex', '/c')
+    first = preview_key(tmp_path, a, '56')
+    other = preview_key(tmp_path, b, '56')
+    assert first and first != other
+    assert first == preview_key(tmp_path, a, '56')
+    assert first != preview_key(tmp_path, a, '70')
+    assert preview_key(tmp_path, ('folder', '/home'), '56') == ''
+    requests = []
+    with patch.dict(NAMESPACE, {'fzf_request': lambda port, action: requests.append((port, action))}):
+        NAMESPACE['retry_preview'](str(tmp_path / 'state'), 1234, a[1])
+    assert requests == [(1234, 'trigger(focus)')]
+    assert first != preview_key(tmp_path, a, '56')
+    assert other == preview_key(tmp_path, b, '56')
 
 
-def test_preview_is_started_for_another_session_or_width_only(tmp_path):
-    assert preview_checks(
-        tmp_path,
-        (A, '56', 'focus'),       # the first row
-        (A, '56', 'result'),      # the list was loaded again
-        (C, '56', 'focus'),       # the cursor moved
-        (A, '56', 'focus'),
-        (A, '70', 'width'),       # the window got another width
-        (A, '70', 'result'),
-        (A, '60', 'resize'),
-    ) == [True, False, True, True, True, False, True]
+def test_shared_session_preview_in_fzf(tmp_path):
+    """Drive the actual picker bindings without a live watcher or session store."""
+    import pytest
+    import shutil
+    pexpect = pytest.importorskip('pexpect')
+    if not shutil.which('fzf'):
+        pytest.skip('fzf required')
+    picker = Path(__file__).resolve().parents[1] / 'fzf-with-header'
+    (tmp_path / 'rows').write_text('NAME\tAGENT\tKEY\nfirst\tclaude\t/a b\n'
+                                  'second\tcodex\t/c\nfolder\tfolder\t/home\n')
+    starts = tmp_path / 'starts'
+    state = str(tmp_path / 'state')
+    child = pexpect.spawn(
+        str(picker), ['--command', 'cat rows', '--delimiter', '\t', '--columns', '1',
+                      '--preview-key-command', NAMESPACE['preview_key_command'](state),
+                      '--preview-action', 'trigger(focus)', '--',
+                      '--preview', 'echo "$FZF_PREVIEW_COLUMNS" {3} >> starts; echo showing-{3}',
+                      '--preview-window', 'right,60%,wrap,follow',
+                      '--bind', 'ctrl-r:reload-sync(cat rows)'],
+        env=dict(os.environ, TERM='xterm-256color', TMPDIR=str(tmp_path),
+                 FZF_DEFAULT_OPTS='', FZF_DEFAULT_OPTS_FILE=''),
+        cwd=str(tmp_path), encoding='utf-8', timeout=5, dimensions=(32, 132))
 
+    def shown(path):
+        child.expect_exact('showing-' + path)
 
-def test_preview_put_away_stays_away_until_its_key_brings_it_back(tmp_path):
-    assert preview_checks(
-        tmp_path,
-        (A, '56', 'focus'),
-        (A, '', 'toggle'),        # put away
-        (C, '', 'focus'),         # the cursor moved
-        (C, '', 'resize'),
-        (C, '', 'toggle'),        # asked for again: started before its window is there
-        (C, '56', 'result'),      # the window it got is no other width
-        (C, '70', 'width'),       # but this is
-    ) == [True, False, False, False, True, False, True]
-
-
-def test_preview_brought_back_notes_its_width_for_the_next_change(tmp_path):
-    state_file = str(tmp_path / 'state')
-    assert preview_checks(tmp_path, (A, '56', 'focus'), (A, '', 'toggle'),
-                          (A, '', 'toggle')) == [True, False, True]
-    with patch.dict(os.environ, {'FZF_PREVIEW_COLUMNS': '56'}):
-        NAMESPACE['note_preview_width'](state_file, A[1])
-    # the width changes before anything else happens
-    assert preview_checks(tmp_path, (A, '70', 'width')) == [True]
-
-
-def test_preview_put_away_with_nothing_listed_stays_away(tmp_path):
-    assert preview_checks(
-        tmp_path,
-        (A, '56', 'focus'),
-        (None, '56', 'toggle'),   # nothing matches the query: put away
-        (A, '', 'result'),        # the query was cleared
-        (None, '', 'toggle'),     # asked for again with nothing listed
-        (A, '', 'result'),
-    ) == [True, False, False, False, True]
-
-
-def test_preview_is_not_shown_for_a_row_that_is_no_session(tmp_path):
-    assert preview_checks(
-        tmp_path,
-        (A, '56', 'focus'),
-        (('folder', '/home'), '', 'result'),   # the folders view, its preview hidden
-        (A, '', 'result'),                     # back: started again, the window with it
-    ) == [True, False, True]
+    try:
+        shown('/a b')
+        child.send('\x12')  # same session after a reload
+        child.send('\x1b[A')
+        shown('/c')
+        child.send('\x10')  # hide, move, show
+        child.send('\x1b[B')
+        child.send('\x10')
+        shown('/a b')
+        child.send('\x12')
+        child.send('\x07')  # change width, then resize the terminal
+        shown('/a b')
+        child.setwinsize(32, 165)
+        shown('/a b')
+        child.send('zzz')
+        child.expect_exact('0/3')
+        child.send('\x10')  # hide with no results and clear the query
+        child.send('\x15')
+        child.expect_exact('3/3')
+        child.send('\x10')
+        shown('/a b')
+        child.send('folder')
+        child.expect_exact('1/3')
+        child.send('\x15')
+        shown('/a b')
+        child.send('\r')
+        child.expect(pexpect.EOF)
+    finally:
+        child.close(force=True)
+    widths, paths = zip(*(line.split(' ', 1) for line in starts.read_text().splitlines()))
+    assert paths == ('/a b', '/c', '/a b', '/a b', '/a b', '/a b', '/a b')
+    assert widths[0] == widths[1] == widths[2]
+    assert len(set(widths[2:5])) == 3
+    assert widths[4] == widths[5] == widths[6]
 
 
 def claude_session(directory):

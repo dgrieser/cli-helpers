@@ -141,3 +141,72 @@ def test_command_for_tab_and_hidden_override(picker):
     child, result = picker("--key-descriptions", "enter:choose", "--key-commands", "tab:next",
                            "--", "--bind", "tab:print(next)+accept")
     assert finish(child, result, "/ne\t\r") == "next\nfirst\n"
+
+
+def test_stable_preview_across_reload_and_filter(picker, tmp_path):
+    child, result = picker(
+        "--preview-key-command", "echo {1}", "--",
+        "--preview", "echo {1} >> starts; echo streaming-{1}; sleep 30",
+        "--preview-window", "right,50%,follow",
+        "--bind", r"ctrl-r:reload-sync(printf 'NAME\nfirst  changed\nsecond/path  changed\n')",
+    )
+    child.expect_exact("streaming-first")
+    child.send("\x12")
+    child.expect_exact("changed")
+    child.send("sec")
+    child.expect_exact("streaming-second/path")
+    child.send("zzz")
+    child.expect_exact("0/2")
+    child.send("\x15")
+    child.expect_exact("streaming-first")
+    assert finish(child, result, "\r").startswith("first")
+    assert (tmp_path / "starts").read_text().splitlines() == ["first", "second/path", "first"]
+
+
+def test_keyed_preview_hidden_until_requested(picker, tmp_path):
+    child, result = picker(
+        "--preview-key-command", "echo {1}", "--",
+        "--preview", "echo {1} >> starts; echo viewing-{1}",
+        "--preview-window", "right,50%,hidden",
+    )
+    child.send("sec")
+    child.expect_exact("1/2")
+    child.send("\x10")
+    child.expect_exact("viewing-second/path")
+    child.send("\x10\x15")
+    child.expect_exact("2/2")
+    child.send("\x10")
+    child.expect_exact("viewing-first")
+    finish(child, result, "\r")
+    assert (tmp_path / "starts").read_text().splitlines() == ["second/path", "first"]
+
+
+def test_follow_stays_scrolled_on_new_data_and_reload(picker, tmp_path):
+    stream = tmp_path / "stream"
+    stream.write_text(
+        "#!/bin/bash\necho started >> starts\n"
+        "for n in {1..100}; do echo row-$n; done\n"
+        "while [ ! -e more ]; do sleep 0.05; done\n"
+        "echo newest-line\ntouch sent\nsleep 30\n"
+    )
+    stream.chmod(0o755)
+    child, result = picker(
+        "--preview-key-command", "echo {1}", "--",
+        "--preview", str(stream), "--preview-window", "right,50%,follow",
+        "--bind", r"ctrl-r:reload-sync(printf 'NAME\nfirst  reloaded\n')",
+        "--bind", "ctrl-b:preview-bottom",
+    )
+    child.expect_exact("row-100")
+    child.send("\x1b[5~")
+    child.expect_exact("row-50")
+    (tmp_path / "more").touch()
+    child.send("\x12")
+    child.expect_exact("reloaded")
+    assert "newest-line" not in child.before
+    with pytest.raises(pexpect.TIMEOUT):
+        child.expect_exact("newest-line", timeout=0.4)
+    assert (tmp_path / "sent").exists()
+    child.send("\x02")
+    child.expect_exact("newest-line")
+    assert (tmp_path / "starts").read_text() == "started\n"
+    finish(child, result, "\r")

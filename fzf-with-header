@@ -1,7 +1,7 @@
 #!/bin/bash
 
 function usage() {
-    echo "usage: $(basename "${0}") [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--key-commands <key>:<name>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-action <action>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--watch-command <command>] [--columns <comma separated columns>] [--filter-columns <comma separated columns>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]" 1>&2
+    echo "usage: $(basename "${0}") [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--key-commands <key>:<name>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-action <action>] [--preview-key-command <command>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--watch-command <command>] [--columns <comma separated columns>] [--filter-columns <comma separated columns>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]" 1>&2
     exit 1
 }
 
@@ -31,6 +31,9 @@ footer_prefix_cmd=""
 # again for the window - and none to show the window again with. It runs
 # before the footer is packed, which goes by the width the list has then
 preview_action=""
+preview_key_cmd=""
+preview_marker=""
+preview_hidden=0
 # keys that ask the user something before their command runs, answered on the
 # query line of the running fzf instead of on a prompt of its own
 declare -A ask_question
@@ -108,6 +111,59 @@ action_arg() {
         return 0
     done
     printf '%s:%s' "${action}" "${body}"
+}
+
+# With --preview-key-command, fzf has no automatic preview to restart on
+# reload. Like agent-session, feed one preview process to the pane until its
+# identity changes. The identity is data only, never part of an fzf action.
+preview_route() {
+    local event="$1" key="$2" marker="${FZF_WITH_HEADER_PREVIEW_MARKER}"
+    local previous="" window=""
+    [ -f "$marker" ] || return 0
+    [ -e "$FZF_WITH_HEADER_PREVIEW_QUESTION" ] && return 0
+    [ -e "$FZF_WITH_HEADER_PREVIEW_PENDING" ] && return 0
+    previous="$(<"$marker")"
+    case "$event" in
+        toggle)
+            if [ "$previous" = hidden ]; then
+                : > "$marker"
+                printf 'preview(:)+trigger(focus)'
+            else
+                echo hidden > "$marker"
+                printf 'preview(:)+hide-preview'
+            fi
+            return ;;
+        clear)
+            if [ -n "$previous" ] && [ "$previous" != hidden ]; then
+                : > "$marker"
+                printf 'preview(:)'
+            fi
+            return ;;
+    esac
+    [ "$previous" = hidden ] && return 0
+    if [ -z "$key" ]; then
+        : > "$marker"
+        [ -n "$previous" ] && printf 'preview(:)+hide-preview%s' "${FZF_WITH_HEADER_FOOTER_ACTION:++$FZF_WITH_HEADER_FOOTER_ACTION}"
+        return 0
+    fi
+    [ "$previous" != "key $key" ] || return 0
+    if [[ "$key" == *$'\n'* ]]; then
+        window="${key#*$'\n'}"
+        [[ "$window" =~ ^[a-zA-Z0-9%,:_-]+$ ]] || return 1
+        printf 'change-preview-window(%s)+' "$window"
+    fi
+    # After a hidden pane, a width-dependent key needs the actual columns
+    # before the renderer starts. Try once even on a very narrow terminal.
+    if [ -z "$window" ] && [ -z "$FZF_PREVIEW_COLUMNS" ] && [ -z "$previous" ]; then
+        echo opening > "$marker"
+        printf 'preview(:)+trigger(focus)'
+        return
+    fi
+    printf 'key %s\n' "$key" > "$marker"
+    printf '%s' "$FZF_WITH_HEADER_PREVIEW_ACTION"
+    if [ -n "$window" ] && [ -n "$FZF_WITH_HEADER_FOOTER_ACTION" ]; then
+        printf '+%s' "$FZF_WITH_HEADER_FOOTER_ACTION"
+    fi
 }
 
 # Emit a shell printf command whose placeholder arguments are expanded by fzf.
@@ -584,6 +640,16 @@ while [ $# -gt 0 ]; do
             [ -z "${1}" ] && usage
             footer_prefix_cmd="${1}"
             ;;
+        --preview-key-command)
+            shift
+            [ -z "$1" ] && usage
+            preview_key_cmd="$1"
+            ;;
+        --preview-route)
+            shift
+            preview_route "$@"
+            exit 0
+            ;;
         --preview-action)
             shift
             [ -z "${1}" ] && usage
@@ -864,6 +930,7 @@ parse_preview_window() {
     IFS=',:' read -ra toks <<< "${1}"
     for tok in "${toks[@]}"; do
         case "${tok}" in
+            hidden) preview_hidden=1 ;;
             up|down|left|right)
                 preview_pos="${tok}"
                 ;;
@@ -1094,6 +1161,25 @@ for arg in "$@"; do
     prev="${arg}"
 done
 
+if [ -n "$preview_key_cmd" ]; then
+    [ -n "$caller_preview_cmd" ] || { echo "ERROR: --preview-key-command requires --preview" >&2; exit 1; }
+    export FZF_WITH_HEADER_PREVIEW_QUESTION="$ask_state_file"
+    # Between submitting a pick and loading the original list, focus may
+    # still name a candidate. It must never reach the caller's preview.
+    export FZF_WITH_HEADER_PREVIEW_PENDING="$ask_pending_file"
+    FZF_WITH_HEADER_PREVIEW_ACTION="$(action_arg preview "$caller_preview_cmd")"
+    export FZF_WITH_HEADER_PREVIEW_ACTION
+    # Append to the caller's result binding so it can restore the cursor first.
+    preview_check="$(action_arg transform "test -e \"\$FZF_WITH_HEADER_PREVIEW_QUESTION\" || test -e \"\$FZF_WITH_HEADER_PREVIEW_PENDING\" || $self_arg --preview-route check \"\$($preview_key_cmd)\"")"
+    # Supply scrolling defaults before the caller's bindings so custom
+    # shortcuts take precedence. Returning to the bottom resumes follow.
+    set -- --bind 'pgup:preview-page-up,pgdn:preview-page-down,alt-end:preview-bottom' \
+        "$@" --preview '' --bind "focus:+$preview_check" --bind "result:+$preview_check" \
+        --bind "zero:+transform($self_arg --preview-route clear)"
+    [ "$preview_hidden" -eq 1 ] || caller_start_actions="${caller_start_actions:+$caller_start_actions+}preview(:)"
+    caller_preview_cmd=""
+fi
+
 # the keys the routing above took out of the caller's arguments are still keys of
 # the picker, so they belong in the footer and count as used
 if [ -n "${ask_taken_spec}" ]; then
@@ -1178,7 +1264,9 @@ if [ "${has_preview}" -eq 1 ]; then
         fi
     fi
     if ! printf '%s\n' "${used_keys}" | grep -qxF -- "${preview_toggle_key}"; then
-        preview_toggle_bind_args=(--bind "${preview_toggle_key}:toggle-preview${preview_action:++${preview_action}}${footer_route_action:++${footer_route_action}}")
+        toggle_action=toggle-preview
+        [ -n "$preview_key_cmd" ] && toggle_action="transform($self_arg --preview-route toggle)"
+        preview_toggle_bind_args=(--bind "${preview_toggle_key}:${toggle_action}${preview_action:++${preview_action}}${footer_route_action:++${footer_route_action}}")
         used_keys="${used_keys}"$'\n'"${preview_toggle_key}"
         mapped_keys="${preview_toggle_key}"$'\t'"preview"$'\n'"${mapped_keys}"
     fi
@@ -1282,6 +1370,9 @@ inline_bind_args=()
 outside_ask_bind_args=()
 declare -A outside_ask_modes
 cursor_action="+first"
+# A keyed preview belongs to the current row. Moving to the first row would
+# replace its stream before the result binding can restore the selection.
+[ -n "$preview_key_cmd" ] && cursor_action=""
 printf '%s\n' "${used_keys}" | grep -qxF -- "load" && cursor_action=""
 [ "${inline_reload_action}" = "reload" ] && cursor_action=""
 show_message="transform-header:m=\$(tail -n 3 '${msg_file}' 2>/dev/null); [ -n \"\${m}\" ] && printf '%s\n' \"\${m}\" | fold -s -w ${max_line_width} | awk '{printf \"\033[31m%s\033[0m\n\", \$0}'"
@@ -1339,7 +1430,7 @@ for spec in "${inline_specs[@]}"; do
         # the list is up to date now, so the watcher restarts its interval
         [ -n "${watch_reset_file}" ] && action="${action}+execute-silent(touch '${watch_reset_file}')"
         # the row under the cursor may be another one, or say something else
-        [ "${has_preview}" -eq 1 ] && action="${action}+refresh-preview"
+        [ -n "$caller_preview_cmd" ] && action="${action}+refresh-preview"
     fi
     # a prompt naming what the picker shows has to name it again once a key
     # changed it
@@ -1642,7 +1733,7 @@ if [ "${route_questions}" -eq 1 ]; then
             # coming back means the caller's list again, emptied and loaded the same
             # way, and a preview built from the row of it the cursor ends up on
             ask_close_actions="reload-sync(true)+first"
-            [ "${has_preview}" -eq 1 ] && ask_close_actions="${ask_close_actions}+refresh-preview"
+            [ -n "$caller_preview_cmd" ] && ask_close_actions="${ask_close_actions}+refresh-preview"
             ask_close_cancel["${ask_key}"]="${ask_close_actions}"
             # a key that reloads empties the list itself, after its command ran
             [ "${ask_reload[${ask_key}]}" == "1" ] || ask_close_submit["${ask_key}"]="${ask_close_actions}"
@@ -1850,6 +1941,7 @@ stop_watcher() {
 
 cleanup() {
     stop_watcher
+    [ -n "$preview_marker" ] && rm -f "$preview_marker"
     [ -n "${msg_file}" ] && rm -f "${msg_file}"
     [ -n "${footer_config_file}" ] && rm -f "${footer_config_file}" "${footer_indicator_file}"
     [ -n "${ask_prefix}" ] && rm -f "${ask_prefix}".*
@@ -1858,6 +1950,10 @@ cleanup() {
 }
 
 trap cleanup EXIT
+if [ -n "$preview_key_cmd" ]; then
+    preview_marker="$(mktemp "${TMPDIR:-/tmp}/fzf-with-header-preview.XXXXXXXX")" || exit 1
+    export FZF_WITH_HEADER_PREVIEW_MARKER="$preview_marker"
+fi
 
 buffered_input=""
 if [ "${#outside_ask_bind_args[@]}" -gt 0 ] && [ -z "${cmd}" ] && [ ! -t 0 ]; then
@@ -1868,6 +1964,12 @@ resume_query_args=()
 resume_prompt_args=()
 
 while true; do
+    if [ -n "$preview_marker" ]; then
+        : > "$preview_marker"
+        if [ "$preview_hidden" -eq 1 ] && [ "${#preview_toggle_bind_args[@]}" -gt 0 ]; then
+            echo hidden > "$preview_marker"
+        fi
+    fi
     # a message left over from the previous round must not reappear
     [ -n "${msg_file}" ] && : > "${msg_file}"
     # so does the indicator the watcher of the previous round was showing

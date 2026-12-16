@@ -310,9 +310,10 @@ Interactive keys:
     ctrl-c              Exit
 
 The preview shows the end of the conversation and keeps adding the new messages
-of the session under the cursor; scrolled up, it stays there until scrolled to
-its end again. The list is made again once
-sessions changed, at most every {REFRESH_SECONDS} seconds, and loaded only where it changed.
+of the selected session. PgUp and PgDn scroll without stopping updates.
+Scroll to the bottom or press Alt-End to follow again. Ctrl-P toggles the
+preview and Ctrl-G changes its width. The list refreshes at most once every
+{REFRESH_SECONDS} seconds and only when its contents change.
 
 Asked for the selected session, esc stepping back one question and out of
 the first one into the picker again:
@@ -2494,12 +2495,10 @@ def preview(agent, key, state_file=None):
     the picker the preview keeps running and adds the messages that come, so
     fzf, which follows the end of a running preview, stays where it was
     scrolled to until it is scrolled to the end again; the picker starts it
-    for another session only, see preview_check. What it shows is left next
+    only when the preview key changes. What it shows is left next
     to the state of the picker, for the watcher to tell a preview that fell
     behind."""
     width = max(int(os.environ.get('FZF_PREVIEW_COLUMNS') or 80) - PREVIEW_WIDTH_MARGIN, 20)
-    if state_file:
-        note_preview_width(state_file, key)
     index, candidate, view = ensured_session(agent, key)
     cache = PreviewCache(view['key'], width)
 
@@ -3536,29 +3535,6 @@ def fzf_action(name, text):
     return f'{name}({text.replace(")", "")})'
 
 
-def preview_action(kind, state_file):
-    """The preview is shown or hidden along with the view, which gives the
-    list another width: the footer of fzf-with-header is packed again for it
-    by the action that picker exports for this. Shown again, the window
-    comes back empty - only a preview brings it back - for the check to fill
-    it once the sessions are listed; unless the user put it away."""
-    action = f'{kind}-preview'
-    if kind == 'show' and (read_file(preview_marker(state_file)) or '').strip() != PREVIEW_HIDDEN:
-        action += '+preview(:)'
-    footer = os.environ.get('FZF_WITH_HEADER_FOOTER_ACTION')
-    return action + ('+' + footer if footer else '')
-
-
-PREVIEW_HIDDEN = 'hidden'
-
-
-def preview_marker(state_file):
-    """Where the picker notes what its preview shows: the width it was
-    rendered for and the session, nothing while it shows none, and that it
-    was put away by the user."""
-    return state_file + '.previewed'
-
-
 def width_file(state_file):
     """Where the picker notes the columns its list has for a row: what its
     lists are made for."""
@@ -3627,78 +3603,27 @@ def list_fit(state_file, list_action):
     return fzf_action('transform', command)
 
 
-def preview_check(state_file):
-    return fzf_action('transform', preview_check_command(state_file))
+def preview_key_command(state_file):
+    """Only session rows have a preview. Markdown is rendered for the pane
+    width. Include a retry token only for the session the watcher found stale."""
+    retry = shlex.quote(state_file + '.retry')
+    return (
+        f'case {{2}} in {"|".join(ALL_AGENTS)}) '
+        f'k={{3}}; token=; read -r token stale 2>/dev/null < {retry}; '
+        '[ "$k" = "$stale" ] || token=; '
+        'printf "%s %s %s %s" {2} "$FZF_PREVIEW_COLUMNS" "$token" "$k" ;; esac'
+    )
 
 
-def preview_check_command(state_file):
-    """The command of the action that starts the preview of the row under the cursor, unless
-    it is the one running already. fzf has no preview command of its own here:
-    it would start that again after every reload of the list, and a preview
-    started again jumps to its end, away from where it was scrolled to. So the
-    preview is started by this action alone - where the cursor came to another
-    session, the window got another width or was asked for again - and keeps
-    running, and adding its new messages, across every reload in between.
-    A preview the user put away is not started, see preview_toggle, and a row
-    that is no session shows none."""
-    marker = shlex.quote(preview_marker(state_file))
-    # the fields are for the preview to fill in, not for this command
-    start = shlex.quote(fzf_action('preview', quoted(SCRIPT_PATH, '--fzf-state', state_file)
-                                   + ' --fzf-action preview \\{2} \\{3}'))
-    command = '; '.join((
-        f'f={marker}', 'k={3}', 'c=$FZF_PREVIEW_COLUMNS', '[ -n "$c" ] || c=0',
-        'read -r oc ok 2>/dev/null < "$f"',
-        f'[ "$oc" != {PREVIEW_HIDDEN} ] || exit 0',
-        f'case {{2}} in {"|".join(ALL_AGENTS)}) ;; *) k= ;; esac',
-        'if [ -z "$k" ]; then : > "$f"; exit; fi',
-        'printf "%s %s\\n" "$c" "$k" > "$f"',
-        # another session, or the same one in a window of another width; a
-        # preview started without a window notes the width it got itself
-        f'if [ "$k" != "$ok" ]; then echo {start}; '
-        f'elif [ "$oc" != 0 ] && [ "$c" != "$oc" ]; then echo {start}; fi',
-    ))
-    return command
-
-
-def preview_toggle(state_file):
-    """The action that follows the key of the preview: without a command fzf
-    can put the window away, but not show it again, so the marker says whether
-    the user put the preview away, and the check goes by that. The key is told
-    by the action it ran: the other events this follows - another width, a
-    resize - come with another action, or with no key. It names no field of a
-    row, so it runs with nothing listed as well."""
-    return fzf_action('transform', preview_toggle_command(state_file))
-
-
-def preview_toggle_command(state_file):
-    marker = shlex.quote(preview_marker(state_file))
-    return '; '.join((
-        f'f={marker}', 'read -r oc ok 2>/dev/null < "$f"',
-        'if [ "$FZF_ACTION" = toggle-preview ] && [ -n "$FZF_KEY" ]; then '
-        f'if [ "$oc" = {PREVIEW_HIDDEN} ]; then : > "$f"; else echo {PREVIEW_HIDDEN} > "$f"; fi; fi',
-    ))
-
-
-def note_preview_width(state_file, key):
-    """A preview asked for again was started before its window was there, so
-    the marker has no width for it: the preview notes the one it got, for a
-    change of it to be one."""
-    columns = os.environ.get('FZF_PREVIEW_COLUMNS')
-    marker = preview_marker(state_file)
-    if columns and read_file(marker) == f'0 {key}\n':
-        try:
-            with open(marker, 'w') as handle:
-                handle.write(f'{columns} {key}\n')
-        except OSError:
-            pass
-
-
-def preview_clear(state_file):
-    """The action that empties the preview once the list has no row left: the
-    check above is not run without a row to name."""
-    marker = shlex.quote(preview_marker(state_file))
-    return fzf_action('transform', 'if [ "$FZF_MATCH_COUNT" = 0 ] && [ -n "$FZF_PREVIEW_COLUMNS" ]; '
-                                   f"then : > {marker}; echo 'preview(:)'; fi")
+def retry_preview(state_file, port, key):
+    """Ask fzf to recheck its current row. A late retry for another session
+    must not interrupt the conversation the user is now reading."""
+    try:
+        with open(state_file + '.retry', 'w') as handle:
+            handle.write(f'{time.time_ns()} {key}\n')
+        fzf_request(port, 'trigger(focus)')
+    except OSError:
+        pass
 
 
 def fzf_prompt(options):
@@ -3819,7 +3744,6 @@ def browse(options, query):
         reload_quoted = shlex.quote(reload_actions)
         track = shlex.quote(track_file)
         track_command = f'[ -z {{q}} ] && cat -- {track} 2>/dev/null; rm -f -- {track}'
-        check = preview_check(state_file)
         # the query goes along for the search view, where it is the search:
         # one typed a moment ago is not searched for yet, and the reload ends
         # the command that waits to do so; fzf puts it in when the action runs
@@ -3844,7 +3768,8 @@ def browse(options, query):
             '--filter-columns', '1',
             '--delimiter', '\t',
             '--key-descriptions', keys,
-            '--preview-action', f'{preview_toggle(state_file)}+{check}+{fit}',
+            '--preview-key-command', preview_key_command(state_file),
+            '--preview-action', f'trigger(focus)+{fit}',
             '--',
             f'--listen=127.0.0.1:{port}',
             '--no-multi',
@@ -3853,16 +3778,12 @@ def browse(options, query):
             # background of a row of the current folder has no gap in front
             '--marker', '',
             '--prompt', fzf_prompt(options),
-            # the preview is started by the check alone, see there; the empty
-            # command still tells fzf-with-header that there is a preview
-            '--preview', '',
+            '--preview', state_command + ' --fzf-action preview {2} {3}',
             '--preview-window', f'right,{PREVIEW_PERCENT}%,wrap,follow',
             '--bind', f'load:reload-sync({full})+unbind(load)',
-            '--bind', f"result:{fzf_action('transform', track_command)}"
-                      f'+{preview_clear(state_file)}+{check}+{fit}',
-            '--bind', f'focus:{check}',
+            '--bind', f"result:{fzf_action('transform', track_command)}+{fit}",
             '--bind', f'/:transform:{state_command} --fzf-search {reload_quoted}',
-            '--bind', 'start:unbind(change)+preview(:)',
+            '--bind', 'start:unbind(change)',
             '--bind', f'change:reload({search_command})',
             '--bind', f'tab:execute-silent({state_command} --fzf-cycle-show)+{reload_actions}',
             '--bind', f'shift-tab:execute-silent({state_command} --fzf-cycle-days)+{reload_actions}',
@@ -3918,7 +3839,7 @@ def picker_state_action(options, state_file, action, arguments):
         elif options.view == 'folders':
             options.view = 'sessions'
             options.write_state(state_file)
-            sys.stdout.write(preview_action('show', state_file) + '+' + arguments[0])
+            sys.stdout.write(arguments[0])
         elif not options.grep and not options.igrep:
             sys.stdout.write('abort')
         else:
@@ -3956,8 +3877,7 @@ def picker_state_action(options, state_file, action, arguments):
                 options.folder_focus = folder
                 options.session_focus = key
         options.write_state(state_file)
-        kind = 'show' if options.view == 'sessions' else 'hide'
-        sys.stdout.write(leave + preview_action(kind, state_file) + '+' + arguments[0])
+        sys.stdout.write(leave + arguments[0])
     elif action == 'new':
         agent, tmux = new_agent(options.agents, picker=True)
         if agent:
@@ -4024,7 +3944,7 @@ def picker_state_action(options, state_file, action, arguments):
                 options.current_directory_only = True
             options.view = 'sessions'
             options.write_state(state_file)
-            sys.stdout.write(preview_action('show', state_file) + '+' + reload_actions)
+            sys.stdout.write(reload_actions)
             return
         if agent not in ALL_AGENTS:
             return
@@ -4228,7 +4148,7 @@ def watch_picker(options, state_file, port):
     picker = os.getppid()
     preview_file = state_file + '.preview'
     own_files = {state_file + suffix for suffix in ('.list', '.list.tmp', '.signature', '.track',
-                                                     '.previewed', '.width', '.width.tmp')}
+                                                     '.retry', '.width', '.width.tmp')}
     # fzf has just loaded the list
     listed = time.time()
     previewed = 0.0
@@ -4289,16 +4209,7 @@ def watch_picker(options, state_file, port):
                         pass
                     elif now - since >= PREVIEW_STALE_SECONDS:
                         asked[key] = current
-                        # its session forgotten, the check starts the preview
-                        # again; none is shown where the marker names none
-                        marker = (read_file(preview_marker(state_file)) or '').split(' ', 1)
-                        if len(marker) == 2 and marker[1].strip():
-                            try:
-                                with open(preview_marker(state_file), 'w') as handle:
-                                    handle.write('0 \n')
-                                fzf_request(port, preview_check(state_file))
-                            except OSError:
-                                pass
+                        retry_preview(state_file, port, key)
                     else:
                         # looked at again until it caught up or is due
                         preview_due = True
