@@ -1,7 +1,7 @@
 #!/bin/bash
 
 function usage() {
-    echo "usage: $(basename "${0}") [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-action <action>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--watch-command <command>] [--columns <comma separated columns>] [--filter-columns <comma separated columns>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]" 1>&2
+    echo "usage: $(basename "${0}") [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--key-commands <key>:<name>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-action <action>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--watch-command <command>] [--columns <comma separated columns>] [--filter-columns <comma separated columns>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]" 1>&2
     exit 1
 }
 
@@ -53,7 +53,8 @@ ask_keep_keys=""
 # a command naming the prompt, asked again after every key handled inside fzf:
 # for a caller whose prompt names a state its keys change
 prompt_cmd=""
-declare -A key_desc
+declare -A key_desc key_command_name
+command_keys=()
 key_desc_order=()
 args=""
 query=""
@@ -146,6 +147,35 @@ ask_outside() {
     [ "${ask_kind[${key}]}" != "confirm" ] || [[ "${outside_answer}" =~ ^[yY]([eE][sS])?$ ]]
 }
 
+# Keep the original prefix as long as the input still holds our last
+# completion. Editing it starts a new round, in the order shown in the footer.
+complete_command() {
+    local direction="${1}" query="${2}" prefix="${2}" last="" name index=-1
+    local -a matches=()
+    if [ -f "${ask_state}.completion" ]; then
+        { read -r last; read -r prefix; } < "${ask_state}.completion"
+        if [ "${last}" != "${query}" ]; then
+            prefix="${query}"
+            last=""
+        fi
+    fi
+    for name in "${command_names[@]}"; do
+        [[ "${name}" == "${prefix}"* ]] || continue
+        [ "${name}" = "${last}" ] && index=${#matches[@]}
+        matches+=("${name}")
+    done
+    [ "${#matches[@]}" -gt 0 ] || return 0
+    if [ "${direction}" = shift-tab ]; then
+        [ "${index}" -lt 0 ] && index=0
+        index=$((index - 1))
+    else
+        index=$(( (index + 1) % ${#matches[@]} ))
+    fi
+    name="${matches[index]}"
+    printf '%s\n%s\n' "${name}" "${prefix}" > "${ask_state}.completion"
+    action_arg change-query "${name}"
+}
+
 # The question of an asking key is answered on the query line, so enter and esc
 # mean something else while one is open. Both are bound to this router, which is
 # called by fzf with the query as its answer: it prints the actions fzf is to
@@ -185,6 +215,24 @@ ask_route() {
         return 0
     fi
 
+    if [ "${mode}" = change ]; then
+        if [ ! -e "${ask_state}" ]; then
+            printf '%s' "${caller_change_actions}"
+        elif [ "$(<"${ask_state}")" = / ]; then
+            printf '%s' "${FZF_WITH_HEADER_FOOTER_ACTION}"
+        fi
+        return 0
+    fi
+
+    if [ "${mode}" = tab ] || [ "${mode}" = shift-tab ]; then
+        if [ -e "${ask_state}" ] && [ "$(<"${ask_state}")" = / ]; then
+            complete_command "${mode}" "${answer}"
+        elif [ ! -e "${ask_state}" ] || [[ ",${ask_keep_keys}," == *",${mode},"* ]]; then
+            printf '%s' "${tab_actions[${mode}]}"
+        fi
+        return 0
+    fi
+
     # nothing is being asked: the keys do what they do for the caller
     if [ ! -e "${ask_state}" ]; then
         [ "${mode}" == "submit" ] && printf '%s' "${ask_enter_actions}"
@@ -193,8 +241,20 @@ ask_route() {
     fi
 
     key="$(cat "${ask_state}" 2>/dev/null)"
-    rm -f "${ask_state}"
     kind="${ask_kinds[${key}]}"
+    if [ "${kind}" = command ] && [ "${mode}" = submit ]; then
+        # Only a complete command name may dispatch a key. An unknown name
+        # leaves the command open for correction, without touching the list.
+        if [ "${answer}" = / ]; then
+            ask_submits[/]='put(/)'
+        elif [ -n "${answer}" ] && [ -n "${command_for[${answer}]+x}" ]; then
+            ask_submits[/]="trigger(${command_for[${answer}]})"
+        else
+            printf '%s' 'change-footer(Unknown command · edit name or esc to cancel)'
+            return 0
+        fi
+    fi
+    rm -f "${ask_state}" "${ask_state}.completion"
     # the candidates are on the screen, so the list that comes back is the caller's
     # own one again: whichever action below empties the list picks it up from here
     [ "${kind}" == "pick" ] && printf '%s' "${ask_list_cmd}" > "${ask_pending}"
@@ -314,7 +374,7 @@ build_footer() {
 # before fzf starts, the way the router of the asking keys gets its own.
 footer_route() {
     local config="${1}"
-    local cols lines list_cols avail_lines max_footer_lines
+    local cols lines list_cols avail_lines max_footer_lines name
     local indicator="" prefix="" prefix_text prefix_width=0
 
     { [ -z "${config}" ] || [ ! -s "${config}" ]; } && return 0
@@ -323,8 +383,31 @@ footer_route() {
 
     # a question is open, and the footer names the keys that answer it
     if [ -n "${ask_state_file}" ] && [ -e "${ask_state_file}" ]; then
-        cat "${ask_hint_file}" 2>/dev/null
-        return 0
+        if [ "$(<"${ask_state_file}")" != / ] || [ "${#command_names[@]}" -eq 0 ]; then
+            cat "${ask_hint_file}" 2>/dev/null
+            return 0
+        fi
+        entry_texts=()
+        entry_widths=()
+        for name in "${command_names[@]}"; do
+            [[ "${name}" == "${FZF_QUERY}"* ]] || continue
+            entry_texts+=("${C_KEY}/${name}${C_HELP}")
+            entry_widths+=($(( ${#name} + 1 )))
+        done
+        if [ "${#entry_texts[@]}" -eq 0 ]; then
+            entry_texts=("No matching command")
+            [ "${FZF_QUERY}" = / ] && entry_texts=("enter insert /")
+            entry_widths=("${#entry_texts[0]}")
+        fi
+        if [ "${FZF_QUERY}" != / ]; then
+            entry_texts+=("tab complete" "enter run")
+            entry_widths+=(12 9)
+        fi
+        entry_texts+=("esc cancel")
+        entry_widths+=(10)
+        footer_prefix_cmd=""
+        watch_indicator=0
+        ind_width=0
     fi
 
     cols="${FZF_COLUMNS:-80}"
@@ -388,14 +471,21 @@ while [ $# -gt 0 ]; do
             key_cmd="${1}"
             print_query=1
             ;;
-        --key-descriptions)
+        --key-descriptions|--key-commands)
+            key_option="${1}"
             shift
             [ -z "${1}" ] && usage
             IFS=',' read -ra desc_pairs <<< "${1}"
             for desc_pair in "${desc_pairs[@]}"; do
-                [[ "${desc_pair}" != *:* ]] && usage
-                key_desc["${desc_pair%%:*}"]="${desc_pair#*:}"
-                key_desc_order+=("${desc_pair%%:*}")
+                [[ "${desc_pair}" != ?*:* ]] && usage
+                desc_key="${desc_pair%%:*}"
+                if [ "${key_option}" = --key-commands ]; then
+                    key_command_name["${desc_key}"]="${desc_pair#*:}"
+                    command_keys+=("${desc_key}")
+                else
+                    key_desc["${desc_key}"]="${desc_pair#*:}"
+                    key_desc_order+=("${desc_key}")
+                fi
             done
             ;;
         --reload-keys)
@@ -650,6 +740,36 @@ if [ "${legacy_fzf}" -eq 0 ]; then
     footer_route_action="$(action_arg transform-footer "${self_arg} --footer-route '${footer_config_file}'")"
 fi
 
+# A slash command is a question on the query line. Let callers that already
+# own slash keep their binding, including --expect and the inline key lists.
+commands_enabled=0
+can_bind_commands() {
+    local spec defaults="${FZF_DEFAULT_OPTS}" has_commands=0
+    [ -n "${key_desc[/]+x}" ] && return 1
+    [[ ",${reload_keys},${exec_reload_keys},${silent_keys},${exec_keys}," == *,/,* ]] && return 1
+    if [ -n "${cmd}" ] || [ "${#key_desc_order[@]}" -gt 0 ] || [ "${#command_keys[@]}" -gt 0 ]; then
+        has_commands=1
+    fi
+    while [ "$#" -gt 0 ]; do
+        case "${1}" in
+            --preview|--preview=*|--bind|--bind=*) has_commands=1 ;;
+        esac
+        case "${1}" in
+            --bind=*|--expect=*) spec="${1#*=}" ;;
+            --bind|--expect) shift; spec="${1}" ;;
+            *) shift; continue ;;
+        esac
+        [[ ",${spec}," == *,/:* || ",${spec}," == *,/,* ]] && return 1
+        shift
+    done
+    [ "${has_commands}" -eq 1 ] || return 1
+    [ -f "${FZF_DEFAULT_OPTS_FILE}" ] && defaults+=" $(<"${FZF_DEFAULT_OPTS_FILE}")"
+    ! grep -Eq -- "--(bind|expect)[=[:space:]]+['\"]?([^[:space:]]*,)?/([:,'\"[:space:]]|$)" <<< "${defaults}"
+}
+if [ "${legacy_fzf}" -eq 0 ] && can_bind_commands "$@" && fzf_supports --bind '/:trigger(enter)'; then
+    commands_enabled=1
+fi
+
 # The files an open question lives in. The one naming the key is the question
 # itself: as long as it is there, the query line holds an answer instead of a
 # search, and the router below decides what enter and esc do. The others keep
@@ -659,7 +779,7 @@ ask_dir=""
 ask_state_file=""
 ask_pending_file=""
 route_questions=0
-if [ "${#ask_keys[@]}" -gt 0 ]; then
+if [ "${#ask_keys[@]}" -gt 0 ] || [ "${commands_enabled}" -eq 1 ]; then
     if [ "${supports_questions}" -eq 1 ]; then
         route_questions=1
         ask_prefix="${TMPDIR:-/tmp}/fzf-with-header-ask.$$"
@@ -783,6 +903,8 @@ caller_start_actions=""
 caller_enter_actions=""
 caller_esc_actions=""
 caller_load_actions=""
+caller_change_actions=""
+declare -A tab_actions=([tab]='toggle+down' [shift-tab]='toggle+up')
 ask_expect_keys=""
 ask_taken_spec=""
 arg_index=0
@@ -845,6 +967,12 @@ while [ ${arg_index} -lt ${#caller_args[@]} ]; do
             elif [ "${route_questions}" -eq 1 ] && [[ "${bind_entry}" == esc:* || "${bind_entry}" == escape:* ]]; then
                 caller_esc_actions="${caller_esc_actions:+${caller_esc_actions}+}${bind_entry#*:}"
                 ask_taken_spec="${ask_taken_spec:+${ask_taken_spec},}${bind_entry}"
+            elif [ "${commands_enabled}" -eq 1 ] && [[ "${bind_entry}" == change:* ]]; then
+                caller_change_actions="${bind_entry#change:}"
+                ask_taken_spec="${ask_taken_spec:+${ask_taken_spec},}${bind_entry}"
+            elif [ "${commands_enabled}" -eq 1 ] && [[ "${bind_entry}" == tab:* || "${bind_entry}" == shift-tab:* ]]; then
+                tab_actions["${bind_entry%%:*}"]="${bind_entry#*:}"
+                ask_taken_spec="${ask_taken_spec:+${ask_taken_spec},}${bind_entry}"
             elif [ "${route_questions}" -eq 1 ] && [[ "${bind_entry}" == load:* ]]; then
                 caller_load_actions="${caller_load_actions:+${caller_load_actions}+}${bind_entry#load:}"
                 ask_taken_spec="${ask_taken_spec:+${ask_taken_spec},}${bind_entry}"
@@ -892,7 +1020,11 @@ while read -r expect_key; do
             ask_esc_print="${expect_key}"
             ;;
         *)
-            expect_bind_args+=(--bind "${expect_key}:print(${expect_key})+accept")
+            if [ "${commands_enabled}" -eq 1 ] && [[ "${expect_key}" == tab || "${expect_key}" == shift-tab ]]; then
+                tab_actions["${expect_key}"]="print(${expect_key})+accept"
+            else
+                expect_bind_args+=(--bind "${expect_key}:print(${expect_key})+accept")
+            fi
             ;;
     esac
 done < <(split_key_spec "${ask_expect_keys}")
@@ -1050,7 +1182,6 @@ if [ "${has_preview}" -eq 1 ]; then
         used_keys="${used_keys}"$'\n'"${preview_toggle_key}"
         mapped_keys="${preview_toggle_key}"$'\t'"preview"$'\n'"${mapped_keys}"
     fi
-    mapped_keys="shift ←/→"$'\t'"wrap"$'\n'"${mapped_keys}"
 fi
 
 # any --command view can be reloaded on demand; leave the key alone if the
@@ -1062,7 +1193,47 @@ if [ -n "${cmd}" ] && [ -z "${key_desc[${refresh_key}]+x}" ] &&
     # the manual reload already happened, the watcher only restarts its timer
     [ -n "${watch_reset_file}" ] && refresh_action="${refresh_action}+execute-silent(touch '${watch_reset_file}')"
     refresh_bind_args=(--bind "${refresh_key}:${refresh_action}")
-    mapped_keys="${mapped_keys}"$'\n'"${refresh_key}"$'\t'"↻"
+    mapped_keys="${mapped_keys}"$'\n'"${refresh_key}"$'\t'"refresh"
+    used_keys="${used_keys}"$'\n'"${refresh_key}"
+fi
+
+# Give every command its own shortcut before merging duplicate descriptions or
+# clipping the footer. The first of several keys with the same label wins.
+declare -A command_for=()
+command_names=()
+add_command() {
+    local key="${1}" name="${key_command_name[${1}]-${2}}"
+    case "${key}" in
+        /|start|load|resize|result|change|focus|multi|one|zero|backward-eof|jump|jump-cancel|click-*|scroll-*) return ;;
+    esac
+    name="${name#/}"
+    name="${name// /-}"
+    [ -n "${name}" ] && [ -z "${command_for[${name}]+x}" ] || return
+    command_for["${name}"]="${key}"
+    command_names+=("${name}")
+}
+
+if [ "${commands_enabled}" -eq 1 ]; then
+    while IFS=$'\t' read -r key label; do
+        [ -n "${key}" ] && add_command "${key}" "${label}"
+    done <<< "${mapped_keys}"
+    for key in "${command_keys[@]}"; do
+        add_command "${key}"
+    done
+    if [ "${has_preview}" -eq 1 ]; then
+        add_command shift-left wrap
+        add_command shift-right unwrap
+    fi
+fi
+if [ "${has_preview}" -eq 1 ]; then
+    mapped_keys="shift ←/→"$'\t'"wrap"$'\n'"${mapped_keys}"
+fi
+if [ "${#command_names[@]}" -gt 0 ]; then
+    ask_keys+=(/)
+    ask_kind[/]="command"
+    ask_question[/]=/
+    mapped_keys="/"$'\t'"commands"$'\n'"${mapped_keys}"
+    used_keys="${used_keys}"$'\n'"/"
 fi
 
 # merge keys sharing a description: "alt-+ stage" + "insert stage" -> "alt-+/insert stage"
@@ -1181,6 +1352,12 @@ for spec in "${inline_specs[@]}"; do
         # actions once it was answered
         ask_submit_actions["${inline_key}"]="${action}"
         ask_reload["${inline_key}"]="${inline_reload}"
+    elif [ "${route_questions}" -eq 1 ] && [[ "${inline_key}" == enter || "${inline_key}" == return ]]; then
+        ask_enter_actions="${action}"
+    elif [ "${route_questions}" -eq 1 ] && [[ "${inline_key}" == esc || "${inline_key}" == escape ]]; then
+        ask_esc_actions="${action}"
+    elif [ "${commands_enabled}" -eq 1 ] && [[ "${inline_key}" == tab || "${inline_key}" == shift-tab ]]; then
+        tab_actions["${inline_key}"]="${action}"
     else
         inline_bind_args+=(--bind "${inline_key}:${action}")
     fi
@@ -1299,7 +1476,7 @@ if [ -n "${footer_route_action}" ] &&
    { [ "${#entry_texts[@]}" -gt 0 ] || [ "${watch_indicator}" -eq 1 ] || [ -n "${footer_prefix_cmd}" ]; }; then
     [ ${footer_enabled} -eq 1 ] && footer_args=(--footer "$(build_footer "${initial_indicator}")")
     {
-        declare -p entry_texts entry_widths
+        declare -p entry_texts entry_widths command_names
         printf 'watch_indicator=%q\n' "${watch_indicator}"
         printf 'ind_width=%q\n' "${ind_width}"
         printf 'footer_prefix_cmd=%q\n' "${footer_prefix_cmd}"
@@ -1327,6 +1504,10 @@ preview_resize_bind_args=()
 # it. Whatever the caller wanted to do on start follows the reload; the footer
 # goes first, packed for the size fzf really came up with.
 start_action="${footer_route_action}"
+if [ "${#command_names[@]}" -gt 0 ] && [ -z "${caller_change_actions}" ]; then
+    # Keep ordinary fuzzy filtering free of per-keystroke subprocesses.
+    start_action="${start_action}+unbind(change)"
+fi
 [ -n "${cmd}" ] && start_action="${start_action:+${start_action}+}reload(${cmd})"
 [ -n "${caller_start_actions}" ] && start_action="${start_action:+${start_action}+}${caller_start_actions}"
 start_bind_args=()
@@ -1371,7 +1552,10 @@ if [ "${route_questions}" -eq 1 ]; then
                 continue
                 ;;
         esac
-        # a key the caller named as one of the question's own
+        # Tab completion and changes to the command prefix go through the router.
+        if [ "${commands_enabled}" -eq 1 ] && [[ "${ask_used_key}" == tab || "${ask_used_key}" == shift-tab || "${ask_used_key}" == change ]]; then
+            continue
+        fi
         [[ ",${ask_keep_keys}," == *",${ask_used_key},"* ]] && continue
         [[ ",${ask_unbind_keys}," == *",${ask_used_key},"* ]] && continue
         ask_unbind_keys="${ask_unbind_keys:+${ask_unbind_keys},}${ask_used_key}"
@@ -1385,7 +1569,7 @@ if [ "${route_questions}" -eq 1 ]; then
         # empty line means
         ask_prompt_text="${ask_question[${ask_key}]}"
         [ "${ask_kind[${ask_key}]}" == "confirm" ] && ask_prompt_text="${ask_prompt_text} [y/N]"
-        ask_prompt_text="${ask_prompt_text} "
+        [ "${ask_kind[${ask_key}]}" = command ] || ask_prompt_text="${ask_prompt_text} "
         # What the question is asked on is written away in two steps, because fzf
         # skips a command carrying a placeholder while nothing is matched: with an
         # empty list the first of them still runs, so the question is asked there as
@@ -1467,8 +1651,20 @@ if [ "${route_questions}" -eq 1 ]; then
             # list stays what it was while the answer is typed
             ask_open_action="${ask_open_action}+disable-search+transform-query(cat '${ask_prefill_file}')+change-ghost()"
         fi
-        [ -n "${footer_route_action}" ] && ask_open_action="${ask_open_action}+transform-footer(cat '${ask_hint_file}')"
-        ask_bind_args+=(--bind "${ask_key}:${ask_open_action}")
+        if [ "${ask_kind[${ask_key}]}" = command ]; then
+            if [ -z "${caller_change_actions}" ]; then
+                ask_open_action="${ask_open_action}+rebind(change)"
+                ask_restore_extra[/]="unbind(change)"
+            fi
+            ask_open_action="${ask_open_action}+${footer_route_action}"
+        elif [ -n "${footer_route_action}" ]; then
+            ask_open_action="${ask_open_action}+transform-footer(cat '${ask_hint_file}')"
+        fi
+        if [ "${commands_enabled}" -eq 1 ] && [[ "${ask_key}" == tab || "${ask_key}" == shift-tab ]]; then
+            tab_actions["${ask_key}"]="${ask_open_action}"
+        else
+            ask_bind_args+=(--bind "${ask_key}:${ask_open_action}")
+        fi
     done
 
     ask_router_bind_args=(
@@ -1476,6 +1672,17 @@ if [ "${route_questions}" -eq 1 ]; then
         --bind "esc:transform:${self_arg} --ask-route cancel"
         --bind "load:transform:${self_arg} --ask-route load"
     )
+    if [ "${commands_enabled}" -eq 1 ]; then
+        if [ -n "${caller_change_actions}" ]; then
+            ask_router_bind_args+=(--bind "change:transform:${self_arg} --ask-route change")
+        elif [ "${#command_names[@]}" -gt 0 ]; then
+            ask_router_bind_args+=(--bind "change:${footer_route_action}")
+        fi
+        ask_router_bind_args+=(
+            --bind "tab:transform:${self_arg} --ask-route tab {q}"
+            --bind "shift-tab:transform:${self_arg} --ask-route shift-tab {q}"
+        )
+    fi
     # what the load event does while no question is open: the footer of a caller
     # with a prefix, which the router prints instead of the binding built above,
     # and whatever the caller had on that event
@@ -1489,6 +1696,9 @@ if [ "${route_questions}" -eq 1 ]; then
 
     # everything the router has to know, so the bindings above stay plain text
     {
+        declare -p command_for command_names tab_actions
+        printf 'caller_change_actions=%q\n' "${caller_change_actions}"
+        printf 'ask_keep_keys=%q\n' "${ask_keep_keys}"
         printf 'ask_state=%q\n' "${ask_state_file}"
         printf 'ask_answer=%q\n' "${ask_answer_file}"
         printf 'ask_search=%q\n' "${ask_search_file}"
