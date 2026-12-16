@@ -2390,7 +2390,7 @@ software-120-nickpit@dev@agents() {
     install_git_release "https://github.com/dgrieser/nickpit" || return $?
     completion_update nickpit nickpit completion bash
 }
-software-121-work-outlook-bridge@mw@gui() {
+software-121-mittwald-outlook-bridge@mw@gui() {
     local app repo config_dir package_unit
     app="$(updater_value outlook_app)"
     repo="$(updater_value outlook_release)"
@@ -2406,7 +2406,7 @@ software-121-work-outlook-bridge@mw@gui() {
     # the service needs its tokens: either the token files that set-token writes
     # and serve reads on its own, or MWOB_*_TOKEN lines in the optional env file
     if [ ! -f "${config_dir}/feed-token" ] && [ ! -f "${config_dir}/imap-token" ] && [ ! -f "${config_dir}/env" ]; then
-        warning "${app} has no tokens, create them with: ${app} set-token, then run: ${APP_NAME} work-outlook-bridge"
+        warning "${app} has no tokens, create them with: ${app} set-token, then run: ${APP_NAME} mittwald-outlook-bridge"
         return 0
     fi
     if [ ! -f "${package_unit}" ] && [ "${dry_run}" -eq 0 ]; then
@@ -3777,7 +3777,6 @@ software-585-pip-dev-tools@dev() {
     # no longer builds on Python 3.14
     pip_update pip-dev-tools snakeviz mkdocs-drawio mkdocs-git-authors-plugin mkdocs-git-revision-date-localized-plugin
 }
-software-586-nbcli@mw() { pip_update nbcli nbcli; }
 software-587-fritz@base() { apt_upgrade python3-fritzconnection; }
 
 selected_install_types=()
