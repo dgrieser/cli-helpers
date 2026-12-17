@@ -1,0 +1,25 @@
+#!/bin/bash
+# Read-only. Run as the normal login user before a recovery attempt or reboot.
+# No active scans, sysfs writes, module reloads or connection changes.
+set -u
+export LC_ALL=C
+printf 'Captured %s, kernel %s\n' "$(date -Is)" "$(uname -r)"
+for f in /sys/class/dmi/id/{product_name,bios_version} /sys/power/{mem_sleep,pm_wakeup_irq,pm_debug_messages,suspend_stats/{last_hw_sleep,success,fail}} /sys/module/{pcie_aspm/parameters/policy,iwlwifi/parameters/{power_save,fw_restart,remove_when_gone},iwlmvm/parameters/power_scheme} /sys/class/power_supply/*/online; do
+    if [[ -r "$f" ]]; then printf '%s = %s\n' "$f" "$(cat "$f")"; fi
+done
+# Slot and bridge observed on this Framework. Check for any moved network controller too.
+timeout 5 lspci -nnk -d ::0280
+for slot in 0000:00:02.3 0000:c0:00.0; do
+    p=/sys/bus/pci/devices/$slot
+    echo "$slot"
+    if [[ ! -d "$p" ]]; then echo "Missing from PCI sysfs"; continue; fi
+    if [[ -L "$p/driver" ]]; then readlink "$p/driver"; else echo "No driver"; fi
+    (cd "$p" && grep -H . vendor device power_state power/{control,runtime_status,wakeup} current_link_{speed,width} d3cold_allowed && grep -H TOTAL aer_dev_*)
+    # Read live vendor/device, as sysfs vendor and device attributes can be cached.
+    printf 'PCI config bytes 0-3: '
+    timeout 4 od -An -tx1 -N4 "$p/config" || echo 'Cannot read configuration'
+done
+timeout 5 nmcli -t -f DEVICE,TYPE,STATE device status | grep ':wifi:' || echo 'No Wi-Fi state returned'
+timeout 4 rfkill list wifi
+journalctl -b -k -q --no-pager --no-hostname -o short-iso -g '^PM: suspend (exit|entry)|^amd_pmc .*deepest|^pcieport .*02[.]3:|^Timeout waiting for hardware access|^iwlwifi .*(Detected Intel|loaded firmware version .*op_mode|Read failed|transaction failed|Failed to start RT|restart completed|Microcode SW|SCAN_REQ_UMAC|Device error|scheduling reset|Queue .*stuck|ADVANCED_SYSASSERT)|^WARNING: .*iwlwifi/|^ cfg80211_wext_siwscan|^ieee80211 .*failed to resume|^wlp192s0: associated$' | tail -65
+journalctl -b -q --no-pager --no-hostname -o short-iso _COMM=wpa_supplicant -g 'SIOCSIWSCAN|Failed to initialize driver interface|Reject scan trigger' | tail -8

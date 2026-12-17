@@ -2761,6 +2761,14 @@ debian-dist-check -p -c stretch   # the sources.list for stretch
 sudo debian-dist-check --fix      # fix this system's sources.list
 ```
 
+### `capture-wifi`
+
+Print a read-only Wi-Fi diagnostic snapshot before recovery or reboot. Includes power settings, PCIe link status, NetworkManager state and recent journal errors from this boot. The PCI checks target the Framework 13 AX210 at `0000:c0:00.0` and its bridge at `0000:00:02.3`.
+
+```bash
+capture-wifi | tee "$HOME/wifi-$(date +%Y%m%d-%H%M%S).log"
+```
+
 ### `fix-wifi`
 
 Recover a single Wi-Fi adapter managed by NetworkManager and `wpa_supplicant`. Run from a local terminal as your desktop user. Recovery can interrupt Wi-Fi and the VPN. The script calls `sudo` for privileged steps.
