@@ -1,3 +1,19 @@
 {
-  "$schema": "https://opencode.ai/config.json"
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "mittwald": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "mittwald AI Hosting",
+      "options": {
+        "baseURL": "https://llm.aihosting.mittwald.de/v1"
+      }
+    },
+    "mittwald-infra": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "mittwald Infra LiteLLM (internal)",
+      "options": {
+        "baseURL": "https://litellm-infra.llm-1.m3.services/v1"
+      }
+    }
+  }
 }

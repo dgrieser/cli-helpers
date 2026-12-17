@@ -2830,7 +2830,36 @@ software-320-opencode@dev@agents() {
         fi
     fi
     config_update opencode "${CURRENT_USER_HOME}/.config/opencode" || return 1
-    opencode_auth_update
+    # the keys are written even when the models cannot be set up
+    local status=0
+    opencode_mittwald_models_update || status=1
+    opencode_auth_update || status=1
+    return "${status}"
+}
+
+# opencode_mittwald_models_update: the models of the mittwald AI Hosting providers of
+# the opencode config, as their keys in the keyring list them and as mittwald's model
+# pages describe them; what a page leaves open is asked on a terminal, once per model,
+# and kept in ${UPDATER_CONFIG_DIR}/opencode-mittwald-models.json
+opencode_mittwald_models_update() {
+    # rewritten by make install to $(LIBDIR)
+    local lib_dir="/usr/local/lib/cli-helpers"
+    # secret-tool talks to the keyring of the user's session
+    local session_env=("env" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus")
+    local -a args=(
+        "--config" "${CURRENT_USER_HOME}/.config/opencode/opencode.json"
+        "--answers" "${UPDATER_CONFIG_DIR}/opencode-mittwald-models.json"
+        "--default-model" "mittwald/Qwen3.8-27B-NVFP4"
+    )
+    if [ "${no_config}" -eq 1 ]; then
+        echo "${APP_NAME}: not setting up the mittwald models of opencode (--no-config)" 1>&2
+        return 0
+    fi
+    needs secret-tool || return $(( $? == 3 ? 0 : 1 ))
+    [ "${dry_run}" -eq 1 ] && args+=("--dry-run")
+    is_interactive || args+=("--no-input")
+    verbose "${SUDO_USER} ${lib_dir}/opencode-mittwald-models ${args[*]}"
+    ${SUDO_USER} "${session_env[@]}" "${lib_dir}/opencode-mittwald-models" "${args[@]}"
 }
 
 # opencode_auth_update: the API keys of opencode's providers, stored in the GNOME keyring

@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Set up the models of mittwald AI Hosting in the opencode config.
+
+Every provider of the opencode config whose baseURL is mittwald AI Hosting, or
+one of the LiteLLM proxies mittwald runs in front of its models for internal
+use (litellm-NAME.llm-1.m3.services), gets the models its API key lists (GET
+/v1/models; the key is read from the GNOME keyring: secret-tool lookup service
+opencode provider PROVIDER). Each model is described from what a LiteLLM proxy
+lists with it (mode, maximum input and output tokens) and from its page in
+mittwald's developer portal (the MDX sources in
+github.com/mittwald/developer-portal), from the lines that say it plainly:
+chat completion, tool-calling, thinking / reasoning, image input, maximum
+context and output length. What a page does not say plainly (whether a model
+is a chat model at all, the context and output limits, the reasoning levels,
+temperature and top_p) is asked on the terminal, once per model: the answers are kept in
+the answers file and used on every later run. Without a terminal the questions
+are skipped: a model with open questions keeps the entry it has; a new one is
+left out when it is not known to be a chat model or its context length is
+unknown, and otherwise claims no unknown capability and gets an output limit
+of 32768.
+
+The models of a provider are replaced as a whole, so models mittwald no
+longer offers disappear. A provider whose key is missing or refused, whose
+models cannot be listed (e.g. an internal proxy without the VPN), and every
+provider when the docs cannot be read, keeps its models.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+# mittwald AI Hosting, and the LiteLLM proxies mittwald runs in front of its models
+# for internal use (e.g. litellm-infra.llm-1.m3.services of the Infra department)
+API_HOSTS = r"llm\.aihosting\.mittwald\.de|litellm-[a-z0-9-]+\.llm-1\.m3\.services"
+DOCS_REPO = "mittwald/developer-portal"
+DOCS_DIR = "docs/platform/aihosting/30-models"
+DOCS_LIST_URL = f"https://api.github.com/repos/{DOCS_REPO}/contents/{DOCS_DIR}"
+DOCS_PAGE_URL = "https://developer.mittwald.de/docs/v2"
+# what mittwald recommends as max_tokens for standard requests where a page
+# names no hard output limit
+DEFAULT_OUTPUT = 32768
+TIMEOUT = 30
+
+
+def warn(message):
+    print(f"opencode-mittwald-models: {message}", file=sys.stderr)
+
+
+def fetch(url, headers=None):
+    request = urllib.request.Request(url, headers={"User-Agent": "opencode-mittwald-models", **(headers or {})})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.read().decode("utf-8")
+
+
+def keyring_key(provider):
+    try:
+        result = subprocess.run(
+            ["secret-tool", "lookup", "service", "opencode", "provider", provider],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() or None
+
+
+def list_models(base_url, key):
+    """The models the key may use, by id, with what a LiteLLM proxy tells about
+    them (mode, max_input_tokens, max_output_tokens), or None when the key is
+    refused."""
+    try:
+        data = json.loads(fetch(f"{base_url.rstrip('/')}/models", {"Authorization": f"Bearer {key}"}))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return None
+        raise
+    entries = data.get("data") if isinstance(data, dict) else None
+    # an answer without a list of models must not empty the provider
+    if not isinstance(entries, list) or not entries \
+            or not all(isinstance(entry, dict) and isinstance(entry.get("id"), str) for entry in entries):
+        raise ValueError("no list of models in the answer")
+    return {entry["id"]: api_facts(entry) for entry in entries}
+
+
+def api_facts(entry):
+    facts = {}
+    if entry.get("mode"):
+        facts["chat"] = entry["mode"] == "chat"
+    for field, key in (("max_input_tokens", "context"), ("max_output_tokens", "output")):
+        if isinstance(entry.get(field), int) and entry[field] > 0:
+            facts[key] = entry[field]
+    return facts
+
+
+def load_docs():
+    """The model pages as (MDX source, URL), by lowercased model id (their title)."""
+    pages = {}
+    for entry in json.loads(fetch(DOCS_LIST_URL, {"Accept": "application/vnd.github+json"})):
+        name = entry.get("name", "")
+        if not name.endswith(".mdx") or name == "index.mdx" or not entry.get("download_url"):
+            continue
+        text = fetch(entry["download_url"])
+        title = frontmatter(text).get("title")
+        if title:
+            pages[title.lower()] = (text, page_url(text, name))
+    return pages
+
+
+def frontmatter(text):
+    match = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    values = {}
+    for line in (match.group(1) if match else "").splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def number(text):
+    return int(text.replace(",", ""))
+
+
+def parse_page(text):
+    """What a model page says plainly; a key is missing where it says nothing."""
+    facts = {}
+    bullets = [line[2:].strip() for line in text.splitlines() if line.startswith("- ")]
+    lower = [bullet.lower() for bullet in bullets]
+    if any("text generation within a chat completion" in bullet for bullet in lower):
+        facts["chat"] = True
+    elif re.search(r"not (?:via|through) `/v1/chat/completions`|no chat endpoint|"
+                   r"`/v1/chat/completions` is not available", text, re.I):
+        facts["chat"] = False
+    for bullet in lower:
+        if "tool-calling" in bullet or "tool calling" in bullet:
+            facts["tool_call"] = not bullet.startswith(("no ", "not "))
+        if bullet.startswith("thinking / reasoning"):
+            facts["reasoning"] = True
+        if bullet.startswith(("image understanding", "image processing")):
+            facts["vision"] = True
+        if bullet.startswith(("no image", "text only")):
+            facts["vision"] = False
+    match = re.search(r"^- Maximum context length: ([\d,]+) tokens", text, re.M)
+    if match:
+        facts["context"] = number(match.group(1))
+    match = re.search(r"^- Maximum output length: ([\d,]+) tokens", text, re.M)
+    if match:
+        facts["output"] = number(match.group(1))
+    return facts
+
+
+def page_url(text, name):
+    """The page's slug, else its file name without the NN- order prefix, as Docusaurus does."""
+    slug = frontmatter(text).get("slug") or "/platform/aihosting/models/" + re.sub(r"^\d+-", "", name[:-len(".mdx")])
+    return f"{DOCS_PAGE_URL}{slug}/"
+
+
+class Asker:
+    """Asks on the terminal, or answers nothing without one."""
+
+    def __init__(self, interactive):
+        self.interactive = interactive
+        self.current = None
+
+    def intro(self, model, url):
+        if self.current != model:
+            self.current = model
+            print(f"\nmittwald model {model} ({url}):", file=sys.stderr)
+
+    def ask(self, question):
+        print(f"  {question} ", end="", file=sys.stderr, flush=True)
+        try:
+            return input().strip()
+        except EOFError:
+            print(file=sys.stderr)
+            raise SystemExit("opencode-mittwald-models: no answer, stopped")
+
+    def yes_no(self, question):
+        while True:
+            answer = self.ask(f"{question} [y/n]").lower()
+            if answer in ("y", "yes", "n", "no"):
+                return answer.startswith("y")
+
+    def integer(self, question, default=None):
+        """A number; without a default an answer is needed."""
+        while True:
+            answer = self.ask(f"{question} [{default}]" if default else question)
+            if not answer and default:
+                return default
+            if re.fullmatch(r"[\d,]+", answer):
+                return number(answer)
+
+    def decimal(self, question):
+        """A float, or None for the server's default (an empty answer)."""
+        while True:
+            answer = self.ask(f"{question} [server default]")
+            if not answer:
+                return None
+            try:
+                return float(answer)
+            except ValueError:
+                pass
+
+    def levels(self, question):
+        answer = self.ask(f"{question} [server default]")
+        return [level.strip() for level in answer.split(",") if level.strip()]
+
+
+def describe(model, page, answers, asker, api=None):
+    """The facts of a model, asking what its page leaves open, and the
+    questions left unanswered; the facts are None for a model that is not (or
+    not known to be) a chat model. New answers are stored in answers."""
+    text, url = page or ("", f"{DOCS_PAGE_URL}/platform/aihosting/models/")
+    # what the API says about its own deployment comes before the page
+    facts = {**parse_page(text), **(api or {})}
+    stored = dict(answers.get(model, {}))
+    pending = []
+
+    def value(key, default=None):
+        return facts[key] if key in facts else stored.get(key, default)
+
+    def need(key, question):
+        if key in facts or key in stored:
+            return
+        if not asker.interactive:
+            pending.append(key)
+            return
+        asker.intro(model, url)
+        stored[key] = question()
+
+    need("chat", lambda: asker.yes_no("Is it a chat model (chat completions)?"))
+    if value("chat", False):
+        need("tool_call", lambda: asker.yes_no("Does it support tool calling?"))
+        need("reasoning", lambda: asker.yes_no("Does it reason (thinking)?"))
+        need("vision", lambda: asker.yes_no("Does it take images?"))
+        # opencode takes the output limit only together with the context length
+        need("context", lambda: asker.integer("Context length in tokens?"))
+        need("output", lambda: asker.integer("Maximum output tokens?", DEFAULT_OUTPUT))
+        if value("reasoning", False):
+            need("levels", lambda: asker.levels("Reasoning levels, comma-separated, the default first?"))
+        need("temperature", lambda: asker.decimal("Temperature?"))
+        need("top_p", lambda: asker.decimal("top_p?"))
+    if stored:
+        answers[model] = stored
+    if not value("chat", False):
+        return None, pending
+    return {
+        "tool_call": value("tool_call", False),
+        "reasoning": value("reasoning", False),
+        "vision": value("vision", False),
+        "context": value("context"),
+        "output": value("output", DEFAULT_OUTPUT),
+        "levels": value("levels", []) if value("reasoning", False) else [],
+        "temperature": value("temperature"),
+        "top_p": value("top_p"),
+    }, pending
+
+
+def model_entry(model, facts):
+    entry = {
+        "name": model,
+        "tool_call": facts["tool_call"],
+        "reasoning": facts["reasoning"],
+        "attachment": facts["vision"],
+        "modalities": {"input": ["text", "image"] if facts["vision"] else ["text"], "output": ["text"]},
+    }
+    if facts["context"]:
+        entry["limit"] = {"context": facts["context"], "output": min(facts["output"], facts["context"])}
+    options = {}
+    if facts["levels"]:
+        options["reasoningEffort"] = facts["levels"][0]
+        entry["variants"] = {level: {"reasoningEffort": level} for level in facts["levels"][1:]}
+    if facts["temperature"] is not None:
+        options["temperature"] = facts["temperature"]
+    if facts["top_p"] is not None:
+        options["topP"] = facts["top_p"]
+    if options:
+        entry["options"] = options
+    return entry
+
+
+def mittwald_providers(config):
+    providers = {}
+    for name, provider in (config.get("provider") or {}).items():
+        base_url = ((provider or {}).get("options") or {}).get("baseURL", "")
+        if re.match(rf"https://(?:{API_HOSTS})(/|$)", base_url):
+            providers[name] = base_url
+    return providers
+
+
+def read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return default
+
+
+def read_config(path):
+    """The opencode config, which may be JSONC (comments, trailing commas): read
+    with config-merge's parser, which lies next to this script."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    loader = importlib.machinery.SourceFileLoader("config_merge", os.path.join(here, "config-merge"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return json.loads(module.strip_jsonc(text))
+
+
+def write_json(path, data, mode=0o600):
+    """Written beside the file and moved over it, keeping the mode of the old one."""
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".opencode-mittwald-models.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        os.unlink(temp)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--config", required=True, help="the opencode config (opencode.json)")
+    parser.add_argument("--answers", required=True, help="the file that keeps the answers")
+    parser.add_argument("--dry-run", action="store_true", help="only tell what would change")
+    parser.add_argument("--no-input", action="store_true", help="never ask, even on a terminal")
+    parser.add_argument("--default-model", metavar="PROVIDER/MODEL",
+                        help="made the default model where the config has none, once it is set up")
+    args = parser.parse_args()
+
+    try:
+        config = read_config(args.config)
+    except ValueError as exc:
+        warn(f"cannot read {args.config}, it is no valid JSON: {exc}")
+        return 1
+    if config is None:
+        warn(f"{args.config} does not exist, nothing to set up")
+        return 0
+    providers = mittwald_providers(config)
+    if not providers:
+        warn(f"{args.config} has no provider of mittwald AI Hosting")
+        return 0
+
+    listed = {}
+    for provider, base_url in providers.items():
+        key = keyring_key(provider)
+        if not key:
+            warn(f"no API key of {provider} in the keyring, store it with: "
+                 f"secret-tool store --label=\"opencode {provider}\" service opencode provider {provider}")
+            continue
+        try:
+            models = list_models(base_url, key)
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            warn(f"cannot list the models of {provider}, keeping them: {exc}")
+            continue
+        if models is None:
+            warn(f"the API key of {provider} was refused, keeping its models; renew it with: "
+                 f"secret-tool store --label=\"opencode {provider}\" service opencode provider {provider}")
+            continue
+        listed[provider] = models
+    if not listed:
+        return 0
+
+    try:
+        pages = load_docs()
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        warn(f"cannot read the model pages of {DOCS_REPO}, keeping the models: {exc}")
+        return 0
+
+    saved = read_json(args.answers, {})
+    answers = json.loads(json.dumps(saved))
+    # a dry run asks nothing, since it keeps no answer
+    asker = Asker(not args.dry_run and not args.no_input and sys.stdin.isatty())
+    # each provider's models from what its own API lists; the page and the
+    # answers are shared, so a question is asked once per model
+    described = {}
+    unsettled = set()
+    open_questions = {}
+    for provider in sorted(listed):
+        for model, facts in sorted(listed[provider].items()):
+            described[provider, model], pending = describe(model, pages.get(model.lower()), answers, asker, facts)
+            if pending:
+                unsettled.add((provider, model))
+                open_questions[model] = model if described[provider, model] is None \
+                    else f"{model} ({', '.join(pending)})"
+
+    changes = []
+    for provider, models in listed.items():
+        current = config["provider"][provider].get("models") or {}
+        entries = {}
+        for model in sorted(models):
+            # a model with open questions keeps the entry it has, until they are answered
+            if (provider, model) in unsettled and model in current:
+                entries[model] = current[model]
+            # opencode budgets a model without a context length with 0 tokens
+            elif described[provider, model] and described[provider, model]["context"]:
+                entries[model] = model_entry(model, described[provider, model])
+        if current == entries:
+            continue
+        added = sorted(set(entries) - set(current))
+        removed = sorted(set(current) - set(entries))
+        updated = sorted(model for model in set(entries) & set(current) if entries[model] != current[model])
+        for verb, items in (("add", added), ("remove", removed), ("update", updated)):
+            if items:
+                changes.append(f"{verb} {provider} models {', '.join(items)}")
+        config["provider"][provider]["models"] = entries
+
+    if args.default_model and not config.get("model"):
+        provider, _, model = args.default_model.partition("/")
+        if model in ((config["provider"].get(provider) or {}).get("models") or {}):
+            config["model"] = args.default_model
+            changes.append(f"set the default model {args.default_model}")
+    default = config.get("model", "")
+    provider, _, model = default.partition("/")
+    if provider in listed and model not in (config["provider"][provider].get("models") or {}):
+        warn(f"the default model {default} is not offered by mittwald anymore")
+    if open_questions:
+        warn("not asked without a terminal, so kept as they are, or left out or set up with defaults "
+             f"where new: {'; '.join(open_questions[model] for model in sorted(open_questions))}")
+
+    if args.dry_run:
+        for change in changes:
+            print(f"Would {change} in {args.config}", file=sys.stderr)
+        return 0
+    if changes:
+        write_json(args.config, config)
+        for change in changes:
+            print(f"opencode-mittwald-models: {change}", file=sys.stderr)
+    else:
+        print(f"opencode-mittwald-models: the mittwald models in {args.config} are up to date", file=sys.stderr)
+    if answers != saved:
+        write_json(args.answers, answers)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
