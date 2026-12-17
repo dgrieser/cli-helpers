@@ -2055,7 +2055,10 @@ software-033-dev-tools@dev() {
         isympy3 mkdocs oidc-agent
 }
 software-034-desktop-apps@base@gui() {
-    apt_upgrade eog evince clapper drawing vlc keepassxc dconf-editor qdirstat filezilla gitk meld gparted || return 1
+    # Space in Files previews with Sushi. Eye of GNOME uses a Python plugin
+    # enabled by gnome-apply-settings to follow the folder's sort order.
+    apt_upgrade eog gnome-sushi python3-gi \
+        evince clapper drawing vlc keepassxc dconf-editor qdirstat filezilla gitk meld gparted || return 1
     # the default apps: VLC for audio, Image Viewer for images, Sublime Text for text,
     # ssh://, tel: and webcal: links (video stays with the system's player)
     config_update mimeapps "${CURRENT_USER_HOME}/.config"

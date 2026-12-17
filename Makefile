@@ -50,10 +50,10 @@ APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
 # rquickshare, cam-settings, screen-color, git, streamdown, mimeapps, zoom,
 # teamviewer, spotify, himalaya, wireplumber, glow, sublime-text, jq, qwen), the dconf
 # settings of extensions and apps, the Chrome settings and search engines,
-# systemd user units, a cron file and the Files extension of gnome-apply-settings
+# systemd user units, a cron file and the Files and Eye of GNOME plugins
 CONFIGDIRS := launcher clip-history yazi powerline-shell claude codex opencode zed terminator gradia gimp vim rquickshare \
 	cam-settings screen-color git streamdown mimeapps zoom teamviewer spotify spotify-user himalaya \
-	wireplumber wireplumber-radeon glow sublime-text jq qwen dconf chrome systemd-user cron nautilus-python
+	wireplumber wireplumber-radeon glow sublime-text jq qwen dconf chrome systemd-user cron nautilus-python eog
 # a shell pipe, not a list: config file names can hold spaces (Sublime Text's)
 CONFIGFILES := (cd $(SHAREDDIR) && find $(CONFIGDIRS) -type f -not -path '*/__pycache__/*' | sort)
 # commands that are also importable Python modules: they get installed a second
@@ -373,6 +373,15 @@ install-pth:
 	fi
 
 uninstall: uninstall-agent-session-timer
+	@if [ -z "$(DESTDIR)" ] && [ -f "$(LIBDIR)/eog/enable.py" ] && command -v eog >/dev/null; then \
+		if [ "$$(id -u)" != 0 ]; then \
+			/usr/bin/python3 "$(LIBDIR)/eog/enable.py" --remove; \
+		elif [ -n "$$SUDO_USER" ]; then \
+			uid="$$(id -u "$$SUDO_USER")"; \
+			sudo -H -u "$$SUDO_USER" env XDG_RUNTIME_DIR="/run/user/$$uid" \
+				/usr/bin/python3 "$(LIBDIR)/eog/enable.py" --remove; \
+		fi; \
+	fi
 	for script in $(SCRIPTS) $(LINKS); do \
 		rm -f "$(DESTDIR)$(BINDIR)/$$script"; \
 	done

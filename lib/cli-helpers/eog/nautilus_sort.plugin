@@ -1,0 +1,6 @@
+[Plugin]
+Loader=python3
+Module=nautilus_sort
+IAge=2
+Name=Match Files sort order
+Description=Browse images in the order saved for this folder in GNOME Files.
