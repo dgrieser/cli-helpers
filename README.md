@@ -749,7 +749,7 @@ serve-clip
 ## AI Helpers
 
 ### `agent-session`
-Browses, searches, resumes and forks the conversation sessions of the Claude CLI (`~/.claude/projects`), the Codex CLI (`~/.codex/sessions` and its `state_*.sqlite` thread database) and opencode (`~/.local/share/opencode/opencode.db`), showing user and agent messages and rendering them as Markdown (with the Python module `rich`, `python3-rich`) unless raw output is requested. With no session argument, a colorful `fzf-with-header` picker lists each session's agent, live state, age, generated title and directory by last activity. Titles come from Claude's `custom-title`/`ai-title` records, the names and titles of Codex's thread database and opencode's session titles, falling back to the first prompt; the prompt gets no column of its own by default, and `--prompt-column` shows it (shortening the title column from 50 to 30 characters; `--print` uses 50/60-character columns). Ages under 60 minutes are green and italic, older ones faded, with the precision of `toage` shrinking as a session gets older. The directory of a session that ran inside a git repository is shown as the name of the repository alone, the way the prompt shows it (`cwd_git` of powerline-shell): the name comes from the common git dir, so a linked worktree has the name of its main tree, with a `*` behind it, and a submodule its own folder name; it is read from the files git keeps (`.git`, `gitdir:`, `commondir`), so no git runs for a listing. A directory that is gone has the name of the repository it lay in, where that is still there, and a removed worktree the one of the repository its path mirrors (see `--repo`). Outside a repository it is the path, shortened to 35 characters. The folders view keeps the paths. In the picker the rows fill the list and end in it: the title column takes the columns the others leave of the list, so it grows up to the longest title where the list is wide, and shrinks, its titles ending in an ellipsis, where the preview takes more (`ctrl-g`), down to 12 characters. The list is made again for its new width when the preview gets another width or is put away (`ctrl-g`, `ctrl-p`, the folders view) and when the terminal is resized; the width is the one fzf names (`FZF_COLUMNS`, `FZF_PREVIEW_COLUMNS`), less the columns it keeps for the pointer, the scrollbar and the border of the preview. `--print` shortens a title to 50 characters. A session that ran in the current folder - the one the listing was started in - has a muted background over its whole row, from the pointer of fzf to the end of the list (a dark blue where the terminal says it has 24-bit color, `COLORTERM`, else a gray; the picker has no marker column, `--marker ''`, so nothing lies between the pointer and the row) and its directory in bold and a lighter blue, in the picker and with `--print`. Codex subagent threads (reviews, spawned agents) and opencode child sessions are left out, as are archived Codex threads. A session of `codex exec` that starts in review mode - what `codex-review` runs with `codex exec review` - is a review session, unlike a review asked for in the interactive Codex or later in a session: it is left out of the open and the recent sessions and listed among all of them, a message search (`/`, `--grep`, `--igrep`) finds it in any of the three, and `--reviews` lists it in all three.
+Browses, searches, resumes and forks the conversation sessions of the Claude CLI (`~/.claude/projects`), the Codex CLI (`~/.codex/sessions` and its `state_*.sqlite` thread database) and opencode (`~/.local/share/opencode/opencode.db`), showing user and agent messages and rendering them as Markdown (with the Python module `rich`, `python3-rich`) unless raw output is requested. With no session argument, a colorful `fzf-with-header` picker lists each session's agent, live state, age, generated title and directory by last activity. Titles come from Claude's `custom-title`/`ai-title` records, the names and titles of Codex's thread database and opencode's session titles, falling back to the first prompt; the prompt gets no column of its own by default, and `--prompt-column` shows it (shortening the title column from 50 to 30 characters; `--print` uses 50/60-character columns). Ages under 60 minutes are green and italic, older ones faded, with the precision of `toage` shrinking as a session gets older. The directory of a session that ran inside a git repository is shown as the name of the repository alone, the way the prompt shows it (`cwd_git` of powerline-shell): the name comes from the common git dir, so a linked worktree has the name of its main tree, with a `*` behind it, and a submodule its own folder name; it is read from the files git keeps (`.git`, `gitdir:`, `commondir`), so no git runs for a listing. A directory that is gone has the name of the repository it lay in, where that is still there, and a removed worktree the one of the repository its path mirrors (see `--repo`). Outside a repository it is the path, shortened to 35 characters. The folders view keeps the paths. In the picker the rows fill the list and end in it: the title column takes the columns the others leave of the list, so it grows up to the longest title where the list is wide, and shrinks, its titles ending in an ellipsis, where the preview takes more (`ctrl-g`), down to 12 characters. The list is made again for its new width when the preview gets another width or is put away (`ctrl-g`, `ctrl-p`, the folders view) and when the terminal is resized; the width is the one fzf names (`FZF_COLUMNS`, `FZF_PREVIEW_COLUMNS`), less the columns it keeps for the pointer, the scrollbar and the border of the preview. `--print` shortens a title to 50 characters. A session that ran in the current folder - the one the listing was started in - has a muted background over its whole row, from the pointer of fzf to the end of the list (a dark blue where the terminal says it has 24-bit color, `COLORTERM`, else a gray; the picker has no marker column, `--marker ''`, so nothing lies between the pointer and the row) and its directory in bold and a lighter blue, in the picker and with `--print`. Codex subagent threads (reviews, spawned agents) and opencode child sessions are left out, as are archived Codex threads. A session of `codex exec` that starts in review mode is a review session, unlike a review asked for in the interactive Codex or later in a session: it is left out of the open and the recent sessions and listed among all of them, a message search (`/`, `--grep`, `--igrep`) finds it in any of the three, and `--reviews` lists it in all three. New `code-review` runs use ephemeral Codex sessions and non-persistent Claude sessions. They stay out of listings and searches.
 
 The tool is written in Python and keeps an index of every session it has read in an SQLite database under `~/.cache/agent-session`: the title, first prompt, directory, last messages and every user and agent message, the messages also in a trigram full-text table. A session file is only read again where it changed, and then only from the byte the last read stopped at, since Claude and Codex only ever append; a line still being written is left for the next look. Lines are told apart by their bytes before one is decoded, so API requests, tool calls and tool output - nearly all of the gigabytes these files hold - are never parsed. Codex sessions are read in all three shapes Codex has written over time (`item_completed` events of `UserMessage`/`AgentMessage` items, the older `user_message`/`agent_message` events, and the plain response items of the first versions); opencode sessions are read from its database whenever their update time changes, an answer once it is complete, so their messages only grow at the end as well. Reading the last 7 days takes a few seconds once, then a listing takes about a tenth of a second; the whole history (several gigabytes) takes about half a minute once and gives an index of about 200 MB. Removing the folder costs the next listing its speed and nothing else.
 
@@ -770,7 +770,7 @@ The tool is written in Python and keeps an index of every session it has read in
 | `-o, --open` | Only list the sessions open in a running agent, however long ago they were last active; `tab` in the picker goes on to the recent ones. |
 | `-R, --recent` | Only list the recent sessions: the open ones, those active within the last 24 hours and the last 3 older ones of the current folder. The picker starts with these anyway, except with `--current-directory`, where `--recent` keeps it to the recent sessions of the current directory; `tab` shows all of them. |
 | `--repo` | Only list the sessions of the repository the current folder lies in, whenever they ran: those of its main tree, of the folders in it and of all of its worktrees, also the ones that were removed since. In the picker `tab` gets there from the recent sessions. |
-| `--reviews` | List the review sessions of `codex-review` among the open and the recent sessions as well; in the picker for as long as it is open, with `+reviews` in the prompt. |
+| `--reviews` | List saved Codex review sessions among the open and the recent sessions as well; in the picker for as long as it is open, with `+reviews` in the prompt. |
 | `-p, --print` | Print the formatted session table instead of opening the interactive picker. |
 | `-P, --prompt-column` | Show the first prompt as a column of its own. |
 | `-g, --grep GREP` | Filter listed sessions to those with a user or agent message the given (Python) regex matches. |
@@ -919,8 +919,15 @@ codex-chat --print-history
 ### `codex-session`
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Codex CLI.
 
-### `codex-review`
-Runs a Codex review of the current Git repository with `codex exec review`. The default `review` profile uses GPT-6.1 Sol with medium reasoning. `CODEX_REVIEW_PROFILE` can select another profile for standard reviews. `--deep` selects `review-deep`, which uses GPT-6.3 Astra with high reasoning. Setup copies the model and reasoning settings from these profiles into Codex TUI presets 1 and 2.
+### `code-review`
+Codex and Claude review in parallel. Codex combines their findings into one Markdown report, keeping unique issues and merging duplicates. `codex-review` remains a symlink.
+
+| Reviewer | Standard | `--deep` |
+|---|---|---|
+| Codex (`codex exec review`) | `review` (GPT-6.1 Sol, medium) | `review-deep` (GPT-6.3 Astra, high) |
+| Claude Code | Opus 5.5, medium | Fable 5.2, medium |
+
+Requires authenticated `codex` and `claude` CLIs, Python 3 and `jq`. OpenCode and DeepSeek are disabled by default through `opencode.enabled` in `lib/cli-helpers/review-models.json`. The optional model settings remain in that file. Setup reads the selected Codex profiles for TUI presets 1 and 2. `CODEX_REVIEW_PROFILE` overrides the standard Codex reviewer profile. Setting it to `review-deep` selects deep mode for both reviewers.
 
 Without a target, the review is chosen from the state of the repository:
 
@@ -928,20 +935,20 @@ Without a target, the review is chosen from the state of the repository:
 2. On the default branch, as detected by `git-default` from dev-helpers: review the whole repository.
 3. On any other branch: review the changes against the default branch.
 
-Reviews and follow-ups show Codex commands, intermediate status messages, and available reasoning summaries on stderr. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed. Afterwards, a menu offers the entries below. The PR/MR entries appear only when `gh` (GitHub) or `glab` (GitLab) finds an open pull or merge request for the current branch, looked up after each review on the branch's upstream remote (else `origin`).
+Reviewer progress, Codex commands and timings go to stderr. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed. Afterwards, a menu offers the entries below. The PR/MR entries appear only when `gh` (GitHub) or `glab` (GitLab) finds an open pull or merge request for the current branch, looked up after each review on the branch's upstream remote (else `origin`).
 
 - **Copy response**: copies the last response to the clipboard with `clip` and returns to the menu.
-- **Prompt** sends a follow-up to the current Codex session (`codex exec resume`) using the initial run's deep setting. It appears as **Deep prompt** when deep mode is on.
-- **Draft PR #N comments** / **Draft MR !N comments** asks the same session to verify findings against the open pull or merge request of the current branch. The preview shows the target, reviewed commit, exact line ranges, short German comments, and full replacement code in fenced blocks. Choose **Prompt Codex to revise** or **Edit comment text** to revise the draft, then review it again. **Post as is** publishes the approved comments inline with applicable code suggestions after Codex rechecks the remote diff.
+- **Prompt** sends Codex the original findings, merged report and earlier follow-ups. The command keeps this context in a private temporary directory until exit. Coordination uses the standard `review` profile even after deep reviews.
+- **Draft PR #N comments** / **Draft MR !N comments** gives Codex the reviewers’ original suggestions, current remote diff and existing discussions. It skips similar or resolved issues. The preview shows the target, head, new-side ranges and short German prose. **Show suggestions** reveals replacement code. Select a subset, edit prose or prompt Codex to revise, then check the new preview. Only **Post as is** writes inline suggestions via `gh` or `glab`. If the remote diff or comments changed, draft again.
 - **Approve PR #N** / **Approve MR !N** approves the open pull or merge request after a confirmation (GitHub API through `gh api`, `glab mr approve --sha`). It appears only after a successful `base` or `full` review of a working tree without tracked changes, and refuses unless the request's head is the reviewed `HEAD` and, for `base`, the reviewed diff starts at the request's merge base. The approval is bound to the reviewed commit; on GitHub, an approval that races a push is dismissed again.
-- **Repeat** opens a menu with the review detected from the current repository state, the initial review target, and the remaining modes. Each review starts a new Codex session. Follow-up prompts go to the new session.
+- **Repeat** opens a menu with the review detected from the current repository state, the initial review target, and the remaining modes. Each review starts fresh reviewers and a new coordinator.
 - **Quit** (or Esc).
 
 The startup line begins with `Deep reviewing` when deep mode is on. Press Tab on any option in **Repeat** to switch deep mode for that run. Each option defaults to the initial run's setting.
 
-Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout; the progress stays on stderr.
+Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a reviewer fails, the report marks missing coverage. If merging fails, it shows the individual reviews. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If all reviewers fail the command exits with status 1.
 
-**Usage:** `codex-review [--deep] [--print] [full | base [BRANCH] | uncommitted | commit [SHA]]`
+**Usage:** `code-review [--deep] [--print] [full | base [BRANCH] | uncommitted | commit [SHA]]`
 
 | Argument / Flag | Description |
 |---|---|
@@ -949,21 +956,21 @@ Otherwise, for example in a pipe, or with `--print`, only the response goes to s
 | `base [BRANCH]` | Review changes against a base branch, local or remote. Without `BRANCH`, or with `default`, the default branch as detected by `git-default`. |
 | `uncommitted` | Review staged, unstaged, and untracked changes. |
 | `commit [SHA]` | Review the changes of one commit; `SHA` can be any commit ref (default: `HEAD`). |
-| `--deep` | Use GPT-6.3 Astra with high reasoning. |
+| `--deep` | Select the deep reviewers in the table above. |
 | `-p, --print` | Print only the response, even in a terminal. |
 | `-h, --help` | Show the help message and exit. |
 | `--bash-completion` | Output shell-completion candidates (flags and review targets, `default` and branches after `base`, `HEAD`, local branches and tags after `commit`). |
 
 **Examples:**
 ```bash
-codex-review                  # Review what the repository state suggests
-codex-review base             # Review changes against the default branch
-codex-review base main        # Review changes against main
-codex-review commit           # Review the HEAD commit
-codex-review full             # Review the whole repository
-codex-review --deep base main  # Run a deep review against main
-codex-review > review.md      # Print only the response
-codex-review --print commit HEAD~1
+code-review                  # Review what the repository state suggests
+code-review base             # Review changes against the default branch
+code-review base main        # Review changes against main
+code-review commit           # Review the HEAD commit
+code-review full             # Review the whole repository
+code-review --deep base main  # Run a deep review against main
+code-review > review.md      # Print only the response
+code-review --print commit HEAD~1
 ```
 
 ### `opencode-run`

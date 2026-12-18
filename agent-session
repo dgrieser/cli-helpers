@@ -215,7 +215,7 @@ Options:
                         folder lies in, whenever they ran: those of its main
                         tree, of what lies in it and of all of its worktrees,
                         the removed ones included
-    --reviews           List the review sessions of codex-review among the open
+    --reviews           List saved Codex review sessions among the open
                         and the recent sessions as well
     -p, --print         Print the session table instead of opening the picker
     -P, --prompt-column Show the first prompt as a column of its own
@@ -263,11 +263,10 @@ elsewhere it is the path. A session that ran in the current folder has a
 muted background over its whole row, and its directory in bold, in a lighter
 blue.
 
-A review session is a session of codex exec that starts in review mode, which
-is what codex-review runs. These are left out of the recent and the open
-sessions and of those of the repository, and listed among all of them; a
-search (/, --grep, --igrep) finds them wherever it looks, and --reviews lists
-them everywhere.
+A saved session of codex exec that starts in review mode is a review session.
+Saved reviews appear in all sessions, in search (/, --grep, --igrep) and
+with --reviews. They are normally omitted from recent, open and repository
+listings. code-review uses ephemeral or archived sessions that stay hidden.
 
 The picker filters fuzzily over the shown line; / switches to a full-text
 search over every message instead, run {SEARCH_DELAY_SECONDS} seconds after the typing stopped.
@@ -1065,7 +1064,7 @@ def parse_codex(candidate, parsed):
                 state['exec'] = 1
             continue
         # codex exec review enters review mode before anything is said: that
-        # is a review session, the kind codex-review runs. A review asked for
+        # is a saved review session. A review asked for
         # later, or in the interactive codex, is a part of a session to work in.
         if state.get('exec') and 'review' not in state and (
                 b'"type":"EnteredReviewMode"' in line or b'"type":"entered_review_mode"' in line):
@@ -1799,6 +1798,8 @@ class Live:
                         session_id = arguments[index + 1]
                     elif argument.startswith('--session='):
                         session_id = argument.split('=', 1)[1]
+                if arguments[1:2] == ['run'] and '--archived' in arguments:
+                    continue
                 if not session_id:
                     if any(argument in ('serve', 'web', 'acp', 'run', 'attach') for argument in arguments[1:2]):
                         continue
@@ -1810,7 +1811,7 @@ class Live:
                     if started is None:
                         continue
                     row = connection.execute(
-                        'SELECT id FROM session WHERE directory = ? AND parent_id IS NULL'
+                        'SELECT id FROM session WHERE directory = ? AND parent_id IS NULL AND time_archived IS NULL'
                         ' AND time_updated >= ? ORDER BY time_updated DESC LIMIT 1',
                         (directory, int(started * 1000))).fetchone()
                     if not row:

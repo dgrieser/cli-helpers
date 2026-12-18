@@ -771,14 +771,23 @@ def merge_vimrc(dst_text, src_text):
 
 
 def expand_codex_review_presets(src, src_text):
-    for placeholder, filename in (
-        ("@CODEX_REVIEW_MODEL@", "review.config.toml"),
-        ("@CODEX_REVIEW_DEEP_MODEL@", "review-deep.config.toml"),
+    if "@CODEX_REVIEW_" not in src_text:
+        return src_text
+    models = os.path.join(os.path.dirname(os.path.realpath(__file__)), "review-models.json")
+    try:
+        with open(models, encoding="utf-8") as handle:
+            settings = json.load(handle)
+    except (OSError, ValueError) as exc:
+        fail(f"Could not read {models}: {exc}")
+    for placeholder, mode in (
+        ("@CODEX_REVIEW_MODEL@", "review"),
+        ("@CODEX_REVIEW_DEEP_MODEL@", "review-deep"),
     ):
         if placeholder not in src_text:
             continue
         if tomlkit is None:
             fail(f"python3-tomlkit is required to read the Codex review profile: {TOMLKIT_ERROR}")
+        filename = settings[mode]["codex_profile"] + ".config.toml"
         profile = os.path.join(os.path.dirname(os.path.realpath(src)), filename)
         try:
             with open(profile, encoding="utf-8") as handle:

@@ -1,11 +1,11 @@
 # Working agreements
 
 - Never run `git commit` or `git push` unless I explicitly ask for it. Finish the work, report it as uncommitted, do not offer the commit as a next step.
-- Always run the `codex-review` command to review the changes you made. Fix the findings and re-run codex-review until it stops reporting issues.
+- Always run the `code-review` command to review the changes you made. Fix the findings and re-run code-review until it stops reporting issues.
 ```
-usage: codex-review [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
+usage: code-review [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
 
-Runs a Codex review of the current Git repository with codex exec review.
+Runs Codex and Claude reviews in parallel. Never start another review from a review worker.
 
 Without a target, the review is chosen from the repository state:
   - uncommitted changes (staged, unstaged, untracked): those changes
@@ -21,6 +21,7 @@ Targets:
     commit [SHA]        Review commit SHA, any commit ref (default: HEAD)
 
 Options:
+    --deep              Use the deep review models
     -p, --print         Print only the response, even in an interactive terminal
     -h, --help          Display this help
 

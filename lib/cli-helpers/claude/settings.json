@@ -6,7 +6,9 @@
   },
   "permissions": {
     "allow": [
+      "Bash(code-review:*)",
       "Bash(codex-review:*)",
+      "Bash(/usr/local/bin/code-review:*)",
       "Bash(/usr/local/bin/codex-review:*)"
     ],
     "defaultMode": "auto"

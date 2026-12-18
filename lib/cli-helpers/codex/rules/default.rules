@@ -1,6 +1,8 @@
 # BEGIN cli-helpers managed rules
 # reviews
+prefix_rule(pattern=["code-review"], decision="allow")
 prefix_rule(pattern=["codex-review"], decision="allow")
+prefix_rule(pattern=["/usr/local/bin/code-review"], decision="allow")
 prefix_rule(pattern=["/usr/local/bin/codex-review"], decision="allow")
 
 # git
