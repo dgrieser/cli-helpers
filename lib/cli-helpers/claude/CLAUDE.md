@@ -5,7 +5,7 @@
 ```
 usage: code-review [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
 
-Runs Codex and Claude reviews in parallel. Never start another review from a review worker.
+Codex and Claude review in parallel. Codex verifies Claude's findings. Never start another review from a review worker.
 
 Without a target, the review is chosen from the repository state:
   - uncommitted changes (staged, unstaged, untracked): those changes

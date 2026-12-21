@@ -8,7 +8,11 @@ usage() {
     cat <<EOF 1>&2
 usage: ${APP_NAME} [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
 
-Runs Codex and Claude reviews in parallel and combines their findings.
+Codex and Claude review in parallel. Codex verifies Claude's findings.
+Follow-up prompts go to both models. Codex waits for Claude before answering.
+Only Codex's response is copied. Codex alone drafts and revises comments.
+Check again reviews the auto-detected target in the current Codex session.
+Repeat starts a fresh review with the selected target and settings.
 
 Without a target, the review is chosen from the repository state:
   - uncommitted changes (staged, unstaged, untracked): those changes
@@ -18,8 +22,10 @@ Without a target, the review is chosen from the repository state:
 In a terminal, the response is shown and a menu then offers to copy it, send
 a follow-up prompt, or choose a new review. When the current
 branch has an open PR/MR (looked up with gh or glab after the review), the menu
-also offers to draft inline comments for it or to approve it. Posting requires
-approval of the preview, approving a confirmation.
+also offers to draft inline comments or approve it. On the draft row, Tab
+toggles direct posting. Enter in that mode generates and posts suggestions
+without a preview. After drafting, the row hides until a new prompt or review.
+Approving the PR/MR still requires confirmation.
 Otherwise, or with --print, only the response goes to stdout.
 
 Targets:
@@ -100,22 +106,42 @@ interrupt_review() {
     fi
 }
 
-# One foreground operation at a time. Give all its reviewers a separate
-# process group so cancellation interrupts the whole fan-out and merge.
+# Keep one private Codex thread alive between menu actions. Only requests
+# and exit statuses go through the pipes. Responses still use answer.new.
+session_request() {
+    local result
+    if [ -z "${REVIEW_SESSION_PID:-}" ]; then
+        [ "${1}" = review ] || { error "Review session ended. Use Repeat to start a new one."; return 1; }
+        set -m
+        coproc REVIEW_SESSION { exec "${helpers}/review-agents" "${work_dir}" serve; }
+        set +m
+    fi
+    worker_pid="${REVIEW_SESSION_PID}"
+    jq -Rsc --args '[., $ARGS.positional]' -- "${@}" >&"${REVIEW_SESSION[1]}" || return 1
+    read -r -u "${REVIEW_SESSION[0]}" result || return 1
+    return "${result}"
+}
+
+# Each worker has its own process group so cancellation stops its reviewers.
 run_worker() {
     local worker_pid="" interrupt_status=0 status
     local new_answer_file="${work_dir}/answer.new"
     rm -f "${new_answer_file}"
     trap 'interrupt_review 130' INT
     trap 'interrupt_review 143' TERM
-    set -m
-    "${helpers}/review-agents" "${work_dir}" "${@}" <&0 &
-    worker_pid=$!
-    set +m
-
-    if [ "${interrupt_status}" -eq 0 ]; then
-        wait "${worker_pid}"
+    if [[ "${print}" = 0 && ( "${1}" = review || "${1}" = recheck ||
+        ( "${1}" = followup && -n "${REVIEW_SESSION_PID:-}" ) ) ]]; then
+        session_request "${@}"
         status=$?
+    else
+        set -m
+        "${helpers}/review-agents" "${work_dir}" "${@}" <&0 &
+        worker_pid=$!
+        set +m
+        if [ "${interrupt_status}" -eq 0 ]; then
+            wait "${worker_pid}"
+            status=$?
+        fi
     fi
     if [ "${interrupt_status}" -ne 0 ]; then
         trap '' INT TERM
@@ -129,9 +155,10 @@ run_worker() {
     fi
     trap - INT TERM
     if [ "${1}" = post ]; then return "${status}"; fi
-    if [ "${status}" -ne 0 ] && { [ "${1}" != review ] || [ "${status}" -ne 2 ]; }; then
-        return "${status}"
-    fi
+    case "${1}:${status}" in
+        *:0|review:2|recheck:2) ;;
+        *) return "${status}" ;;
+    esac
     [ -s "${new_answer_file}" ] || { error "No response"; return 1; }
     mv -f "${new_answer_file}" "${answer_file}" || return 1
     return "${status}"
@@ -148,8 +175,8 @@ clean_tree() {
 # or full) with no tracked changes in the working tree, before and after, as
 # only then can approval apply. A failed review clears them.
 run_review() {
-    local deep="${1}" reviewing=Reviewing head="" base="" tier=review
-    shift
+    local operation="${1}" deep="${2}" reviewing=Reviewing head="" base="" tier=review status
+    shift 2
     if [ "${deep}" = on ]; then
         reviewing="Deep reviewing"
         tier=review-deep
@@ -169,7 +196,12 @@ run_review() {
     fi
     reviewed_head=""
     reviewed_base=""
-    run_worker review "${tier}" "${standard_profile}" "${@}" </dev/null || return
+    run_worker "${operation}" "${tier}" "${standard_profile}" "${@}" </dev/null
+    status=$?
+    if [ "${status}" -eq 0 ] || [ "${status}" -eq 2 ]; then
+        active_deep="${deep}"
+    fi
+    [ "${status}" -eq 0 ] || return "${status}"
     if [ -n "${head}" ] && [ -n "${base}" ] && clean_tree &&
         [ "$(git rev-parse --verify --quiet HEAD)" = "${head}" ]; then
         reviewed_head="${head}"
@@ -214,15 +246,22 @@ ask_repeat() {
 }
 
 ask_next() {
-    local -a choices=("copy=Copy response" "followup=Prompt")
+    local -a cycles=() choices=("copy=Copy response" "followup=Prompt")
     if [ -n "${pr_url}" ]; then
-        choices+=("comments=Draft ${pr_ref} comments")
+        if [ "${comments_available}" -eq 1 ]; then
+            cycles+=(--cycle "comments|post-direct")
+            choices+=("comments=Draft ${pr_ref} comments (Tab to toggle)"
+                      "post-direct=Post directly to ${pr_ref} with suggestions (no preview)")
+        fi
         if [ -n "${reviewed_head}" ] && [ "${pr_approved}" -eq 0 ]; then
             choices+=("approve=Approve ${pr_ref}")
         fi
     fi
+    if [ -n "${REVIEW_SESSION_PID:-}" ]; then
+        choices+=("recheck=Check again in this session")
+    fi
     choices+=("review=Repeat" "quit=Quit")
-    prompt-select --prompt "Next:" --no-abort-message "${choices[@]}" </dev/tty
+    prompt-select --prompt "Next:" --no-abort-message "${cycles[@]}" "${choices[@]}" </dev/tty
 }
 
 # The host and path of a remote URL (git@host:path, ssh://user@host:port/path,
@@ -444,7 +483,8 @@ EOF
 
 comment_draft_prompt() {
     cat <<'EOF'
-Prepare local drafts for inline comments using findings from this review session.
+Prepare local drafts for inline comments using findings from the Codex review.
+Use second opinions only as possible fixes for findings Codex confirmed.
 Follow these instructions directly without invoking a skill.
 This is a read-only phase. Never publish anything, create a pending review or
 draft discussion, or modify local source files, even if a revision asks you to.
@@ -455,8 +495,8 @@ comments, including replies and resolved threads. Copy target exactly. Verify
 each finding against the remote head. Do not repost similar issues: compare
 by cause and meaning even if wording or location differs. Exclude resolved
 issues, speculative or style-only issues and unpublished changes. Explain in
-notes if no findings qualify. Prefer the actual review agents' supplied fixes
-after checking them against the remote code. Never copy line numbers into code.
+notes if no findings qualify. Check suggested fixes against the remote code.
+Never copy line numbers into code.
 
 Use one comment per defect. Write one short German sentence, ideally 5–12 words
 and at most 20, stating the concrete problem or effect. Wrap identifiers,
@@ -473,10 +513,6 @@ When revising, preserve unrequested parts of the current draft that still apply.
 Keep suggestion code in replacement only. Return only the schema-defined JSON.
 EOF
     printf '\nThe open PR/MR found for the current branch: %s\n' "${pr_url}"
-    printf '\nReview response follows:\n'
-    cat "${work_dir}/review.md"
-    printf '\n\nOriginal reviews with candidate suggestions:\n'
-    cat "${work_dir}/reports.md"
     printf '\n\nRequired JSON schema:\n'
     cat "${work_dir}/comment-schema.json"
     if [ -n "${1}" ]; then
@@ -552,11 +588,15 @@ edit_comment_draft() {
 }
 
 draft_comments() {
+    local posting="${1}" count
     local answer_file="${work_dir}/comment-response"
     local -a remote=("${pr_provider}" "${pr_host}" "${pr_path}" "${pr_number}" "${pr_url}")
     local draft="" revision="" action edited
     local -a choices
 
+    if [ "${posting}" = post-direct ]; then
+        printf 'Generating suggestions for %s to post without preview.\n' "${pr_ref}" >&2
+    fi
     write_comment_schema > "${work_dir}/comment-schema.json" || return 1
     while true; do
         if [ -z "${draft}" ] || [ -n "${revision}" ]; then
@@ -564,6 +604,7 @@ draft_comments() {
                 valid_comment_draft "${answer_file}"; then
                 mv "${work_dir}/remote.new" "${work_dir}/remote.json" || return 1
                 draft="$(cat "${answer_file}")"
+                comments_available=0
             else
                 error "Could not obtain a valid comment draft"
                 [ -n "${draft}" ] || return
@@ -571,13 +612,23 @@ draft_comments() {
             revision=""
         fi
 
-        show_comment_draft "${draft}" || return 1
-        choices=("prompt=Prompt to revise")
-        if jq -e '.comments | length > 0' <<< "${draft}" >/dev/null; then
-            choices+=("show=Show suggestions" "select=Select comments" "edit=Edit comment text" "post=Post as is")
+        count="$(jq -r '.comments | length' <<< "${draft}")" || return 1
+        if [ "${posting}" = post-direct ]; then
+            if [ "${count}" -eq 0 ]; then
+                show_comment_draft "${draft}"
+                return
+            fi
+            jq -r '.notes[]' <<< "${draft}" >&2
+            action=post
+        else
+            show_comment_draft "${draft}" || return 1
+            choices=("prompt=Prompt to revise")
+            if [ "${count}" -gt 0 ]; then
+                choices+=("show=Show suggestions" "select=Select comments" "edit=Edit comment text" "post=Post as is")
+            fi
+            choices+=("back=Back")
+            action="$(prompt-select --prompt 'Review draft comments:' --no-abort-message "${choices[@]}" </dev/tty)" || return 0
         fi
-        choices+=("back=Back")
-        action="$(prompt-select --prompt 'Review draft comments:' --no-abort-message "${choices[@]}" </dev/tty)" || return 0
         case "${action}" in
             prompt)
                 revision="$(prompt --prompt 'How should the draft change? (Ctrl-D sends)' \
@@ -616,12 +667,17 @@ draft_comments() {
 }
 
 review_again() {
+    local operation="${1}"
     local initial_mode="${mode}" initial_description="${description}"
     local -a initial_args=("${review_args[@]}")
     local mode="" target="" selection="" description="" action entry deep
     local -a entries=() review_args=()
 
-    if detect_mode && resolve_review; then
+    if [ "${operation}" = recheck ]; then
+        detect_mode && resolve_review || return 1
+        run_review recheck "${active_deep}" "${review_args[@]}"
+        return
+    elif detect_mode && resolve_review; then
         entries+=("auto=Review ${description} (${selection})")
     else
         mode=""
@@ -636,7 +692,7 @@ review_again() {
         fi
     done
 
-    action="$(ask_repeat "${entries[@]}")" || return 0
+    action="$(ask_repeat "${entries[@]}")" || return 130
     deep="${action##*:}"
     action="${action%%:*}"
     case "${action}" in
@@ -652,28 +708,23 @@ review_again() {
             target=""
             case "${mode}" in
                 base)
-                    target="$(prompt --single-line --prompt "Base branch:" --default default --no-abort-message </dev/tty)" || return 0
+                    target="$(prompt --single-line --prompt "Base branch:" --default default --no-abort-message </dev/tty)" || return 130
                     ;;
                 commit)
-                    target="$(prompt --single-line --prompt "Commit ref:" --default HEAD --no-abort-message </dev/tty)" || return 0
+                    target="$(prompt --single-line --prompt "Commit ref:" --default HEAD --no-abort-message </dev/tty)" || return 130
                     ;;
             esac
             selection="--${mode}${target:+ ${target}}"
-            resolve_review || return 0
+            resolve_review || return 130
             ;;
-        *) return 0 ;;
+        *) return 130 ;;
     esac
 
-    run_review "${deep}" "${review_args[@]}"
-    case $? in
-        0|2) show_answer; find_pull_request ;;
-        130) ;;
-        *) error "Review failed" ;;
-    esac
+    run_review review "${deep}" "${review_args[@]}"
 }
 
 interactive_loop() {
-    local action
+    local action comments_available=1
     local text
 
     while true; do
@@ -688,19 +739,24 @@ interactive_loop() {
                 [ -n "${text//[[:space:]]/}" ] || continue
                 run_followup "${text}"
                 case $? in
-                    0) show_answer ;;
+                    0) comments_available=1; show_answer ;;
                     130) ;;
                     *) error "Follow-up failed" ;;
                 esac
                 ;;
-            comments)
-                draft_comments
+            comments|post-direct)
+                draft_comments "${action}"
                 ;;
             approve)
                 approve_pull_request
                 ;;
-            review)
-                review_again
+            review|recheck)
+                review_again "${action}"
+                case $? in
+                    0|2) comments_available=1; show_answer; find_pull_request ;;
+                    130) ;;
+                    *) error "Review failed" ;;
+                esac
                 ;;
             quit)
                 return 0
@@ -836,7 +892,15 @@ fi
 resolve_review || exit 1
 
 work_dir="$(mktemp -d)" || fail "Could not create temporary directory"
-trap 'rm -rf "${work_dir}"' EXIT
+cleanup() {
+    if [ -n "${REVIEW_SESSION_PID:-}" ]; then
+        local pid="${REVIEW_SESSION_PID}" input="${REVIEW_SESSION[1]}"
+        exec {input}>&-
+        wait "${pid}" 2>/dev/null
+    fi
+    rm -rf "${work_dir}"
+}
+trap cleanup EXIT
 answer_file="${work_dir}/answer.md"
 reviewed_head=""
 reviewed_base=""
@@ -849,7 +913,7 @@ pr_repo=""
 pr_ref=""
 pr_approved=0
 
-run_review "${initial_deep}" "${review_args[@]}"
+run_review review "${initial_deep}" "${review_args[@]}"
 status=$?
 case "${status}" in
     0|2) ;;

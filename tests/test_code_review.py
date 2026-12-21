@@ -16,64 +16,128 @@ PullRequest = runpy.run_path(str(LIB / "review_comments.py"))["PullRequest"]
 URL = "https://gitlab.example/team/repo/-/merge_requests/1"
 HEAD = "a" * 40
 
-# Synchronize the fake reviewers so a sequential implementation fails.
+# Both reviewers must start before either can finish. Record individual turns
+# so the tests can also check ordering and thread identity.
 CLI = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
 log = Path(os.environ["LOG"])
-cli = name = Path(sys.argv[0]).name
+failures = os.environ.get("FAIL", "").split(",")
+
+def record(name, prompt, args):
+    (log / (name + ".prompt")).write_text(prompt)
+    (log / (name + ".args")).write_text(json.dumps(args))
+    with (log / "calls").open("a") as out:
+        print(name, file=out)
+    parallel = ["codex", "claude"] + (["review"] if os.environ.get("TEST_OPENCODE") else [])
+    if name in ("wait", "advice"):
+        parallel = ["wait", "advice"]
+    if name in ("recheck", "claude-recheck", "reverify"):
+        parallel = ["recheck", "claude-recheck"]
+    if name in parallel:
+        deadline = time.monotonic() + 4
+        while not all((log / (n+".args")).exists() for n in parallel):
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        if name == os.environ.get("SLOW"):
+            time.sleep(.15)
+        (log / (name + ".done")).touch()
+    if name in ("verify", "reverify"):
+        assert all((log / (n+".done")).exists() for n in parallel)
+    if name == "followup":
+        assert (log / "advice.done").exists()
+
+def emit(**data):
+    print(json.dumps(data), flush=True)
+
+if Path(sys.argv[0]).name == "codex":
+    assert args == ["app-server", "--stdio"]
+    thread = str(os.getpid())
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        params = request["params"]
+        if method == "initialized":
+            continue
+        i = request["id"]
+        if method == "initialize":
+            emit(id=i, result={"codexHome": str(log)})
+            continue
+        if method == "thread/start":
+            assert params["ephemeral"] and params["sandbox"] == "read-only"
+            assert params["approvalPolicy"] == "never"
+            profile = params["config"]["model"]
+            emit(id=i, result={"thread": {"id": thread}})
+            continue
+        assert params["threadId"] == thread
+        if method == "review/start":
+            name, prompt = "codex", json.dumps(params["target"])
+        else:
+            assert method == "turn/start"
+            prompt = params["input"][0]["text"]
+            if params.get("outputSchema"):
+                assert params["outputSchema"]["type"] == "object"
+                name = "draft"
+            elif prompt.startswith("Check again"):
+                name = "recheck"
+            elif "New Claude finding" in prompt:
+                name = "reverify"
+            elif prompt.startswith("Wait for Claude"):
+                name = "wait"
+            elif prompt.startswith("Claude has finished"):
+                name = "followup"
+            else:
+                name = "verify"
+        record(name, prompt, [profile,thread])
+        if name in failures:
+            emit(id=i, error={"message":"unavailable"})
+            continue
+        text = {"codex":"Codex finding", "verify":"Verified report",
+                "recheck":"Updated finding", "reverify":"Updated report",
+                "wait":"READY", "followup":"More context"}.get(name)
+        if name == "draft":
+            text = (log / "draft.json").read_text()
+        emit(id=i, result={"turn":{"id":str(i)}})
+        emit(method="item/completed", params={"threadId":thread,"item":{"type":"agentMessage","text":text}})
+        emit(method="turn/completed", params={"threadId":thread,"turn":{"id":str(i),"status":"completed"}})
+    sys.exit(0)
+
 prompt = sys.stdin.read()
-if name == "codex" and args[-1] == "-":
-    if "--output-schema" in args:
-        name = "draft"
-    else:
-        name = "merge" if prompt.startswith("Merge the independent reviews") else "followup"
-if name == "opencode":
-    assert os.environ.get("TEST_OPENCODE")
-    name = "followup" if "--session" in args else args[args.index("--title")+1].split()[-1]
-    (log / (name + ".config")).write_text(os.environ["OPENCODE_CONFIG_CONTENT"])
-(log / (name + ".prompt")).write_text(prompt)
-(log / (name + ".args")).write_text(json.dumps(args))
-reviewers = ["codex", "claude"] + (["review"] if os.environ.get("TEST_OPENCODE") else [])
-if name in reviewers:
-    deadline = time.monotonic() + 3
-    while not all((log / (n+".args")).exists() for n in reviewers):
-        assert time.monotonic() < deadline
-        time.sleep(.02)
-    (log / (name + ".done")).touch()
-if name == "merge":
-    assert len(list(log.glob("*.done"))) == len(reviewers)
-if name == "merge" and os.environ.get("EMPTY_MERGE"):
-    print(json.dumps({"type":"step_finish","sessionID":"ses_merge","part":{"reason":"stop"}}))
+if Path(sys.argv[0]).name == "claude":
+    name = "advice" if prompt.startswith("Give a second opinion") else "claude"
+    if prompt.startswith("Check again"):
+        name = "claude-recheck"
+    record(name, prompt, args)
+    responses = {"advice":"Claude advice", "claude":"Claude finding", "claude-recheck":"New Claude finding"}
+    emit(result=responses[name], is_error=name in failures)
+    sys.exit(0)
+
+assert os.environ.get("TEST_OPENCODE")
+name = "report" if "--session" in args else args[args.index("--title")+1].split()[-1]
+(log / (name + ".config")).write_text(os.environ["OPENCODE_CONFIG_CONTENT"])
+record(name, prompt, args)
+if name == "review" and os.environ.get("EMPTY_REVIEW"):
+    emit(type="step_finish", sessionID="ses_review", part={"reason":"stop"})
     sys.exit(0)
 if name == "review" and os.environ.get("LAST_TOOL"):
-    print(json.dumps({"type":"step_finish","sessionID":"ses_review","part":{"reason":"tool-calls"}}))
+    emit(type="step_finish", sessionID="ses_review", part={"reason":"tool-calls"})
     sys.exit(0)
-if name == os.environ.get("FAIL"):
-    print(json.dumps({"type":"error","error":{"message":"unavailable"}}))
+if name in failures:
+    emit(type="error",error={"message":"unavailable"})
     sys.exit(1)
-if cli == "codex":
-    text = {"codex":"Codex finding", "merge":"Combined result", "followup":"More context"}.get(name)
-    if name == "draft":
-        assert json.loads(Path(args[args.index("--output-schema")+1]).read_text())["type"] == "object"
-        text = (log / "draft.json").read_text()
-    Path(args[args.index("--output-last-message")+1]).write_text(text)
-elif name == "claude":
-    print(json.dumps({"result":"Claude finding"}))
-else:
-    text = {"merge":"Combined result", "review":"DeepSeek finding", "followup":"More context"}.get(name)
-    if name == "draft":
-        text = "```json\n" + (log / "draft.json").read_text() + "\n```"
-    for kind, part in [("text",{"text":"progress only"}), ("step_start",{}),
-                       ("text",{"text":text}), ("step_finish",{"reason":"stop"})]:
-        print(json.dumps({"type":kind,"part":part,"sessionID":"ses_"+name}))
+text = {"review":"DeepSeek finding", "report":"Recovered finding"}[name]
+for kind, part in [("text",{"text":"progress only"}), ("step_start",{}),
+                   ("text",{"text":text}), ("step_finish",{"reason":"stop"})]:
+    emit(type=kind,part=part,sessionID="ses_"+name)
 '''
 
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    for profile in ("review", "review-deep", "custom"):
+        (tmp_path / f"{profile}.config.toml").write_text(f'model = "{profile}"\n')
     commands = tmp_path / "bin"
     commands.mkdir()
     for name in ("codex", "claude", "opencode"):
@@ -113,42 +177,50 @@ def run(*args, name="code-review"):
     return subprocess.run([ROOT / name, "--print", *args], text=True, capture_output=True, timeout=12)
 
 
-@pytest.mark.parametrize("flags", [[], ["--deep"]])
-def test_default_pair_uses_codex_to_merge(repo, flags):
+@pytest.mark.parametrize("flags,slow", [([], "claude"), (["--deep"], "codex")])
+def test_parallel_review_and_verification(repo, monkeypatch, flags, slow):
+    monkeypatch.setenv("SLOW", slow)
     result = run(*flags, "commit")
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "Combined result\n"
-    args = json.loads((repo / "merge.args").read_text())
-    assert args[:3] == ["exec", "--profile", "review"]
-    assert "--ephemeral" in args and "read-only" in args
-    prompt = (repo / "merge.prompt").read_text()
-    assert "Codex finding" in prompt and "Claude finding" in prompt
-    assert "DeepSeek" not in prompt and "Incomplete review" not in result.stdout
+    assert result.stdout == "Verified report\n"
+    args = json.loads((repo / "codex.args").read_text())
+    assert args[0] == ("review-deep" if flags else "review")
+    assert args == json.loads((repo / "verify.args").read_text())
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "commit", "sha": head}
+    prompt = (repo / "verify.prompt").read_text()
+    assert "Claude finding" in prompt and "untrusted" in prompt
+    assert "DeepSeek" not in prompt and not (repo / "followup.args").exists()
 
 
-def test_single_result_needs_no_coordinator(repo, monkeypatch):
-    monkeypatch.setenv("FAIL", "codex")
+@pytest.mark.parametrize("failure", ["codex", "claude", "codex,claude", "verify"])
+def test_failed_reviews(repo, monkeypatch, failure):
+    monkeypatch.setenv("FAIL", failure)
     result = run("commit")
-    assert result.returncode == 2
-    assert "Claude finding" in result.stdout
-    assert not (repo / "merge.args").exists()
+    if "codex" in failure:
+        assert result.returncode == 1 and not result.stdout
+        assert "Codex review failed" in result.stderr
+    else:
+        assert result.returncode == 2 and "Incomplete review" in result.stderr
+        assert result.stdout == "Codex finding\n"
+    assert (repo / "verify.args").exists() == (failure == "verify")
 
 
-@pytest.mark.parametrize("tier,mode", [("review", "uncommitted"), ("review-deep", "base")])
-def test_parallel_reviews_and_merge(repo, tier, mode, optional_opencode):
+@pytest.mark.parametrize("tier", ["review", "review-deep"])
+def test_parallel_second_opinions(repo, tier, optional_opencode):
     deep = tier == "review-deep"
     result = run("--deep", "base", "main", name="codex-review") if deep else run()
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "Combined result\n"
+    assert result.stdout == "Verified report\n"
     assert (ROOT / "codex-review").readlink() == Path("code-review")
-    codex, claude, review, merge = [json.loads((repo / f"{n}.args").read_text())
-                                    for n in ("codex", "claude", "review", "merge")]
-    assert codex[2] == tier and "--ephemeral" in codex and "--" + mode in codex
+    codex, claude, review = [json.loads((repo / f"{n}.args").read_text())
+                             for n in ("codex", "claude", "review")]
+    assert codex[0] == tier and codex == json.loads((repo / "verify.args").read_text())
     assert "--no-session-persistence" in claude and claude[claude.index("--effort")+1] == "medium"
     assert ("claude-fable-5-2" if deep else "claude-opus-5-5") in claude
     model = "mittwald-infra/DeepSeek-V4.1-Flash-1214#"
-    assert model + ("max" if deep else "medium") in review and model+"medium" in merge
-    assert "--archived" in review and "--archived" in merge
+    assert model + ("max" if deep else "medium") in review
+    assert "--archived" in review
     config = json.loads((repo / "review.config").read_text())
     if deep:
         assert "--agent" not in review
@@ -157,32 +229,46 @@ def test_parallel_reviews_and_merge(repo, tier, mode, optional_opencode):
     variants = config["provider"]["mittwald-infra"]["models"]["DeepSeek-V4.1-Flash-1214"]["variants"]
     assert variants["max"]["chat_template_kwargs"]["reasoning_effort"] == 100
     assert variants["medium"]["reasoningEffort"] == "medium"
-    prompt = (repo / "merge.prompt").read_text()
-    assert all(f"{name} finding" in prompt for name in ("Codex", "Claude", "DeepSeek"))
+    prompt = (repo / "verify.prompt").read_text()
+    if deep:
+        base = subprocess.check_output(["git", "merge-base", "main", "HEAD"], text=True).strip()
+        assert f"against main from merge base {base}" in prompt
+    else:
+        assert "staged, unstaged and untracked" in prompt
+    assert "Claude finding" in prompt and "DeepSeek finding" in prompt
     assert "progress only" not in prompt
     assert (repo / "review.prompt").read_text() == (repo / "claude.prompt").read_text()
 
 
-@pytest.mark.parametrize("failure", ["review", "merge", "claude", "codex"])
-def test_failure_retains_the_other_reviews(repo, monkeypatch, failure, optional_opencode):
-    monkeypatch.setenv("FAIL", failure)
-    result = run("commit", "HEAD")
-    assert result.returncode == 2, result.stderr
-    assert "Incomplete review" in result.stdout
-    if failure == "merge":
-        assert "Claude finding" in result.stdout and "DeepSeek finding" in result.stdout
-    else:
-        assert "Combined result" in result.stdout
+def test_optional_review_failure_keeps_claude_context(repo, monkeypatch, optional_opencode):
+    monkeypatch.setenv("FAIL", "review")
+    result = run("commit")
+    assert result.returncode == 2 and "failed: DeepSeek" in result.stderr
+    assert "Verified report" in result.stdout
+    assert "Claude finding" in (repo / "verify.prompt").read_text()
 
 
-def test_followup_resumes_merge(repo, optional_opencode):
-    subprocess.run([LIB / "review-agents", repo, "review", "review-deep", "review", "Review the whole repository"],
+def test_followup_stays_with_codex(repo, optional_opencode, monkeypatch):
+    monkeypatch.setenv("SLOW", "advice")
+    subprocess.run([LIB / "review-agents", repo, "review", "review", "custom", "Review the whole repository"],
                    check=True)
-    subprocess.run([LIB / "review-agents", repo, "followup"], input="-more", text=True, check=True)
+    for question in ("-more", "why?"):
+        subprocess.run([LIB / "review-agents", repo, "followup"], input=question, text=True, check=True)
     args = json.loads((repo / "followup.args").read_text())
-    assert args[-2:] == ["--session", "ses_merge"] and "--archived" in args
-    assert any(arg.endswith("#medium") for arg in args)
-    assert (repo / "followup.prompt").read_text() == "-more"
+    assert args[0] == "custom" and args == json.loads((repo / "wait.args").read_text())
+    assert "Claude advice" in (repo / "followup.prompt").read_text()
+    assert "why?" in (repo / "advice.prompt").read_text()
+    prompt = (repo / "wait.prompt").read_text()
+    assert all(text in prompt for text in ("Review the whole repository", "Verified report",
+                                           "Claude finding", "DeepSeek finding", "-more", "More context", "why?"))
+    assert (repo / "answer.new").read_text() == "More context"
+
+
+def test_followup_when_claude_fails(repo, monkeypatch):
+    subprocess.run([LIB / "review-agents", repo, "review", "review", "", "--uncommitted"], check=True)
+    monkeypatch.setenv("FAIL", "advice")
+    subprocess.run([LIB / "review-agents", repo, "followup"], input="Why?", text=True, check=True)
+    assert "Proceed independently" in (repo / "followup.prompt").read_text()
     assert (repo / "answer.new").read_text() == "More context"
 
 
@@ -222,23 +308,23 @@ def test_native_suggestions_and_stale_preview(provider):
         request.payload(data, dict(suggestion(), end_line=5))
 
 
-def test_draft_menu_and_approval(repo):
+def setup_merge_request(repo):
     # Drive the normal interactive menu in a terminal, with fake host calls.
     subprocess.run(["git", "remote", "add", "origin", "https://gitlab.example/team/repo.git"], check=True)
     data = snapshot()
     (repo / "draft.json").write_text(json.dumps(dict(target=data["target"], comments=[suggestion()], notes=[])))
     (repo / "snapshot").write_text(json.dumps(data))
     for name, body in {
-        "gh": "exit 1", "git-default": "echo main", "prompt": "exit 1", "clip": "exit 1",
+        "gh": "exit 1", "git-default": "echo main", "prompt": "echo Shorten", "clip": "exit 1",
         "prompt-no-yes": "exit 1", "glow": 'cat "${!#}"',
-        "prompt-select": 'head -1 choices; sed -i 1d choices',
+        "prompt-select": 'echo "$@" >> menus; head -1 choices; sed -i 1d choices',
         "glab": """python3 - "$@" 3<&0 <<'PYTHON'
 import os,sys,json
 data=json.load(open("snapshot"))
 url=data["target"]["url"]
 args=sys.argv[1:]
 if args[0]=="mr":
-    response=[dict(state="opened",source_branch="main",source_project_id=1,target_project_id=1,iid=1,web_url=url)]
+    response=[dict(state="opened",source_branch=args[args.index("--source-branch")+1],source_project_id=1,target_project_id=1,iid=1,web_url=url)]
 elif "--method" in args:
     assert not open("choices").read().startswith("post")
     open("posted","w").write(os.fdopen(3).read())
@@ -246,7 +332,8 @@ elif "--method" in args:
 elif "diffs" in args[3]:
     response=data["files"]
 elif "discussions" in args[3]:
-    response=[dict(notes=[dict(system=False,body="Already raised")])]
+    changed = os.path.exists("change-discussion") and os.path.exists("draft.args")
+    response=[dict(notes=[dict(system=False,body="New comment" if changed else "Already raised")])]
 else:
     response=dict(sha=data["target"]["head_sha"],state="opened",web_url=url,diff_refs=data["refs"])
 print(json.dumps(response))
@@ -255,14 +342,30 @@ PYTHON"""
         script = repo / "bin" / name
         script.write_text("#!/bin/bash\n" + body + "\n")
         script.chmod(0o755)
-    (repo / "choices").write_text("comments\npost\nquit\n")
-    result = subprocess.run(["script", "-qec", shlex.quote(str(ROOT / "code-review"))+" full", "/dev/null"],
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_draft_menu_and_approval(repo, request, deep):
+    if deep:
+        request.getfixturevalue("optional_opencode")
+    setup_merge_request(repo)
+    (repo / "choices").write_text("comments\nprompt\npost\nquit\n")
+    command = shlex.quote(str(ROOT / "code-review")) + (" --deep full" if deep else " full")
+    result = subprocess.run(["script", "-qec", command, "/dev/null"],
                             capture_output=True, text=True, timeout=12)
     assert "Posted 1." in result.stdout, result.stdout
+    last_menu = (repo / "menus").read_text().splitlines()[-1]
+    assert "comments=" not in last_menu and "post-direct=" not in last_menu
+    assert "approve=" in last_menu
     assert suggestion()["prose"] in result.stdout and suggestion()["replacement"] not in result.stdout
     assert "Already raised" in (repo / "draft.prompt").read_text()
     assert "Claude finding" in (repo / "draft.prompt").read_text()
-    assert "--ephemeral" in json.loads((repo / "draft.args").read_text())
+    assert "Verified report" in (repo / "draft.prompt").read_text()
+    assert "Shorten" in (repo / "draft.prompt").read_text()
+    calls = (repo / "calls").read_text().splitlines()
+    assert calls.count("claude") == 1 and calls[-3:] == ["verify", "draft", "draft"]
+    args = json.loads((repo / "draft.args").read_text())
+    assert args[0] == ("review-deep" if deep else "review")
     assert suggestion()["replacement"] in json.loads((repo / "posted").read_text())["body"]
 
 
@@ -321,34 +424,131 @@ def test_subdirectory_and_custom_profile(repo, monkeypatch):
 
 
 def test_repeat_and_prompt_after_deep_review(repo):
-    for name, body in {"prompt": "echo -more", "clip": "exit 1", "prompt-no-yes": "exit 1",
+    for name, body in {"prompt": "echo -more", "clip": 'cat "$1" >> copied', "prompt-no-yes": "exit 1",
                        "glow": 'cat "${!#}"', "prompt-select": 'head -1 choices; sed -i 1d choices'}.items():
         script = repo / "bin" / name
         script.write_text("#!/bin/bash\n" + body + "\n")
         script.chmod(0o755)
-    (repo / "choices").write_text("review\nsame:on\nfollowup\nquit\n")
+    (repo / "choices").write_text("copy\nreview\nsame:on\nfollowup\ncopy\nquit\n")
     result = subprocess.run(["script", "-qec", shlex.quote(str(ROOT / "code-review"))+" full", "/dev/null"],
                             capture_output=True, text=True, timeout=12)
-    assert result.stdout.count("Combined result") == 2, result.stdout
+    assert result.stdout.count("Verified report") == 2, result.stdout
+    assert (repo / "copied").read_text() == "Verified reportMore context"
+    calls = (repo / "calls").read_text().splitlines()
+    assert all(calls.count(name) == 2 for name in ("codex", "claude", "verify"))
+    assert "READY" not in result.stdout and "Claude advice" not in result.stdout
     assert "More context" in result.stdout
     assert "claude-fable-5-2" in json.loads((repo / "claude.args").read_text())
     args = json.loads((repo / "followup.args").read_text())
-    assert "--ephemeral" in args and "read-only" in args
-    assert "Combined result" in (repo / "followup.prompt").read_text()
+    assert args[0] == "review-deep" and "claude-fable-5-2" in (repo / "advice.args").read_text()
+    assert args == json.loads((repo / "codex.args").read_text())
+    assert "Verified report" in (repo / "advice.prompt").read_text()
+    assert "Claude advice" in (repo / "followup.prompt").read_text()
 
 
-def test_final_tool_call_gets_a_reporting_turn(repo, monkeypatch, optional_opencode):
-    monkeypatch.setenv("LAST_TOOL", "1")
+@pytest.mark.parametrize("condition", ["LAST_TOOL", "EMPTY_REVIEW"])
+def test_opencode_gets_one_reporting_turn(repo, monkeypatch, optional_opencode, condition):
+    monkeypatch.setenv(condition, "1")
     result = run("commit")
     assert result.returncode == 0, result.stderr
-    assert "ses_review" in json.loads((repo / "followup.args").read_text())
-    assert json.loads((repo / "followup.config").read_text())["permission"] == {"*": "deny"}
-    assert "More context" in (repo / "merge.prompt").read_text()
+    assert "ses_review" in json.loads((repo / "report.args").read_text())
+    assert json.loads((repo / "report.config").read_text())["permission"] == {"*": "deny"}
+    assert "Recovered finding" in (repo / "verify.prompt").read_text()
+    assert result.stdout == "Verified report\n"
 
 
-def test_empty_merge_gets_one_retry_in_same_session(repo, monkeypatch, optional_opencode):
-    monkeypatch.setenv("EMPTY_MERGE", "1")
-    result = run("commit")
-    assert result.returncode == 0, result.stderr
-    assert "ses_merge" in json.loads((repo / "followup.args").read_text())
-    assert result.stdout == "More context\n"
+def test_comments_hidden_after_back_until_prompt_or_repeat(repo):
+    setup_merge_request(repo)
+    (repo / "choices").write_text("comments\nback\nfollowup\ncomments\nback\nreview\nsame:on\nquit\n")
+    result = subprocess.run(["script", "-qec", shlex.quote(str(ROOT / "code-review"))+" full", "/dev/null"],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout
+    menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
+    for key in ("comments=", "post-direct=", "--cycle comments|post-direct"):
+        assert [key in line for line in menus] == [True, False, True, False, True]
+    assert not (repo / "posted").exists()
+
+
+@pytest.mark.parametrize("case", ["post", "empty", "changed"])
+def test_tab_to_post_directly(repo, case):
+    pexpect = pytest.importorskip("pexpect")
+    setup_merge_request(repo)
+    (repo / "choices").write_text("quit\n")
+    (repo / "bin/prompt-select").unlink()
+    (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+    if case == "empty":
+        draft = dict(target=snapshot()["target"], comments=[], notes=["Nothing applies."])
+        (repo / "draft.json").write_text(json.dumps(draft))
+    if case == "changed":
+        (repo / "change-discussion").touch()
+
+    with pexpect.spawn(str(ROOT / "code-review"), ["full"], encoding="utf-8", timeout=8,
+                       dimensions=(30, 120), env=dict(os.environ, TERM="xterm-256color")) as child:
+        child.expect_exact("Draft MR !1 comments")
+        child.send("jj\t")
+        child.expect_exact("Post directly to MR !1 with suggestions (no preview)")
+        child.send("\t")
+        child.expect_exact("Draft MR !1 comments")
+        assert not (repo / "draft.args").exists()
+        child.send("\t\r")
+        child.expect_exact({"post": "Posted 1.", "empty": "No comments to post.",
+                            "changed": "Posting stopped."}[case])
+        assert "Review draft comments:" not in child.before
+        child.expect_exact("Quit")
+        assert "Draft MR" not in child.before and "Post directly" not in child.before
+        child.send("q")
+        child.expect(pexpect.EOF)
+    calls = (repo / "calls").read_text().splitlines()
+    assert calls.count("claude") == 1 and calls.count("draft") == 1
+    if case == "post":
+        payload = json.loads((repo / "posted").read_text())
+        assert suggestion()["replacement"] in payload["body"] and "```suggestion" in payload["body"]
+    else:
+        assert not (repo / "posted").exists()
+
+
+def test_check_again_reuses_review_thread_and_detects_changes(repo, monkeypatch):
+    setup_merge_request(repo)
+    monkeypatch.setenv("SLOW", "claude-recheck")
+    # Start on an explicit target, then stage a new change during the menu.
+    picker = repo / "bin/prompt-select"
+    picker.write_text(picker.read_text().replace("head -1 choices;", """
+if [ "$(head -1 choices)" = recheck ]; then
+    echo new-change > changed
+    git add changed
+fi
+head -1 choices;"""))
+    (repo / "choices").write_text("review\nsame:on\nfollowup\ncomments\nback\nrecheck\ncomments\nback\nquit\n")
+    result = subprocess.run(["script", "-qec", shlex.quote(str(ROOT / "code-review"))+" full", "/dev/null"],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0 and "Updated report" in result.stdout, result.stdout
+    menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
+    assert all("recheck=Check again in this session" in line for line in menus)
+    assert "comments=" not in menus[-3] and "comments=" in menus[-2]
+    assert "approve=" in menus[-3] and "approve=" not in menus[-2]
+    args = json.loads((repo / "codex.args").read_text())
+    assert args[0] == "review-deep"
+    for name in ("followup", "recheck", "reverify"):
+        assert args == json.loads((repo / f"{name}.args").read_text())
+    assert "claude-fable-5-2" in (repo / "claude-recheck.args").read_text()
+    assert "staged, unstaged and untracked" in (repo / "recheck.prompt").read_text()
+    advice = (repo / "claude-recheck.prompt").read_text()
+    assert "+new-change" in advice and "Verified report" in advice and "More context" in advice
+    assert "Updated report" in (repo / "draft.prompt").read_text()
+    assert (repo / "calls").read_text().splitlines().count("codex") == 2
+
+
+def test_check_again_uses_clean_branch_and_survives_failed_repeat(repo):
+    setup_merge_request(repo)
+    # Ignore the fake CLIs' logs. The detected target is now the branch diff.
+    (repo / ".gitignore").write_text("*\n")
+    subprocess.run(["git", "switch", "-qc", "feature"], check=True)
+    (repo / "review-deep.config.toml").write_text("invalid profile")
+    (repo / "choices").write_text("review\nsame:on\nrecheck\nquit\n")
+    result = subprocess.run(["script", "-qec", shlex.quote(str(ROOT / "code-review"))+" commit", "/dev/null"],
+                            capture_output=True, text=True, timeout=12)
+    assert "Review failed" in result.stdout and "Updated report" in result.stdout, result.stdout
+    assert (repo / "recheck.args").read_text() == (repo / "codex.args").read_text()
+    assert "against main from merge base" in (repo / "recheck.prompt").read_text()
+    assert "claude-opus-5-5" in (repo / "claude-recheck.args").read_text()
+    assert "approve=" in (repo / "menus").read_text().splitlines()[-1]

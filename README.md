@@ -920,14 +920,14 @@ codex-chat --print-history
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Codex CLI.
 
 ### `code-review`
-Codex and Claude review in parallel. Codex combines their findings into one Markdown report, keeping unique issues and merging duplicates. `codex-review` remains a symlink.
+Codex and Claude review the same target independently in parallel. Once both finish, the original Codex thread checks Claude’s findings against the code and adds confirmed issues to its report. Only Codex’s answer is displayed and available to copy. `codex-review` remains a symlink.
 
 | Reviewer | Standard | `--deep` |
 |---|---|---|
-| Codex (`codex exec review`) | `review` (GPT-6.1 Sol, medium) | `review-deep` (GPT-6.3 Astra, high) |
+| Codex (`codex app-server`) | `review` (GPT-6.1 Sol, medium) | `review-deep` (GPT-6.3 Astra, high) |
 | Claude Code | Opus 5.5, medium | Fable 5.2, medium |
 
-Requires authenticated `codex` and `claude` CLIs, Python 3 and `jq`. OpenCode and DeepSeek are disabled by default through `opencode.enabled` in `lib/cli-helpers/review-models.json`. The optional model settings remain in that file. Setup reads the selected Codex profiles for TUI presets 1 and 2. `CODEX_REVIEW_PROFILE` overrides the standard Codex reviewer profile. Setting it to `review-deep` selects deep mode for both reviewers.
+Requires authenticated `codex` and `claude` CLIs, Python 3.11 or newer and `jq`. Codex loads the selected `<profile>.config.toml` from its home directory for each ephemeral thread. OpenCode and DeepSeek are disabled by default through `opencode.enabled` in `lib/cli-helpers/review-models.json`. When enabled, DeepSeek runs alongside Claude and supplies another second opinion to Codex. Setup reads the selected Codex profiles for TUI presets 1 and 2. `CODEX_REVIEW_PROFILE` overrides the standard Codex profile for the review and subsequent interactions. Setting it to `review-deep` selects deep mode for both reviewers.
 
 Without a target, the review is chosen from the state of the repository:
 
@@ -937,16 +937,19 @@ Without a target, the review is chosen from the state of the repository:
 
 Reviewer progress, Codex commands and timings go to stderr. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed. Afterwards, a menu offers the entries below. The PR/MR entries appear only when `gh` (GitHub) or `glab` (GitLab) finds an open pull or merge request for the current branch, looked up after each review on the branch's upstream remote (else `origin`).
 
-- **Copy response**: copies the last response to the clipboard with `clip` and returns to the menu.
-- **Prompt** sends Codex the original findings, merged report and earlier follow-ups. The command keeps this context in a private temporary directory until exit. Coordination uses the standard `review` profile even after deep reviews.
-- **Draft PR #N comments** / **Draft MR !N comments** gives Codex the reviewers’ original suggestions, current remote diff and existing discussions. It skips similar or resolved issues. The preview shows the target, head, new-side ranges and short German prose. **Show suggestions** reveals replacement code. Select a subset, edit prose or prompt Codex to revise, then check the new preview. Only **Post as is** writes inline suggestions via `gh` or `glab`. If the remote diff or comments changed, draft again.
+- **Copy response** copies the last Codex response to the clipboard with `clip` and returns to the menu.
+- **Prompt** sends the follow-up and review history to both models in parallel using the selected settings. Codex is instructed to wait. After Claude finishes, Codex receives its advice, checks it and answers. Codex stays on the active review thread. Claude receives the review history from a private temporary directory removed on exit.
+- **Draft PR #N comments** / **Draft MR !N comments** uses Codex alone for drafts and revisions based on findings it confirmed. Codex checks suggested fixes against the current remote diff and skips similar or resolved issues in existing discussions. The preview shows the target, head, new-side ranges and short German prose. **Show suggestions** reveals replacement code. Select a subset, edit prose or prompt Codex to revise, then check the new preview. Choose **Post as is** to publish the previewed suggestions.
+  - Press **Tab** on the draft row to toggle **Post directly**. Press **Enter** in that mode to have Codex generate inline comments with suggestions and publish them immediately without a preview. Both modes check the remote diff and discussions again before posting via `gh` or `glab`. If anything changed, posting stops.
+  - Once Codex returns a draft, the comments row stays hidden after **Back** or posting, even when there were no suggestions. A new answer from **Prompt**, **Check again** or **Repeat** brings it back in preview mode.
 - **Approve PR #N** / **Approve MR !N** approves the open pull or merge request after a confirmation (GitHub API through `gh api`, `glab mr approve --sha`). It appears only after a successful `base` or `full` review of a working tree without tracked changes, and refuses unless the request's head is the reviewed `HEAD` and, for `base`, the reviewed diff starts at the request's merge base. The approval is bound to the reviewed commit; on GitHub, an approval that races a push is dismissed again.
-- **Repeat** opens a menu with the review detected from the current repository state, the initial review target, and the remaining modes. Each review starts fresh reviewers and a new coordinator.
+- **Check again in this session** detects the current review target using the rules above and keeps the active Codex thread and model settings. Codex and Claude recheck the code in parallel, revisit earlier findings and look for new issues. Codex verifies Claude’s results and returns an updated report. A change in the working tree can switch the target from a branch review to uncommitted changes.
+- **Repeat** opens a menu with the review detected from the current repository state, the initial review target, and the remaining modes. Both models start fresh with the selected target and settings, then Codex verifies the additional findings again.
 - **Quit** (or Esc).
 
 The startup line begins with `Deep reviewing` when deep mode is on. Press Tab on any option in **Repeat** to switch deep mode for that run. Each option defaults to the initial run's setting.
 
-Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a reviewer fails, the report marks missing coverage. If merging fails, it shows the individual reviews. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If all reviewers fail the command exits with status 1.
+Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a second opinion or verification fails, the command warns on stderr and keeps the available Codex report. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If the initial Codex review fails, the command exits with status 1.
 
 **Usage:** `code-review [--deep] [--print] [full | base [BRANCH] | uncommitted | commit [SHA]]`
 
