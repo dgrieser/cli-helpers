@@ -3,7 +3,7 @@
 # Working agreements
 
 - Never run `git commit` or `git push` unless I explicitly say "push", "commit", "PR" or "MR". Report the work as uncommitted and do not offer to commit it.
-- Always run `code-review --print uncommitted` to review changes you made. Fix the findings and rerun the review until it reports no issues. Never start another review from a review worker.
+- Always run `code-review --print uncommitted` to review changes you made. Run it directly as a standalone command, without shell wrappers, redirections, pipes, or command chaining. Fix the findings and rerun the review until it reports no issues. Never start another review from a review worker.
 - Always respond in English, even when working on German repositories or with German labels.
 - Always use clickable Markdown links with full URLs for PRs, MRs, pipelines, CI runs and jobs, issues, work items, commits, and GitHub or GitLab repositories. For example, use [owner/repo#123](https://github.com/owner/repo/pull/123). Resolve URLs from the Git remote, `gh`, or `glab` before replying.
 
