@@ -19,13 +19,11 @@ Without a target, the review is chosen from the repository state:
   - on the default branch (as detected by git-default): the whole repository
   - on any other branch: the changes against the default branch
 
-In a terminal, the response is shown and a menu then offers to copy it, send
-a follow-up prompt, or choose a new review. When the current
-branch has an open PR/MR (looked up with gh or glab after the review), the menu
-also offers to draft inline comments or approve it. On the draft row, Tab
-toggles direct posting. Enter in that mode generates and posts suggestions
-without a preview. After drafting, the row hides until a new prompt or review.
-Approving the PR/MR still requires confirmation.
+In a terminal, for an open PR/MR, Tab on Draft cycles through Post directly
+and, when eligible, Approve.
+Enter on Post directly generates and posts suggestions without a preview.
+Approval requires confirmation. After drafting, the row hides until a new
+prompt or review.
 Otherwise, or with --print, only the response goes to stdout.
 
 Targets:
@@ -222,7 +220,10 @@ print_answer() {
 
 show_answer() {
     if [ -t 1 ] && command -v glow >/dev/null 2>&1; then
-        glow --style "${GLOW_STYLE:-auto}" "${answer_file}"
+        # Glow resolves links against the input file's directory. Render
+        # from stdin with the checkout as the base, keeping Copy untouched.
+        "${helpers}/review-agents" "${work_dir}" display < "${answer_file}" |
+            glow --style "${GLOW_STYLE:-auto}" -
     else
         print_answer
     fi
@@ -246,21 +247,21 @@ ask_repeat() {
 }
 
 ask_next() {
-    local -a cycles=() choices=("copy=Copy response" "followup=Prompt")
-    if [ -n "${pr_url}" ]; then
-        if [ "${comments_available}" -eq 1 ]; then
-            cycles+=(--cycle "comments|post-direct")
-            choices+=("comments=Draft ${pr_ref} comments (Tab to toggle)"
-                      "post-direct=Post directly to ${pr_ref} with suggestions (no preview)")
-        fi
+    local actions="comments|post-direct"
+    local -a cycles=() choices=("copy=Copy response")
+    if [ -n "${pr_url}" ] && [ "${comments_available}" -eq 1 ]; then
+        choices+=("comments=Draft ${pr_ref} comments"
+                  "post-direct=Post directly to ${pr_ref} with suggestions (no preview)")
         if [ -n "${reviewed_head}" ] && [ "${pr_approved}" -eq 0 ]; then
+            actions+="|approve"
             choices+=("approve=Approve ${pr_ref}")
         fi
+        cycles+=(--cycle "${actions}")
     fi
     if [ -n "${REVIEW_SESSION_PID:-}" ]; then
-        choices+=("recheck=Check again in this session")
+        choices+=("recheck=Check again")
     fi
-    choices+=("review=Repeat" "quit=Quit")
+    choices+=("review=Repeat" "followup=Prompt" "quit=Quit")
     prompt-select --prompt "Next:" --no-abort-message "${cycles[@]}" "${choices[@]}" </dev/tty
 }
 

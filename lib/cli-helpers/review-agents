@@ -6,11 +6,13 @@ from contextlib import contextmanager, ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+from urllib.parse import urljoin
 
 from review_comments import PullRequest
 
@@ -393,10 +395,29 @@ def serve(work):
             print(status, flush=True)
 
 
+def display_markdown(text):
+    """Make relative Markdown links point into the checkout for Glow."""
+    base = Path.cwd().as_uri().rstrip("/") + "/"
+
+    def resolve(match):
+        target = match["target"]
+        if not target or target.startswith(("/", "#")):
+            return match[0]
+        return match["prefix"] + urljoin(base, target)
+
+    # Leave code samples alone, including inline Markdown examples. Use a
+    # file URI so a checkout name containing spaces stays one link target.
+    return re.sub(r"(?P<ticks>`+|~{3,}).*?(?P=ticks)|"
+                  r"(?P<prefix>\]\(<?)(?P<target>[^\s)>]+)", resolve, text, flags=re.S)
+
+
 def main():
     work = Path(sys.argv[1]).resolve()
     role = sys.argv[2]
     os.chdir(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).rstrip("\n"))
+    if role == "display":
+        sys.stdout.write(display_markdown(sys.stdin.read()))
+        return 0
     if role == "serve":
         return serve(work)
     if role == "review":

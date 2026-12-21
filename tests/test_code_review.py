@@ -356,7 +356,7 @@ def test_draft_menu_and_approval(repo, request, deep):
     assert "Posted 1." in result.stdout, result.stdout
     last_menu = (repo / "menus").read_text().splitlines()[-1]
     assert "comments=" not in last_menu and "post-direct=" not in last_menu
-    assert "approve=" in last_menu
+    assert "approve=" not in last_menu
     assert suggestion()["prose"] in result.stdout and suggestion()["replacement"] not in result.stdout
     assert "Already raised" in (repo / "draft.prompt").read_text()
     assert "Claude finding" in (repo / "draft.prompt").read_text()
@@ -464,7 +464,7 @@ def test_comments_hidden_after_back_until_prompt_or_repeat(repo):
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout
     menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
-    for key in ("comments=", "post-direct=", "--cycle comments|post-direct"):
+    for key in ("comments=", "post-direct=", "approve=", "--cycle comments|post-direct|approve"):
         assert [key in line for line in menus] == [True, False, True, False, True]
     assert not (repo / "posted").exists()
 
@@ -484,9 +484,16 @@ def test_tab_to_post_directly(repo, case):
 
     with pexpect.spawn(str(ROOT / "code-review"), ["full"], encoding="utf-8", timeout=8,
                        dimensions=(30, 120), env=dict(os.environ, TERM="xterm-256color")) as child:
+        child.expect_exact("Copy response")
         child.expect_exact("Draft MR !1 comments")
-        child.send("jj\t")
+        child.expect_exact("Check again")
+        child.expect_exact("Repeat")
+        child.expect_exact("Prompt")
+        child.expect_exact("Quit")
+        child.send("j\t")
         child.expect_exact("Post directly to MR !1 with suggestions (no preview)")
+        child.send("\t")
+        child.expect_exact("Approve MR !1")
         child.send("\t")
         child.expect_exact("Draft MR !1 comments")
         assert not (repo / "draft.args").exists()
@@ -495,7 +502,7 @@ def test_tab_to_post_directly(repo, case):
                             "changed": "Posting stopped."}[case])
         assert "Review draft comments:" not in child.before
         child.expect_exact("Quit")
-        assert "Draft MR" not in child.before and "Post directly" not in child.before
+        assert all(label not in child.before for label in ("Draft MR", "Post directly", "Approve MR"))
         child.send("q")
         child.expect(pexpect.EOF)
     calls = (repo / "calls").read_text().splitlines()
@@ -523,9 +530,10 @@ head -1 choices;"""))
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0 and "Updated report" in result.stdout, result.stdout
     menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
-    assert all("recheck=Check again in this session" in line for line in menus)
+    assert all(line.endswith("recheck=Check again review=Repeat followup=Prompt quit=Quit") for line in menus)
     assert "comments=" not in menus[-3] and "comments=" in menus[-2]
-    assert "approve=" in menus[-3] and "approve=" not in menus[-2]
+    assert "approve=" in menus[-4] and "approve=" not in menus[-2]
+    assert "--cycle comments|post-direct " in menus[-2]
     args = json.loads((repo / "codex.args").read_text())
     assert args[0] == "review-deep"
     for name in ("followup", "recheck", "reverify"):
@@ -552,3 +560,14 @@ def test_check_again_uses_clean_branch_and_survives_failed_repeat(repo):
     assert "against main from merge base" in (repo / "recheck.prompt").read_text()
     assert "claude-opus-5-5" in (repo / "claude-recheck.args").read_text()
     assert "approve=" in (repo / "menus").read_text().splitlines()[-1]
+
+
+def test_display_resolves_file_links_from_repository_root(repo):
+    sub = repo / "sub"
+    sub.mkdir()
+    link = "[pick/input.go:86–88](pick/input.go#L86-L88)"
+    remote = "[external](https://example.org/doc#L1)"
+    original = f"{link}\n\n{remote}\n\n`{link}`"
+    rendered = subprocess.check_output([LIB / "review-agents", repo, "display"], cwd=sub,
+                                       input=original, text=True)
+    assert rendered == original.replace("(pick/", f"({repo.as_uri()}/pick/", 1)
