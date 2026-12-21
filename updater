@@ -3214,7 +3214,7 @@ software-430-codex@dev@agents() {
     tool_ready codex || return $(( $? == 1 ? 0 : 1 ))
     completion_update codex codex completion bash || return 1
     needs packages /usr/lib/python3/dist-packages/tomlkit || return $(( $? == 3 ? 0 : 1 ))
-    # Link hooks, the review profile and skills. Merge the files
+    # Link AGENTS.md, hooks, review profiles and skills. Merge the files
     # Codex writes to so trusted projects and TUI approvals stay local.
     config_link codex "${CURRENT_USER_HOME}/.codex" config.toml rules/default.rules || return 1
     codex_caveman_update

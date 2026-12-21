@@ -70,7 +70,9 @@ AGENT_SESSION_TIMER := agent-session-index.timer
 
 REPO_DIR := $(CURDIR)
 
-.PHONY: list check-dirs setup-dirs update install install-links extension-zip install-gnome-extension install-completions install-completions-links install-desktop install-desktop-links install-agent-session-timer uninstall-agent-session-timer bind-shortcuts gnome-settings set-default-browser default-browser-hint install-pth uninstall list-install
+INSTALL_PARTS := install-gnome-extension install-completions install-completions-links \
+	install-desktop install-desktop-links install-agent-session-timer install-pth
+.PHONY: list check-dirs setup-dirs update install install-links extension-zip $(INSTALL_PARTS) uninstall-agent-session-timer bind-shortcuts gnome-settings set-default-browser default-browser-hint uninstall list-install
 
 list:
 	@printf 'Available targets:\n'
@@ -79,6 +81,7 @@ list:
 	@printf '  sudo make setup-dirs          Create the install folders as root:$(INSTALL_GROUP), group-writable (once)\n'
 	@printf '  make extension-zip            Package the GNOME extension\n'
 	@printf '  make update                   Run updater (pass options with UPDATE_ARGS="...")\n'
+	@printf '  make agent-instructions       Regenerate CLAUDE.md and AGENTS.md from the shared template\n'
 	@printf '  make install-gnome-extension  Install the packaged GNOME extension (skipped without GNOME)\n'
 	@printf '  sudo make install-completions Install bash completion for all commands\n'
 	@printf '  sudo make install-desktop     Install desktop entries (URL handlers, launcher-terminal)\n'
@@ -121,7 +124,18 @@ setup-dirs:
 update:
 	./updater $(UPDATE_ARGS)
 
-install: check-dirs
+# Keep the rendered files in Git so existing home-directory links work on checkout.
+.PHONY: agent-instructions
+agent-instructions: $(SHAREDDIR)/agent-instructions.md.in
+	sed 's/@AGENT@/Claude Code/g' "$<" > "$(SHAREDDIR)/claude/CLAUDE.md"
+	sed 's/@AGENT@/Codex/g' "$<" > "$(SHAREDDIR)/codex/AGENTS.md"
+
+# Standalone installs regenerate too. Recursive installs already did this in the parent.
+ifeq ($(MAKELEVEL),0)
+$(INSTALL_PARTS): agent-instructions
+endif
+
+install: check-dirs agent-instructions
 	for dir in "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PYTHONDIR)"; do \
 		[ -d "$$dir" ] || mkdir -p "$$dir"; \
 	done
@@ -168,7 +182,7 @@ install: check-dirs
 	fi
 	$(MAKE) --no-print-directory default-browser-hint
 
-install-links: check-dirs
+install-links: check-dirs agent-instructions
 	for dir in "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PYTHONDIR)"; do \
 		[ -d "$$dir" ] || mkdir -p "$$dir"; \
 	done

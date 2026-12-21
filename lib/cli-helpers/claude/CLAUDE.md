@@ -1,75 +1,54 @@
+<!-- Generated from lib/cli-helpers/agent-instructions.md.in by make agent-instructions. -->
+
 # Working agreements
 
-- Never run `git commit` or `git push` unless I explicitly ask for it. Finish the work, report it as uncommitted, do not offer the commit as a next step.
-- Always run the `code-review` command to review the changes you made. Fix the findings and re-run code-review until it stops reporting issues.
-```
-usage: code-review [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
+- Never run `git commit` or `git push` unless I explicitly ask for it. Report the work as uncommitted and do not offer to commit it.
+- Always run `code-review --print uncommitted` to review changes you made. Fix the findings and rerun the review until it reports no issues. Never start another review from a review worker.
+- Always respond in English, even when working on German repositories or with German labels.
+- Always use clickable Markdown links with full URLs for PRs, MRs, pipelines, CI runs and jobs, issues, commits, and GitHub or GitLab repositories. For example, use [owner/repo#123](https://github.com/owner/repo/pull/123). Resolve URLs from the Git remote, `gh`, or `glab` before replying.
 
-Codex and Claude review in parallel. Codex verifies Claude's findings. Never start another review from a review worker.
+## Code review
 
-Without a target, the review is chosen from the repository state:
-  - uncommitted changes (staged, unstaged, untracked): those changes
-  - on the default branch (as detected by git-default): the whole repository
-  - on any other branch: the changes against the default branch
+`code-review` runs Codex and Claude in parallel. Codex verifies Claude's findings. Use `--print` to get the response on stdout without the interactive menu.
 
-The response goes to stdout.
-
-Targets:
-    full                Review the whole repository
-    base [BRANCH]       Review changes against BRANCH (default: the default branch; "default" also stands for it)
-    uncommitted         Review staged, unstaged, and untracked changes
-    commit [SHA]        Review commit SHA, any commit ref (default: HEAD)
-
-Options:
-    --deep              Use the deep review models
-    -p, --print         Print only the response, even in an interactive terminal
-    -h, --help          Display this help
-
-    --bash-completion   Print completion candidates and exit
+```text
+code-review [--deep] [--print] [full | base [BRANCH] | uncommitted | commit [SHA]]
 ```
 
-- Always respond in english, even when working on german repos, or repos with german labels.
-- Always write references to PRs, MRs, pipelines/CI runs/jobs, issues, commits, and GitHub/GitLab repos as clickable Markdown links to their full URL, e.g. [owner/repo#123](https://github.com/owner/repo/pull/123), never as a bare number, SHA, or `owner/repo` name. Resolve the URL from the git remote, `gh`, or `glab` when you do not have it yet.
+- `uncommitted` covers staged, unstaged, and untracked changes.
+- `base [BRANCH]` compares against the given branch. Omitting the branch or passing `default` selects the default branch.
+- `commit [SHA]` reviews a single commit, defaulting to `HEAD`.
+- `full` reviews the whole repository.
+- `--deep` uses the deep review models.
+
+Without a target, the command reviews uncommitted changes first. With a clean tree, it reviews the whole repository on the default branch and compares against the default branch elsewhere.
 
 # Remote hosts (sshush)
 
-Hosts that need my login (password, second factor) are reached through a connection I grant: `sshush` (`~/workspace/dgrieser/sshush`, github.com/dgrieser/sshush). Its service `sshush.service` holds the connections. `sshush --help` has the details.
+Use [sshush](https://github.com/dgrieser/sshush) (`~/workspace/dgrieser/sshush`) for hosts that need my password or second factor. I grant the login and `sshush.service` holds the connection. See `sshush --help` for details.
 
-- Get a ticket: `sshush ask DESTINATION [-- SSH OPTIONS]`. It prints the ticket of an open connection at once; otherwise it waits (300 seconds, `--wait`) until I granted it with `sshush grant` in a terminal of mine. Not granted in time: tell me and ask again later, the ask stays. Never try to log in yourself, and never run `grant`: it is mine. `sshush status` lists asks and connections.
-- Run commands: `sshush open TICKET COMMAND`. By default the command runs in a tmux session on the host (screen without tmux, directly without both): it goes on when the connection is lost, stdout and stderr come together, stdin is not passed on. For stdin or separate streams (`sh -s < script`, pipes): `sshush open --direct TICKET COMMAND`.
-- Exit status 255 means no connection, not a failed command. The service opens a lost connection again under the same ticket; `open` waits 60 seconds for that (`--wait`), `ask` waits longer. When `status` says `needs your login`, tell me: I have to run `grant`.
-- A result that did not arrive (255 in the middle of a command) stays on the host in `~/.cache/sshush/<id>` (`output`, `status`; the path is printed on stderr when the command starts). Read it from there before you run the command again.
-- Other tools (`scp`, `rsync -e`, scripts that call `ssh`): `-o ControlPath="$(sshush path TICKET)"`.
-- Do not `close` a connection unless I ask for it.
+- Run `sshush ask DESTINATION [-- SSH OPTIONS]` to get a ticket. It returns an open connection's ticket immediately or waits for me to run `sshush grant` in my terminal. The default wait is 300 seconds, adjustable with `--wait`. If it times out, tell me and ask again later. The request stays open. Never log in yourself or run `grant`.
+- Run commands with `sshush open TICKET COMMAND`. The remote command runs in tmux, falling back to screen or direct execution. A session survives a lost connection, combines stdout and stderr, and receives no stdin. Use `sshush open --direct TICKET COMMAND` for stdin or separate streams, including pipes and `sh -s < script`.
+- Exit status 255 means the connection is unavailable. The service reconnects under the same ticket. `open` waits 60 seconds by default (`--wait`), and `ask` waits longer. Check requests and connections with `sshush status`. If it says `needs your login`, tell me to run `grant`.
+- If the connection drops mid-command, read `output` and `status` from `~/.cache/sshush/<id>` on the host before retrying. The path is printed on stderr when the command starts.
+- For `scp`, `rsync -e`, or scripts that call `ssh`, pass `-o ControlPath="$(sshush path TICKET)"` to SSH.
+- Never `close` a connection unless I ask.
 
 # Git worktrees
 
-I manage worktrees with `git-worktree` from my dev-helpers repo (`~/workspace/dgrieser/dev-helpers`, installed to `/usr/local/bin`). Use it instead of raw `git worktree add`/`remove` so worktrees land where I expect them.
+Use `git-worktree` from `~/workspace/dgrieser/dev-helpers` (installed in `/usr/local/bin`) instead of raw `git worktree add` or `remove`. It mirrors paths under `$WORKSPACE` (`~/workspace`) in `$WORKSPACE_WORKTREE/<relative path>/<branch>` (`~/workspace.worktree` by default). For repositories elsewhere in `$HOME`, it uses `$WORKSPACE_WORKTREE/home.dir/<path under $HOME>/<branch>`.
 
-- Layout: main trees live under `$WORKSPACE` (`~/workspace`). Worktrees mirror that path under `$WORKSPACE_WORKTREE` (`~/workspace.worktree`): `$WORKSPACE_WORKTREE/<path under $WORKSPACE>/<branch>`. A repo elsewhere in `$HOME` goes to `$WORKSPACE_WORKTREE/home.dir/<path under $HOME>/<branch>`.
-- Commands (run from any worktree of the repo, or pass `-w <dir>`):
-  - `git-worktree add -b <branch> [-c]` — adds the worktree and prints its path. Refuses a branch already checked out elsewhere.
-  - `git-worktree list` — every worktree of the repo, main tree first; marks `(prunable)` and `(unregistered)`.
-  - `git-worktree go -b <branch>` — prints the path of an existing worktree.
-  - `git-worktree delete -b <branch>` — removes the worktree and prints the main tree path. Without `-b` it removes the linked worktree it runs in.
-  - `git-worktree move-to-main` — moves uncommitted changes (staged, unstaged, untracked) from the current linked worktree to the main tree. The main tree must be clean.
-- Without `-b`, or without a command, it opens interactive pickers/prompts (`prompt-select`, `prompt-complete`, `fzf`). Those need a TTY, so always pass the command and `-b` when running it yourself.
-- A branch that does not exist yet triggers a "Create it?" prompt. To create it without any question, pass `-c`/`--create`: it branches from `-B <base>`, else from the default remote branch, and fetches the base first unless `--no-fetch` is given:
-  ```bash
-  git-worktree add -b <branch> -c [-B origin/<base>] [--no-fetch]
-  ```
-- The tool only prints a path; it cannot change the shell's directory. A shell wrapper changes into it, e.g. `gw() { local d; d="$(git-worktree "$@")" && [ -d "$d" ] && cd "$d"; }`. When you work in a worktree, `cd` into the printed path or use absolute paths.
-- `git-mr`/`git-pr` merging from a linked worktree removes that worktree after the run (unless it has uncommitted changes) and checks out the target branch in the main tree. The shell hook in `shell/dev-helpers.bash` moves shells left in a removed worktree back to the main tree at the next prompt.
-- Never delete a worktree with uncommitted changes without asking me.
+Run these commands from any worktree of the repository or pass `-w <dir>`. Always specify the command and, for branch operations, `-b <branch>` to avoid interactive pickers that require a TTY.
 
-# Attribuition
+- `git-worktree add -b <branch>` adds a worktree and prints its path. It refuses a branch already checked out elsewhere.
+- `git-worktree add -b <branch> -c [-B origin/<base>] [--no-fetch]` creates a missing branch without prompting. `-c` (`--create`) uses the specified base or the default remote branch and fetches the base first unless given `--no-fetch`.
+- `git-worktree list` shows all worktrees, main tree first, and marks prunable and unregistered entries.
+- `git-worktree go -b <branch>` prints an existing worktree's path. Change into the printed directory or use absolute paths. The tool cannot change the calling shell's directory.
+- `git-worktree delete -b <branch>` removes the worktree and prints the main tree path. Omitting `-b` removes the current linked worktree. Never delete a worktree with uncommitted changes without asking me.
+- `git-worktree move-to-main` moves staged, unstaged, and untracked changes from the current linked worktree to the main tree. The main tree must be clean.
 
-NEVER attribute Claude Code, nor the model used in:
-- PR/MRs
-- Issues/Workitems
-- Commit messages
+After a merge from a linked worktree, `git-mr` or `git-pr` removes that worktree unless it has uncommitted changes and checks out the target branch in the main tree. The hook in `shell/dev-helpers.bash` moves shells left in a removed worktree back to the main tree at the next prompt.
 
-## Examples:
+# Attribution
 
-- NEVER add `🤖 Generated with [Claude Code](https://claude.com/claude-code)`
-- NEVER add `Co-Authored-By: default avatarClaude Opus 5.5 <noreply@anthropic.com>`
+Never credit Claude Code or the model used in PRs, MRs, issues, work items, or commit messages. Omit generated-by notices and AI `Co-Authored-By` trailers.
