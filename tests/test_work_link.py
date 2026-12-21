@@ -1,6 +1,7 @@
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.machinery
 import importlib.util
+import json
 from io import StringIO
 from pathlib import Path
 import sys
@@ -342,7 +343,7 @@ class ConnectionPolicyTest(unittest.TestCase):
 
     def test_manual_wifi_keeps_vpn_policy_until_disconnect_then_resumes_fallbacks(self):
         self.keeper.background = True
-        self.network.automatic_wifi.return_value = False
+        self.network.gnome_wifi.return_value = True
         self.network.snapshot.return_value = work_link.Snapshot(
             uplink="/guest", wifi="Guest", wifi_path="/guest", wifi_uuid="guest")
         self.network.better_wifi.return_value = ("home", "wlan0", "Home")
@@ -358,7 +359,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.assertTrue(self.step())
         self.network.better_wifi.assert_not_called()
         self.network.wifi_up.assert_not_called()
-        self.network.automatic_wifi.assert_called_once_with("guest")
+        self.network.gnome_wifi.assert_called_once_with("guest")
         down = work_link.Snapshot(choices=(("home", "wlan0", "Home"),))
         home = work_link.Snapshot(uplink="/home", wifi="Home", wifi_path="/home", wifi_uuid="home")
         self.network.snapshot.side_effect = [down, down, home]
@@ -369,7 +370,7 @@ class ConnectionPolicyTest(unittest.TestCase):
     def test_autoconnect_gets_upgrades_but_manual_reactivation_of_same_profile_does_not(self):
         self.keeper.background = True
         self.network.probe.return_value = True
-        self.network.automatic_wifi.side_effect = [True, False]
+        self.network.gnome_wifi.side_effect = [False, True]
         for path in ("/auto", "/manual"):
             self.network.snapshot.return_value = work_link.Snapshot(
                 uplink=path, wifi="Guest", wifi_path=path, wifi_uuid="guest")
@@ -563,6 +564,47 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(errors, [])
             self.network.probe.assert_called_once()
 
+    def test_plain_reconnect_resumes_upgrades_even_after_manual_selection(self):
+        self.network.gnome_wifi.return_value = False
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/old", wifi="Guest", wifi_path="/old", wifi_uuid="guest")
+        self.assertEqual(self.cli("connect", "--wifi", "Guest")[0], 0)
+        self.assertTrue(self.keeper.manual_wifi)
+
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/new", wifi="Guest", wifi_path="/new", wifi_uuid="guest")
+        self.assertEqual(self.cli("reconnect")[0], 0)
+        self.assertFalse(self.keeper.manual_wifi)
+        self.network.better_wifi.assert_not_called()
+        self.network.better_wifi.return_value = ("home", "wlan0", "Home")
+        with self.budget.lock():
+            self.assertTrue(self.keeper.step())
+        self.network.wifi_up.assert_called_with("home", "wlan0")
+
+    def test_explicit_wifi_survives_watcher_restart_only_for_the_same_activation(self):
+        self.network.gnome_wifi.return_value = False
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/old", wifi="Guest", wifi_path="/old", wifi_uuid="guest")
+        self.assertEqual(self.cli("connect", "--wifi", "Guest")[0], 0)
+        watcher = work_link.Keeper(self.config, self.network, self.budget, Mock(), background=True)
+        with self.budget.lock():
+            self.assertTrue(watcher.step())
+            self.assertTrue(watcher.manual_wifi)
+            self.network.snapshot.return_value = work_link.Snapshot(
+                uplink="/new", wifi="Guest", wifi_path="/new", wifi_uuid="guest")
+            self.assertTrue(watcher.step())
+            self.assertFalse(watcher.manual_wifi)
+        self.network.better_wifi.assert_called_once()
+
+    def test_reconnect_respects_a_different_manual_wifi_during_reactivation(self):
+        self.network.uplink_up.return_value = False
+        self.network.gnome_wifi.return_value = True
+        self.network.snapshot.return_value = work_link.Snapshot(
+            uplink="/other", wifi="Other", wifi_path="/other", wifi_uuid="other")
+        self.assertEqual(self.cli("reconnect")[0], 0)
+        self.assertTrue(self.keeper.manual_wifi)
+        self.network.gnome_wifi.assert_called_once_with("other")
+
     def test_requested_wifi_is_pinned_and_prompt_runs_only_in_client(self):
         self.network.snapshot.return_value = work_link.Snapshot(
             uplink="/new", wifi="Other", wifi_path="/new", wifi_uuid="new")
@@ -698,16 +740,44 @@ class NetworkAdapterTest(StandaloneTest):
                     network.wait_loop.quit.reset_mock()
         self.assertEqual(bus.signal_unsubscribe.call_count, 2)
 
-    def test_wifi_requires_positive_evidence_of_automatic_activation(self):
+    def test_only_gnome_wifi_activations_are_manual(self):
+        with (patch.object(work_link.subprocess, "run") as run,
+              patch.object(Path, "readlink") as exe, patch.object(Path, "read_text") as stat):
+            stat.return_value = "123 (GNOME Settings) " + "0 " * 19 + "1"
+            for op, program, manual in (("connection-activate", "gnome-shell", True),
+                                        ("connection-activate", "gnome-shell (deleted)", True),
+                                        ("connection-add-activate", "gnome-control-center", True),
+                                        ("connection-activate", "nmcli", False)):
+                with self.subTest(program=program):
+                    msg = f'audit: op="{op}" uuid="uuid" name="Home" pid=123 uid=1000 result="success"'
+                    run.return_value.stdout = json.dumps({"MESSAGE": msg, "TIMESTAMP_BOOTTIME": "42.0"})
+                    exe.return_value = Path("/usr/bin", program)
+                    self.assertEqual(work_link.Network.gnome_wifi("uuid"), manual)
+            exe.return_value = Path("/usr/bin/gnome-shell")
+            stat.return_value = "123 (gnome-shell) " + "0 " * 19 + "999999999"
+            self.assertFalse(work_link.Network.gnome_wifi("uuid"))  # PID reused after activation.
+
+    def test_closed_settings_can_be_identified_by_caller_journal(self):
+        msg = 'audit: op="connection-activate" uuid="uuid" name="Home" pid=123 uid=1000 result="success"'
+        activation = json.dumps({"MESSAGE": msg, "__REALTIME_TIMESTAMP": "500000000"})
+        settings = json.dumps({"_EXE": "/usr/bin/gnome-control-center"})
+        with (patch.object(work_link.subprocess, "run") as run, patch.object(Path, "readlink", side_effect=OSError)):
+            run.side_effect = [Mock(stdout=activation), Mock(stdout=settings), Mock(stdout=activation), Mock(stdout=b"")]
+            self.assertTrue(work_link.Network.gnome_wifi("uuid"))
+            args = run.call_args.args[0]
+            self.assertIn("_PID=123", args)
+            self.assertIn("_UID=1000", args)
+            self.assertIn("--until=@500.000000", args)
+            self.assertFalse(work_link.Network.gnome_wifi("uuid"))
+
+    def test_autoconnect_and_unknown_callers_allow_switching(self):
         with patch.object(work_link.subprocess, "run") as run:
-            for record, automatic in ((b"policy: auto-activating connection 'Home' (uuid)", True),
-                                      (b'audit: op="connection-activate" uuid="uuid" result="success"', False),
-                                      (b'audit: op="connection-add-activate" uuid="uuid" result="success"', False),
-                                      (b"", False)):
-                run.return_value = work_link.subprocess.CompletedProcess([], 0, stdout=record)
-                self.assertEqual(work_link.Network.automatic_wifi("uuid"), automatic)
+            for record in ("policy: auto-activating connection 'Home' (uuid)",
+                           'audit: op="connection-activate" uuid="uuid" result="success"'):
+                run.return_value.stdout = json.dumps({"MESSAGE": record})
+                self.assertFalse(work_link.Network.gnome_wifi("uuid"))
             run.side_effect = FileNotFoundError
-            self.assertFalse(work_link.Network.automatic_wifi("uuid"))
+            self.assertFalse(work_link.Network.gnome_wifi("uuid"))
 
     def test_receive_counter_uses_only_the_matching_tunnel(self):
         client, vpn, wifi, other, tunnel = Mock(), Mock(), Mock(), Mock(), Mock()

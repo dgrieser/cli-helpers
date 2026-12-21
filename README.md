@@ -2578,7 +2578,7 @@ Store the OpenVPN profile through `keyring-cli nm-store "Work VPN"`. For Slack, 
 
 ### `work-link`
 
-Keeps internal HTTPS services reachable through NetworkManager. When you select Wi-Fi in GNOME Shell, GNOME Settings or with `--wifi`, the watcher keeps that connection until it disconnects and continues managing the VPN. Plain `work-link reconnect` reactivates the uplink and resumes automatic switching, even after a manual selection.
+Keeps internal HTTPS services reachable through NetworkManager. When you select Wi-Fi in GNOME Shell, GNOME Settings or with `--wifi`, the watcher keeps that connection until it disconnects and continues managing the VPN. The watcher records the manual choice in `~/.local/state/work-link/manual-wifi` so it survives a watcher restart only for that activation. Plain `work-link reconnect` reactivates the uplink and resumes automatic switching, even after a manual selection.
 
 The watcher checks the caller in NetworkManager's journal for each new external Wi-Fi activation. It identifies GNOME by the running process or, if that process has exited, by its journal entries in the five minutes before activation. Other callers, including `nmcli`, and unidentified activations allow automatic switching. When Wi-Fi disconnects, it tries available preferred profiles in order. It respects the radio switch and lets GNOME handle captive portal login.
 
