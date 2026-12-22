@@ -75,6 +75,8 @@ Options:
 Keys of select:
   enter                 Copy the entry
   alt-enter             Print the entry
+  ctrl-e                Edit a copy in Vim. Save and quit to add it at the bottom,
+                        or quit without saving to return to the picker
   ctrl-d                Remove the entry
   ctrl-z                Bring back the entry removed last (while the picker runs)
   ctrl-o                Run a plugin on the entry (see Plugins)
@@ -697,6 +699,35 @@ pause() {
     echo
 }
 
+# Edit a private copy. Vim exits successfully on :q! too, so compare the saved
+# text with the original hash before recording it, even if the entry is gone.
+fzf_edit() {
+    local hash="${1}"
+    local dir
+    local runtime
+    local new_hash
+
+    cli_helpers_clip_history_has "${hash}" || return 0
+    cli_helpers_require_command vim || { pause; return 0; }
+    dir="$(history_dir)" || exit 1
+    runtime="$(cli_helpers_clip_runtime_dir)" || fail "Cannot create the runtime folder"
+    STAGE_FILE="$(mktemp "${runtime}/edit.XXXXXX")" || fail "Cannot stage the entry"
+    trap 'rm -f "${STAGE_FILE}"' EXIT
+    cat "${dir}/${hash}" > "${STAGE_FILE}" || fail "Cannot read the entry"
+
+    # Keep clipboard text out of plugins, swap files and viminfo. Preserve a
+    # missing final newline, common for text copied from a selection.
+    vim -Nu NONE -n -i NONE --cmd 'set nomodeline nowritebackup nofixendofline' -- "${STAGE_FILE}" || return 0
+    new_hash="$(cli_helpers_clip_hash "${STAGE_FILE}")" || fail "Cannot hash the edited text"
+    [ "${new_hash}" != "${hash}" ] || return 0
+    cli_helpers_clip_history_add "${STAGE_FILE}" || fail "Cannot save the edited entry"
+    # Only move the cursor if the history accepted the edit. The picker's
+    # private folder also holds deleted entries, named TIMESTAMP-HASH.
+    if [ -n "${CLIP_HISTORY_UNDO}" ] && [ "${CLIP_HISTORY:-1}" != 0 ] && cli_helpers_clip_history_has "${new_hash}"; then
+        touch "${CLIP_HISTORY_UNDO}/edited"
+    fi
+}
+
 # fzf_plugin HASH TYPE: lets the user pick a plugin for the entry (ctrl-o in the
 # picker, with the terminal handed over by fzf) and does what it asks for: the
 # plugin, run by clip-plugins, only writes the new text and says what to do with
@@ -834,6 +865,7 @@ select_entry() {
     local look
     local reveal
     local reload
+    local after_edit=""
 
     cli_helpers_require_command fzf && cli_helpers_require_command fzf-with-header cli-helpers || exit 1
     [ -n "$(cli_helpers_clip_history_list | head -n 1)" ] || fail "The clipboard history is empty"
@@ -855,6 +887,11 @@ select_entry() {
     # new one is complete
     reload=reload
     fzf_supports --bind 'ctrl-z:reload-sync(true)' && reload=reload-sync
+    # The edited text may no longer match the query. Show and select the new
+    # entry on save, leaving the query and cursor alone on cancel.
+    if fzf_supports --bind 'ctrl-e:transform(true)'; then
+        after_edit='+transform(rm "$CLIP_HISTORY_UNDO/edited" 2>/dev/null && echo clear-query+first)'
+    fi
     # a secret shows in the preview only while this file names its hash:
     # ctrl-s writes it, and empties it again on the same entry
     CLIP_HISTORY_REVEAL="$(cli_helpers_clip_runtime_dir)/reveal.$$" || fail "Cannot create the runtime folder"
@@ -875,7 +912,7 @@ select_entry() {
         --command "${quoted} --fzf-list" \
         --key-command "${script} --fzf-key ${print}" \
         --reload-keys ctrl-d \
-        --key-descriptions "enter:copy,alt-enter:print,ctrl-d:delete,ctrl-z:undo delete,ctrl-o:plugins,ctrl-s:show secret,esc:exit" \
+        --key-descriptions "enter:copy,alt-enter:print,ctrl-e:edit,ctrl-d:delete,ctrl-z:undo delete,ctrl-o:plugins,ctrl-s:show secret,esc:exit" \
         --delimiter $'\t|\u00a0' \
         --columns '3..' \
         --filter-columns '3..' \
@@ -889,6 +926,7 @@ select_entry() {
         --color 'header:8:italic' \
         --preview "${quoted} --fzf-preview {1} {2}" \
         --preview-window 'right,60%,wrap' \
+        --bind "ctrl-e:execute(${quoted} --fzf-edit {1} >/dev/tty)${after_edit}+${reload}(${quoted} --fzf-list)" \
         --bind "ctrl-z:execute-silent(${quoted} --fzf-undo)+${reload}(${quoted} --fzf-list)" \
         --bind "ctrl-o:execute(${quoted} --fzf-plugin {1} {2})+${reload}(${quoted} --fzf-list)" \
         --bind "ctrl-s:execute-silent([ \"\$(cat ${reveal} 2>/dev/null)\" = {1} ] && : > ${reveal} || echo {1} > ${reveal})+refresh-preview" \
@@ -1074,10 +1112,7 @@ while [ "${#}" -gt 0 ]; do
             format="raw"
             ;;
         # the parts of select that fzf calls back
-        --fzf-list)
-            command="${1}"
-            ;;
-        --fzf-undo)
+        --fzf-list|--fzf-undo|--fzf-edit)
             command="${1}"
             ;;
         --fzf-plugin)
@@ -1170,6 +1205,9 @@ case "${command}" in
         ;;
     --fzf-undo)
         undo_delete
+        ;;
+    --fzf-edit)
+        fzf_edit "${arguments[0]}"
         ;;
     --fzf-plugin)
         fzf_plugin "${arguments[@]}"
