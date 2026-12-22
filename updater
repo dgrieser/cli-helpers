@@ -2969,11 +2969,14 @@ software-340-glab@dev() {
 }
 # docker_config_update CONFIG FILTER [JQ_ARG...]: rewrites the Docker config
 # CONFIG of the user with the jq FILTER; read in full before writing, as tee
-# truncates the file it reads from, and tee keeps the mode of the file
+# truncates the file it reads from, and tee keeps the mode of the file. jq does not
+# run as the user: the login shell of SUDO_USER (sudo -i) expands $NAME in its
+# arguments, the variables of a filter among them
 docker_config_update() {
     local config="${1}" filter="${2}" content
     shift 2
-    content="$(${SUDO_USER} jq "${filter}" "${config}" "$@")" || return 1
+    content="$(${SUDO_USER} cat "${config}")" || return 1
+    content="$(jq "${filter}" "$@" <<< "${content}")" || return 1
     printf '%s\n' "${content}" | ${SUDO_USER} tee "${config}" > /dev/null
 }
 # glab as the Docker credential helper of the registries of the GitLab hosts it is
@@ -3075,7 +3078,8 @@ software-341-glab-docker@dev() {
     # only the helpers that are glab, a helper of another tool stays
     # shellcheck disable=SC2016
     local filter='.credHelpers // {} | to_entries | map(select(.value == "glab" and (.key | IN($ARGS.positional[])))) | map(.key)'
-    mapfile -t list < <(${SUDO_USER} jq -r "${filter} | .[]" "${config}" --args "${removed[@]}")
+    # jq reads it from cat, see docker_config_update
+    mapfile -t list < <(${SUDO_USER} cat "${config}" | jq -r "${filter} | .[]" --args "${removed[@]}")
     if [ "${#list[@]}" -gt 0 ]; then
         verbose "${SUDO_USER:+${SUDO_USER} }jq: remove the credential helpers of ${list[*]} from ${config}"
         # shellcheck disable=SC2016

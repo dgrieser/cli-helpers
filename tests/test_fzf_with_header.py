@@ -21,12 +21,12 @@ pytestmark = pytest.mark.skipif(
 def picker(tmp_path):
     children = []
 
-    def start(*args, defaults=""):
+    def start(*args, defaults="", **env):
         result = tmp_path / "output"
         command = 'printf "NAME\\nfirst\\nsecond/path\\n" | "$@" > output'
         child = pexpect.spawn(
             "/bin/bash", ["-c", command, "bash", str(PICKER), *args],
-            env=dict(ENV, TMPDIR=str(tmp_path), FZF_DEFAULT_OPTS=defaults),
+            env=dict(ENV, TMPDIR=str(tmp_path), FZF_DEFAULT_OPTS=defaults, **env),
             cwd=str(tmp_path), encoding="utf-8", timeout=5, dimensions=(32, 132),
         )
         children.append(child)
@@ -179,6 +179,21 @@ def test_keyed_preview_hidden_until_requested(picker, tmp_path):
     child.expect_exact("viewing-first")
     finish(child, result, "\r")
     assert (tmp_path / "starts").read_text().splitlines() == ["second/path", "first"]
+
+
+def test_size_of_an_outer_picker_is_not_inherited(picker, tmp_path):
+    child, result = picker(
+        "--command", "echo \"[$FZF_PREVIEW_COLUMNS]\" > size; printf 'NAME\\nfirst\\n'",
+        "--preview-key-command", "case {1} in first) echo \"$FZF_PREVIEW_COLUMNS\" ;; esac", "--",
+        "--preview", "echo {1} >> starts; echo viewing-{1}", "--preview-window", "right,50%,hidden",
+        FZF_PREVIEW_COLUMNS="93",
+    )
+    child.send("\x10")
+    child.expect_exact("viewing-first")
+    finish(child, result, "\r")
+    # fzf names no width for the preview while it is hidden
+    assert (tmp_path / "size").read_text() == "[]\n"
+    assert (tmp_path / "starts").read_text() == "first\n"
 
 
 def test_follow_stays_scrolled_on_new_data_and_reload(picker, tmp_path):

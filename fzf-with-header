@@ -751,6 +751,12 @@ for ask_key in "${ask_keys[@]}"; do
     [ -z "${cmd}" ] && echo "ERROR: --pick requires --command" 1>&2 && usage
 done
 
+# A picker started from within another one, e.g. in a session that was opened with
+# it, inherits the size of that one. fzf leaves the size of a hidden preview out
+# of the environment of its commands, and the watcher runs outside of fzf, so
+# both would go by the inherited one.
+unset FZF_COLUMNS FZF_LINES FZF_PREVIEW_COLUMNS FZF_PREVIEW_LINES FZF_PREVIEW_TOP FZF_PREVIEW_LEFT
+
 # Old fzf builds vary in which options and bindings they accept. Probes run
 # without user defaults, perform a noninteractive match and have no side effects.
 fzf_supports() {

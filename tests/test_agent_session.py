@@ -471,6 +471,18 @@ def test_recent_lists_the_open_sessions_and_those_of_the_last_hours(tmp_path):
     assert listed(tmp_path, sessions, live) == ['new', 'review', 'open-review', 'old', 'open']
 
 
+def test_recent_hides_only_empty_sessions_older_than_an_hour(tmp_path):
+    empty = [session_meta('cli')]
+    reply = message('AgentMessage', content=[{'type': 'text', 'text': 'hello'}])
+    sessions = {'new': (empty, 0.5), 'hour': (empty, 1), 'older': (empty, 1.01),
+                'untitled': (empty + [reply], 2), 'open': (empty, 30)}
+    live = ('new', 'older', 'open')
+    with patch.object(time, 'time', return_value=int(time.time())):
+        assert listed(tmp_path, sessions, live, show='recent') == ['new', 'hour', 'untitled']
+        assert listed(tmp_path, sessions, live, show='open') == list(live)
+        assert listed(tmp_path, sessions, live, show='all') == list(sessions)
+
+
 def test_tab_walks_what_is_listed_and_the_age_window_is_the_one_of_all(tmp_path):
     def walk(folder):
         options = NAMESPACE['Options']()
@@ -602,7 +614,7 @@ def test_shared_session_preview_in_fzf(tmp_path):
                       '--preview-key-command', NAMESPACE['preview_key_command'](state),
                       '--preview-action', 'trigger(focus)', '--',
                       '--preview', 'echo "$FZF_PREVIEW_COLUMNS" {3} >> starts; echo showing-{3}',
-                      '--preview-window', 'right,60%,wrap,follow',
+                      '--preview-window', f"right,{NAMESPACE['PREVIEW_PERCENT']}%,wrap,follow",
                       '--bind', 'ctrl-r:reload-sync(cat rows)'],
         env=dict(os.environ, TERM='xterm-256color', TMPDIR=str(tmp_path),
                  FZF_DEFAULT_OPTS='', FZF_DEFAULT_OPTS_FILE=''),
@@ -666,6 +678,12 @@ def test_recent_lists_the_last_older_sessions_of_the_current_folder(tmp_path):
             path.write_text(''.join(json.dumps(record, separators=(',', ':')) + '\n'
                                     for record in claude_session(directory)))
             os.utime(path, (now - hours * 3600, now - hours * 3600))
+        # A named session without a message must not take one of the three slots.
+        if directory == '/work/here':
+            empty = folder / 'empty.jsonl'
+            empty.write_text('{"type":"metadata","cwd":"/work/here"}\n'
+                             '{"type":"ai-title","aiTitle":"Named but empty"}\n')
+            os.utime(empty, (now - 25 * 3600, now - 25 * 3600))
     cache = tmp_path / 'cache'
 
     def recent(**settings):
@@ -713,7 +731,7 @@ def test_recent_lists_the_last_older_sessions_of_the_current_folder(tmp_path):
             limited, still_open, NAMESPACE['Index']())] == [
                 'new', 'elsewhere', 'day', 'week', 'month', 'year']
         # all sessions are those of the age window, wherever they ran
-        assert recent(show='all', days=2) == ['new', 'elsewhere', 'day', 'elsewhere-old']
+        assert recent(show='all', days=2) == ['new', 'elsewhere', 'empty', 'day', 'elsewhere-old']
         # the sessions of the current folder stand out by their directory
         options = NAMESPACE['Options']()
         options.agents = ['claude']
@@ -775,6 +793,20 @@ def test_directory_is_the_name_of_its_git_repository(tmp_path):
     assert cwd(str(plain)) == NAMESPACE['shorten_path'](NAMESPACE['display_path'](str(plain)), 35)
 
 
+def test_shorten_uses_one_ellipsis_only_when_truncated():
+    shorten = NAMESPACE['shorten']
+    for ending in ('…', '...', '… ', '... ', '… ... '):
+        prefix = 'Disconnecting' + ending
+        assert shorten(prefix + 'Wi-Fi', len(prefix) + 1) == 'Disconnecting…'
+        assert shorten(prefix, len(prefix)) == prefix
+    assert shorten('abc...def', 5) == 'abc…'
+    assert shorten('abc…defgh', 7) == 'abc…de…'
+    assert shorten('東京abc', 4) == '東…'
+    assert shorten('東京', 4) == '東京'
+    assert shorten('abc', 1) == '…'
+    assert shorten('abc', 0) == ''
+
+
 def test_picker_shortens_a_long_title(tmp_path):
     long_title = 'a title that goes on and on, far beyond what the list has room for'
     row = {'agent': 'claude', 'id': 'one', 'cwd': '/work/here', 'mtime': time.time() - 120,
@@ -782,7 +814,7 @@ def test_picker_shortens_a_long_title(tmp_path):
     options = NAMESPACE['Options']()
     lines, _ = NAMESPACE['format_rows']([row], Live([]), options)
     title = NAMESPACE['shorten'](long_title, NAMESPACE['FZF_TITLE_MAX_WIDTH'])
-    assert len(title) == 36 and title.endswith('...')
+    assert len(title) == 36 and title.endswith('…')
     assert title in lines[1] and long_title not in lines[1]
     # the directory follows the title after two blanks
     assert lines[0].index('DIRECTORY') == lines[0].index('TITLE') + 36 + 2
@@ -799,6 +831,19 @@ def fitted(width, titles, **settings):
         setattr(options, name, value)
     lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
     return [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in lines]
+
+
+def test_age_shows_only_the_largest_unit():
+    now = time.time()
+    rows = [dict(agent='codex', id=str(age), cwd='/work', mtime=now - age,
+                 display_title='Example', prompt='Hello')
+            for age in (42, 119, 7199, 172799, 13 * 86400)]
+    options = NAMESPACE['Options']()
+    with patch.object(time, 'time', return_value=now):
+        for options.print in (True, False):
+            lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
+            ages = [NAMESPACE['ANSI_PATTERN'].sub('', line).split()[1] for line in lines[1:]]
+            assert ages == ['42s' if options.print else '1m', '1m', '1h', '1d', '1w']
 
 
 def test_waiting_keyboard_aligns_with_all_states_and_the_header():
@@ -825,18 +870,20 @@ def test_title_takes_the_room_the_list_has_left():
     # a narrow list: every row ends where the list does, the long title cut
     lines = fitted(60, titles)
     assert [len(line) for line in lines[1:]] == [60, 60]
-    assert '...  /work/folder-1' in lines[2] and 'short ' in lines[1]
+    assert '…  /work/folder-1' in lines[2] and 'short ' in lines[1]
     assert lines[0].index('DIRECTORY') == lines[1].index('/work/folder-0')
     # it grows with the list
     wider = fitted(80, titles)
     assert [len(line) for line in wider[1:]] == [80, 80]
-    assert len(wider[2].split('...')[0]) == len(lines[2].split('...')[0]) + 20
+    # The wider cut lands on a space. Keep the padding after the ellipsis.
+    assert 'far beyond what a…   /work/folder-1' in wider[2]
+    assert wider[2].index('/work/folder-1') == lines[2].index('/work/folder-1') + 20
     # up to the longest title, and no further
     assert fitted(200, titles) == fitted(300, titles)
     assert long_title + '  /work/folder-1' in fitted(200, titles)[2]
     # a list too narrow for all columns leaves the title a few words
     narrow = fitted(20, titles)
-    assert 'a title t...  /work/folder-1' in narrow[2]
+    assert 'a title tha…  /work/folder-1' in narrow[2]
     # the prompt column takes its share first
     with_prompt = fitted(80, titles, prompt_column=True)
     assert [len(line) for line in with_prompt[1:]] == [80, 80]
@@ -864,22 +911,22 @@ def test_list_is_made_again_for_another_width(tmp_path):
 
     # fzf has no size while it starts: nothing is noted, nothing is done
     assert fit('0') == ('', None)
-    assert fit('200', '116') == ('reload(list)', 78)
+    assert fit('200', '116') == ('reload(list)', 79)
     # the same width again: the list stays
-    assert fit('200', '116') == ('', 78)
+    assert fit('200', '116') == ('', 79)
     # the preview wider, hidden, and the terminal resized
-    assert fit('200', '136') == ('reload(list)', 58)
-    assert fit('200') == ('reload(list)', 198)
-    assert fit('160') == ('reload(list)', 158)
-    assert fit('160') == ('', 158)
+    assert fit('200', '136') == ('reload(list)', 59)
+    assert fit('200') == ('reload(list)', 199)
+    assert fit('160') == ('reload(list)', 159)
+    assert fit('160') == ('', 159)
     # a list command notes the width it made its list for, so the fit that
     # follows finds nothing to do
     with patch.dict(os.environ, {'FZF_COLUMNS': '150', 'FZF_PREVIEW_COLUMNS': '86'}):
-        assert NAMESPACE['list_width'](state_file) == 58
-    assert fit('150', '86') == ('', 58)
+        assert NAMESPACE['list_width'](state_file) == 59
+    assert fit('150', '86') == ('', 59)
     # outside of fzf - the watcher - the width is the one noted
     with patch.dict(os.environ, {}, clear=True):
-        assert NAMESPACE['list_width'](state_file) == 58
+        assert NAMESPACE['list_width'](state_file) == 59
 
 
 def test_list_made_again_searches_for_the_query_typed_by_now(tmp_path, capsys):
@@ -911,6 +958,21 @@ def test_list_made_again_searches_for_the_query_typed_by_now(tmp_path, capsys):
         NAMESPACE['picker_state_action'](options, state_file, 'refit-list', ['docs'])
         found = capsys.readouterr().out
         assert 'write the docs' in found and 'fix the bug' in found
+
+
+def test_picker_highlight_falls_back_when_fzf_rejects_styling():
+    ok = subprocess.CompletedProcess([], 0)
+    unsupported = subprocess.CompletedProcess([], 2)
+    with patch.dict(NAMESPACE, {'require': lambda command: command}), \
+            patch.object(subprocess, 'run', side_effect=[ok, unsupported, ok, unsupported, unsupported]):
+        style = NAMESPACE['picker_highlight']()
+        assert '--highlight-line' in style and 'strip' in style[style.index('--color') + 1]
+        assert 'fg+:regular' in style[-1] and 'hl+:regular' in style[-1]
+        assert 'bold' not in style[-1]
+        fallback = NAMESPACE['picker_highlight']()
+        assert '--highlight-line' in fallback
+        assert 'strip' not in ' '.join(fallback) and 'underline' in fallback[-1]
+        assert NAMESPACE['picker_highlight']() == fallback[1:]
 
 
 def test_sessions_of_the_current_folder_have_a_background_over_the_whole_row():

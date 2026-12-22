@@ -82,13 +82,11 @@ FZF_TEXT_MAX_WIDTH = 30
 FZF_TITLE_MAX_WIDTH = 36
 FZF_TITLE_MIN_WIDTH = 12
 # the share of the terminal the preview of the picker starts with, in percent
-PREVIEW_PERCENT = 60
-# what fzf keeps of its columns beside the text of a row: the pointer in front
-# of it - one column, as the picker has no marker, see browse - and the
-# scrollbar behind it, and next to a preview its border and the space around
-# that as well; measured with fzf 0.67
-LIST_MARGIN = 2
-LIST_PREVIEW_MARGIN = 6
+PREVIEW_PERCENT = 50
+# With no pointer or marker, fzf reserves one column for the scrollbar
+# and four more for the preview border and spacing (measured with fzf 0.67).
+LIST_MARGIN = 1
+LIST_PREVIEW_MARGIN = 5
 PRINT_TITLE_MAX_WIDTH = 50
 PRINT_PROMPT_MAX_WIDTH = 60
 FORK_PROMPT_MAX_BYTES = 100000
@@ -162,9 +160,8 @@ AGENT_LABELS = {'opencode': 'opcode'}
 C_AGE_SHORT = '\033[38;5;40;3m'
 C_AGE_LONG = '\033[38;5;245m'
 C_DIRECTORY = '\033[38;5;33m'
-# a session that ran in the folder the listing was started in: its directory,
-# and the background of its whole row - a muted blue where the terminal has
-# 24-bit color, apart from the gray of the row under the cursor, else a gray
+# A session in the launch folder has a muted blue background on truecolor
+# terminals and a gray one elsewhere.
 C_DIRECTORY_HERE = '\033[1;38;5;81m'
 C_ROW_HERE = '\033[48;2;44;58;84m' if os.environ.get('COLORTERM') in ('truecolor', '24bit') \
     else '\033[48;5;237m'
@@ -191,8 +188,8 @@ LIVE_EMPTY = ' '
 STATE_ORDER = ('waiting', 'working', 'open')
 CLAUDE_STATES = {'busy': 'working', 'shell': 'working', 'waiting': 'waiting'}
 AGE_OPTIONS = {
-    'units': 'wdhms', 'minimum': 1, 'drop_seconds': 60, 'drop_minutes': 7200,
-    'drop_hours': 172800, 'colors': [(3600, C_AGE_SHORT), (None, C_AGE_LONG)],
+    'units': 'wdhms', 'minimum': 1, 'max_units': 1,
+    'colors': [(3600, C_AGE_SHORT), (None, C_AGE_LONG)],
 }
 FOLDERS_ALL = '<all>'
 
@@ -231,8 +228,8 @@ Options:
     -o, --open          Only list the sessions open in a running agent
     -R, --recent        Only list the open sessions, those active within the
                         last {RECENT_HOURS} hours and the last {RECENT_FOLDER_SESSIONS} older ones of the current
-                        folder; the picker starts with them, without -c over
-                        every folder
+                        folder. Hide sessions without messages after one hour
+                        of inactivity, even when open
     --repo              Only list the sessions of the repository the current
                         folder lies in, whenever they ran: those of its main
                         tree, of what lies in it and of all of its worktrees,
@@ -466,22 +463,25 @@ def pad(text, width):
 
 
 def shorten(text, max_width):
-    # titles are mostly plain ASCII, where a character is a column
+    if max_width <= 0:
+        return ''
     if text.isascii():
-        return text if len(text) <= max_width else text[:max_width - 3] + '...'
-    kept = []
-    width = 0
-    for position, char in enumerate(text):
-        width += char_width(char)
-        if width > max_width:
-            break
-        kept.append(char)
+        if len(text) <= max_width:
+            return text
+        end = max_width - 1
     else:
-        return text
-    # the cut text and its dots have to fit, so the last characters go again
-    while kept and text_width(''.join(kept)) > max_width - 3:
-        kept.pop()
-    return ''.join(kept) + '...'
+        # Remember the longest prefix with room for a one-cell ellipsis.
+        width = end = 0
+        for position, char in enumerate(text, 1):
+            width += char_width(char)
+            if width > max_width:
+                break
+            if width < max_width:
+                end = position
+        else:
+            return text
+    # The cut can fall on, inside or just after an existing ellipsis.
+    return text[:end].rstrip(' .…') + '…'
 
 
 def collapse(text):
@@ -2311,7 +2311,8 @@ def collect(options, live, index, limit=None, all_directories=False):
     """The rows of the listing, newest first, each read again where its
     session changed since the index last saw it."""
     options.settle()
-    recent = time.time() - RECENT_HOURS * 3600
+    now = time.time()
+    recent = now - RECENT_HOURS * 3600
     archived = archived_sessions() if options.show == 'recent' else set()
     candidates = listed_candidates(options, live, recent, index)
     directory = None
@@ -2329,6 +2330,13 @@ def collect(options, live, index, limit=None, all_directories=False):
     # ended is in the way, unless asked for; all of them have it, and so has
     # a search
     reviews = options.show == 'all' or options.reviews or bool(pattern)
+
+    def excluded(view):
+        # A session may have a title before its first message, or messages
+        # without a title. Use the indexed conversation for both Recent lists.
+        return (view['hidden'] or (view['review'] and not reviews)
+                or (options.show == 'recent' and not view['last_role'] and view['mtime'] < now - 3600))
+
     rows = []
     for candidate in candidates:
         if candidate.extra.get('hidden') or (candidate.agent, candidate.id) in archived:
@@ -2342,11 +2350,9 @@ def collect(options, live, index, limit=None, all_directories=False):
         if row is None:
             continue
         view = session_view(row, candidate)
-        if view['hidden'] or (directory and not in_directory(view['cwd'], directory)):
+        if excluded(view) or (directory and not in_directory(view['cwd'], directory)):
             continue
         if repository and not (view['cwd'] and git_location(view['cwd']).repository == repository):
-            continue
-        if view['review'] and not reviews:
             continue
         rows.append(view)
         if limit and not pattern and len(rows) >= limit:
@@ -2370,8 +2376,7 @@ def collect(options, live, index, limit=None, all_directories=False):
             if row is None:
                 continue
             view = session_view(row, candidate)
-            if view['hidden'] or not in_directory(view['cwd'], folder) \
-                    or (view['review'] and not reviews):
+            if excluded(view) or not in_directory(view['cwd'], folder):
                 continue
             rows.append(view)
             older += 1
@@ -4150,6 +4155,21 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def picker_highlight():
+    """Prefer a full-width highlight that overrides the launch folder's tint.
+    Older fzf versions keep the ANSI backgrounds. Underline the row there
+    so it stays visible even when the folder tint hides the highlight."""
+    fallback = ['--color', 'bg+:60,fg+:regular:underline,hl+:regular:underline']
+    env = dict(os.environ, FZF_DEFAULT_OPTS='', FZF_DEFAULT_OPTS_FILE='')
+    fzf = require('fzf')
+    for style in (['--highlight-line', '--color', 'bg+:117,fg+:regular:strip:17,hl+:regular:strip:52:underline'],
+                  ['--highlight-line', *fallback]):
+        if subprocess.run([fzf, *style, '--filter='], input=b'probe\n', env=env,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return style
+    return fallback
+
+
 def browse(options, query):
     fzf_with_header = require('fzf-with-header')
     require('clip')
@@ -4232,10 +4252,7 @@ def browse(options, query):
             '--',
             f'--listen=127.0.0.1:{port}',
             '--no-multi',
-            # nothing is marked where one row is picked, and without the
-            # column of the marker a row starts right after the pointer: the
-            # background of a row of the current folder has no gap in front
-            '--marker', '',
+            '--marker', '', '--pointer', '', *picker_highlight(),
             '--prompt', fzf_prompt(options),
             '--preview', state_command + ' --fzf-action preview {2} {3}',
             '--preview-window', f'right,{PREVIEW_PERCENT}%,wrap,follow',
