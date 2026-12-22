@@ -1,0 +1,4 @@
+interface:
+  display_name: "Post Issue Update"
+  short_description: "Summarize undocumented changes on a work item or issue"
+  default_prompt: "Use $post-issue-update to draft a short German comment about work we completed that the GitLab work item or GitHub issue does not yet document."
