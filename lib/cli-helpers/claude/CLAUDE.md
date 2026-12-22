@@ -9,7 +9,7 @@
 
 ## Code review
 
-`code-review` runs Codex and Claude in parallel. Codex verifies Claude's findings. Use `--print` to get the response on stdout without the interactive menu.
+`code-review` is a local reviewer CLI that runs independent reviews in parallel. Use `--print` to get the report on stdout without the interactive menu.
 
 ```text
 code-review [--deep] [--print] [full | base [BRANCH] | uncommitted | commit [SHA]]

@@ -1,17 +1,18 @@
 #!/bin/bash
 
-APP_NAME="$(basename "${0}")"
-
 FULL_REVIEW_PROMPT="Review the whole repository"
 
 usage() {
     cat <<EOF 1>&2
-usage: ${APP_NAME} [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
+usage: code-review [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
 
-Codex and Claude review in parallel. Codex verifies Claude's findings.
-Follow-up prompts go to both models. Codex waits for Claude before answering.
-Only Codex's response is copied. Codex alone drafts and revises comments.
-Check again reviews the auto-detected target in the current Codex session.
+This local reviewer CLI runs independent reviews in parallel.
+
+The primary reviewer verifies additional findings and checks a second
+opinion before answering follow-up prompts.
+Only the primary reviewer drafts and revises comments.
+Copy response copies the primary reviewer's latest answer.
+Check again reviews the auto-detected target in the current session.
 Repeat starts a fresh review with the selected target and settings.
 
 Without a target, the review is chosen from the repository state:
@@ -34,16 +35,26 @@ Targets:
     commit [SHA]        Review commit SHA, any commit ref (default: HEAD)
 
 Options:
-    --deep              Use review-deep and Fable 5.2 medium
+    --deep              Use the deep review models
     -p, --print         Print only the response, even in a terminal
     -h, --help          Display this help
 
     --bash-completion   Print completion candidates and exit
 
 Environment:
-    CODEX_REVIEW_PROFILE  Codex profile when --deep is omitted (default: review)
+    CODE_REVIEW_PROFILE  Override the standard profile (default: review).
+                         Set to review-deep to enable deep mode.
+                         --deep takes precedence over a custom profile.
 EOF
     exit 1
+}
+
+progress() {
+    if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+        printf '\033[38;5;248m%s\033[0m\n' "${1}" >&2
+    else
+        printf '%s\n' "${1}" >&2
+    fi
 }
 
 error() {
@@ -179,7 +190,7 @@ run_review() {
         reviewing="Deep reviewing"
         tier=review-deep
     fi
-    printf '%s %s (%s)\n' "${reviewing}" "${description}" "${selection}" >&2
+    progress "${reviewing} ${description} (${selection})"
     if clean_tree; then
         case "${mode}" in
             full)
@@ -209,7 +220,7 @@ run_review() {
 
 # The prompt goes through stdin, so text starting with "-" is no option.
 run_followup() {
-    printf 'Sending follow-up\n' >&2
+    progress "Sending follow-up"
     run_worker followup <<< "${1}"
 }
 
@@ -484,8 +495,8 @@ EOF
 
 comment_draft_prompt() {
     cat <<'EOF'
-Prepare local drafts for inline comments using findings from the Codex review.
-Use second opinions only as possible fixes for findings Codex confirmed.
+Prepare local drafts for inline comments using findings from the primary review.
+Use second opinions only as possible fixes for findings the primary reviewer confirmed.
 Follow these instructions directly without invoking a skill.
 This is a read-only phase. Never publish anything, create a pending review or
 draft discussion, or modify local source files, even if a revision asks you to.
@@ -596,7 +607,7 @@ draft_comments() {
     local -a choices
 
     if [ "${posting}" = post-direct ]; then
-        printf 'Generating suggestions for %s to post without preview.\n' "${pr_ref}" >&2
+        progress "Generating suggestions for ${pr_ref} to post without preview."
     fi
     write_comment_schema > "${work_dir}/comment-schema.json" || return 1
     while true; do
@@ -832,7 +843,7 @@ resolve_review() {
 mode=""
 target=""
 print=0
-standard_profile="${CODEX_REVIEW_PROFILE:-}"
+standard_profile="${CODE_REVIEW_PROFILE:-${CODEX_REVIEW_PROFILE:-}}"
 initial_deep=off
 if [ "${standard_profile}" = review-deep ]; then
     standard_profile=""

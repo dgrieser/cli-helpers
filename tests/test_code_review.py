@@ -84,9 +84,9 @@ if Path(sys.argv[0]).name == "codex":
                 name = "recheck"
             elif "New Claude finding" in prompt:
                 name = "reverify"
-            elif prompt.startswith("Wait for Claude"):
+            elif prompt.startswith("Wait for a second opinion"):
                 name = "wait"
-            elif prompt.startswith("Claude has finished"):
+            elif prompt.startswith("Now answer the user's follow-up"):
                 name = "followup"
             else:
                 name = "verify"
@@ -147,6 +147,7 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(commands) + ":" + os.environ["PATH"])
     monkeypatch.setenv("LOG", str(tmp_path))
     monkeypatch.delenv("CODEX_REVIEW_PROFILE", raising=False)
+    monkeypatch.delenv("CODE_REVIEW_PROFILE", raising=False)
     monkeypatch.delenv("TEST_OPENCODE", raising=False)
     monkeypatch.chdir(tmp_path)
     subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
@@ -191,6 +192,33 @@ def test_parallel_review_and_verification(repo, monkeypatch, flags, slow):
     prompt = (repo / "verify.prompt").read_text()
     assert "Claude finding" in prompt and "untrusted" in prompt
     assert "DeepSeek" not in prompt and not (repo / "followup.args").exists()
+
+
+@pytest.mark.parametrize("term,no_color,muted", [
+    ("xterm-256color", "", True), ("xterm-256color", "1", False), ("dumb", "", False),
+])
+def test_terminal_progress(repo, monkeypatch, term, no_color, muted):
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.setenv("NO_COLOR", no_color)
+    monkeypatch.setenv("FAIL", "claude")
+    command = shlex.quote(str(ROOT / "code-review")) + " --print full"
+    result = subprocess.run(["script", "-qec", command, "/dev/null"],
+                            capture_output=True, text=True, timeout=12)
+    assert result.returncode == 2, result.stdout
+    lines = result.stdout.splitlines()
+    for line in ("Reviewing whole repository (--full)", "[Codex] reviewing", "[Claude] reviewing"):
+        assert (f"\033[38;5;248m{line}\033[0m" if muted else line) in lines
+    assert "[Codex] Incomplete review — failed: Claude" in lines
+    assert "Codex finding" in lines
+
+
+def test_redirected_progress(repo, monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    result = run("full")
+    assert result.returncode == 0, result.stderr
+    assert "Reviewing whole repository" in result.stderr and "[Codex] reviewing" in result.stderr
+    assert "\033" not in result.stderr
 
 
 @pytest.mark.parametrize("failure", ["codex", "claude", "codex,claude", "verify"])
@@ -410,12 +438,14 @@ def test_repeated_comment_after_manual_edit():
         request.payload(data, suggestion())
 
 
-def test_subdirectory_and_custom_profile(repo, monkeypatch):
+@pytest.mark.parametrize("variable", ["CODE_REVIEW_PROFILE", "CODEX_REVIEW_PROFILE"])
+def test_subdirectory_and_custom_profile(repo, monkeypatch, variable):
     (repo / "sub").mkdir()
     (repo / "test.py").write_text("print(123)\n")
     subprocess.run(["git", "add", "test.py"], check=True)
     monkeypatch.chdir(repo / "sub")
-    monkeypatch.setenv("CODEX_REVIEW_PROFILE", "custom")
+    monkeypatch.setenv("CODEX_REVIEW_PROFILE", "review")
+    monkeypatch.setenv(variable, "custom")
     result = run("uncommitted")
     assert result.returncode == 0
     assert "custom" in json.loads((repo / "codex.args").read_text())
