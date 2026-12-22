@@ -220,7 +220,8 @@ for s in "$seg_title" "$seg_folder"; do
   line1="$line1$s"
 done
 [ -n "$line1" ] && printf '%s\n' "$line1"
-# spacer line before/after model+bars — zero-width space (U+200B). nbsp gets
-# trimmed (JS trim() treats it as whitespace); ZWSP is not in the trim set.
-NB=$'\342\200\213'
-[ -n "$modelbars" ] && printf '%s\n%s\n%s\n' "$NB" "$modelbars" "$NB"
+# spacer line before/after model+bars — a space wrapped in SGR resets. Claude
+# Code drops lines that trim() to nothing, and the escapes prevent that. Do not
+# use invisible characters such as U+200B: they are displayed as "<U+200B>".
+SPACER="${e}[0m ${e}[0m"
+[ -n "$modelbars" ] && printf '%s\n%s\n%s\n' "$SPACER" "$modelbars" "$SPACER"
