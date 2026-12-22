@@ -1138,7 +1138,7 @@ def test_claude_native_connection_uses_background_job_id(tmp_path):
     (tmp_path / 'jobs').mkdir()
     commands = []
     with patch.dict(NAMESPACE, {
-            'CLAUDE_HOME': str(tmp_path), 'CLAUDE_PEERS': str(tmp_path / 'sessions'),
+            'CLAUDE_JOBS': str(tmp_path / 'jobs'), 'CLAUDE_PEERS': str(tmp_path / 'sessions'),
             'which': lambda cmd: cmd, 'launch': lambda *args: commands.append(args),
             'ensured_session': lambda *args: (None, None, {'id': 'uuid'})}), \
             patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
@@ -1230,3 +1230,311 @@ def test_codex_refuses_unverified_server_and_reports_failed_restore(tmp_path, ca
             NAMESPACE['terminate_session']('codex', 'key')
         assert 'codex unarchive --remote unix:// one' in capsys.readouterr().err
         kill.assert_not_called()
+
+
+def claude_home(tmp_path, sessions):
+    """Writes claude sessions, each an ID with its project and its records,
+    and returns what agent-session is to be patched with to see them."""
+    projects = tmp_path / 'projects'
+    for session_id, (project, records) in sessions.items():
+        (projects / project).mkdir(parents=True, exist_ok=True)
+        (projects / project / f'{session_id}.jsonl').write_text(''.join(
+            json.dumps(record, separators=(',', ':')) + '\n' for record in records))
+    for name in ('sessions', 'jobs'):
+        (tmp_path / name).mkdir(exist_ok=True)
+    cache = tmp_path / 'cache'
+    return {'CLAUDE_PROJECTS': str(projects), 'CLAUDE_PEERS': str(tmp_path / 'sessions'),
+            'CLAUDE_JOBS': str(tmp_path / 'jobs'), 'CACHE_FOLDER': str(cache),
+            'INDEX_FILE': str(cache / 'index.sqlite')}
+
+
+def said(role, text, **fields):
+    return {'type': role, 'message': {'role': role, 'content': text}, 'cwd': '/work', **fields}
+
+
+def peer_message(text, tag='cross-session-message', **origin):
+    return said('user', f'Another Claude session sent a message:\n<{tag} from-name="x">\n{text}\n</{tag}>'
+                        '\n\nThis came from another Claude session', isMeta=True,
+                origin={'kind': 'peer', **origin})
+
+
+def claude_messages(settings, path):
+    with patch.dict(NAMESPACE, settings):
+        index, _, view = NAMESPACE['ensured_session']('claude', str(path))
+        return [(role, text) for _, role, text in index.messages(view['key'])], view
+
+
+OLD = '11111111-1111-4111-8111-111111111111'
+NEW = '22222222-2222-4222-8222-222222222222'
+
+
+def test_messages_of_other_sessions_are_part_of_the_conversation(tmp_path):
+    settings = claude_home(tmp_path, {OLD: ('work', [
+        peer_message('sent before anything', name='agent-session', body='sent before anything'),
+        said('user', 'the first prompt'),
+        said('user', 'a caveat claude adds', isMeta=True),
+        peer_message('no body noted', name='other'),
+        # a subagent reporting back is no message of a session
+        peer_message('a report', tag='agent-message', name='explorer', body='a report'),
+        said('assistant', [{'type': 'text', 'text': 'done'}])])})
+    messages, view = claude_messages(settings, tmp_path / 'projects' / 'work' / f'{OLD}.jsonl')
+    assert messages == [
+        ('user', '*Message from @agent-session:*\n\nsent before anything'),
+        ('user', 'the first prompt'),
+        ('user', '*Message from @other:*\n\nno body noted'),
+        ('assistant', 'done')]
+    assert view['prompt'] == 'the first prompt'
+
+
+def test_session_moved_to_the_background_shows_the_conversation_it_came_from(tmp_path):
+    settings = claude_home(tmp_path, {
+        OLD: ('work', [said('user', 'before'), said('assistant', [{'type': 'text', 'text': 'yes'}])]),
+        NEW: ('work', [{'type': 'ai-title', 'aiTitle': 'moved', 'sessionId': NEW}])})
+    path = tmp_path / 'projects' / 'work' / f'{NEW}.jsonl'
+    assert claude_messages(settings, path)[0] == []
+    job = tmp_path / 'jobs' / NEW[:8]
+    job.mkdir()
+    (job / 'state.json').write_text(json.dumps({'sessionId': NEW, 'movedFromSessionId': OLD}))
+    settings['INDEX_FILE'] += '.new'
+    messages, view = claude_messages(settings, path)
+    assert messages == [('user', 'before'), ('assistant', 'yes')]
+    assert (view['id'], view['title'], view['cwd']) == (NEW, 'moved', '/work')
+    # with its next message claude writes the whole conversation into its file
+    with path.open('a') as handle:
+        for record in (said('user', 'before'), said('user', 'after')):
+            handle.write(json.dumps(record, separators=(',', ':')) + '\n')
+    messages, later = claude_messages(settings, path)
+    assert messages == [('user', 'before'), ('user', 'after')]
+    assert later['generation'] > view['generation'] and later['title'] == 'moved'
+
+
+def live_claude(tmp_path, peers, jobs=()):
+    settings = claude_home(tmp_path, {})
+    for pid, peer in peers.items():
+        (tmp_path / 'sessions' / f'{pid}.json').write_text(json.dumps(
+            {'pid': pid, 'procStart': '7', 'kind': 'interactive', **peer}))
+    settings.update({'process_start': lambda pid: '7',
+                     'claude_background_sessions': lambda finished=False: list(jobs)})
+    return settings
+
+
+def test_session_open_twice_is_known_with_all_of_its_processes(tmp_path):
+    settings = live_claude(tmp_path, {
+        101: {'sessionId': OLD, 'startedAt': 1, 'promptedAt': 9, 'status': 'idle'},
+        102: {'sessionId': OLD, 'startedAt': 5, 'status': 'waiting', 'waitingFor': 'dialog open'}})
+    killed = []
+    with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+            'ensured_session': lambda *args: (None, None, {'id': OLD}),
+            'wait_exit': lambda pid, start, seconds: True}), \
+            patch.object(os, 'kill', lambda pid, number: killed.append(pid)):
+        live = Live(['claude'])
+        key = ('claude', OLD)
+        assert live.pid[key] == 101
+        assert (live.state[key], live.detail[key]) == ('waiting', 'dialog open')
+        assert NAMESPACE['terminate_session']('claude', 'key', wait=True)
+    assert sorted(killed) == [101, 102]
+
+
+def test_background_session_waits_only_when_it_was_given_a_prompt(tmp_path):
+    def state(peer, job='blocked'):
+        settings = live_claude(tmp_path, {
+            101: {'sessionId': NEW, 'kind': 'bg', 'startedAt': 1, **peer}},
+            [{'id': NEW[:8], 'sessionId': NEW, 'state': job}])
+        with patch.dict(NAMESPACE, settings):
+            return Live(['claude']).state[('claude', NEW)]
+
+    assert state({'status': 'idle'}) == 'open'
+    assert state({'status': 'idle', 'promptedAt': 2}) == 'waiting'
+    assert state({'status': 'waiting'}) == 'waiting'
+    assert state({'status': 'busy'}, 'done') == 'working'
+    assert state({'status': 'idle', 'promptedAt': 2}, 'done') == 'open'
+
+
+def test_claude_starts_as_a_background_session_and_attaches(tmp_path, capsys):
+    launched = []
+    results = []
+    commands = []
+
+    def run(command, **options):
+        commands.append((command, options.get('cwd')))
+        return subprocess.CompletedProcess(command, *results.pop(0))
+
+    started = (0, 'Starting background service\nbackgrounded \u00b7 abcd1234 (idle)\n', '')
+    prefix = ['claude', '--bg', '--settings', NAMESPACE['CLAUDE_IN_PLACE']]
+    assert json.loads(prefix[-1]) == {'worktree': {'bgIsolation': 'none'}}
+    folder = str(tmp_path)
+    with patch.dict(NAMESPACE, {'launch': lambda *args: launched.append(args)}), \
+            patch.object(subprocess, 'run', run):
+        results.append(started)
+        NAMESPACE['start_agent']('claude', folder, True)
+        assert commands.pop() == (prefix, folder)
+        assert launched.pop() == ('claude', ['claude', 'attach', 'abcd1234'], folder, True)
+        # a claude that cannot is started as it always was
+        results.append((1, '', "error: unknown option '--bg'"))
+        NAMESPACE['launch_claude'](['--resume', OLD], folder)
+        assert launched.pop() == ('claude', ['claude', '--resume', OLD], folder, False)
+        assert "unknown option '--bg'" in capsys.readouterr().err
+        del commands[:]
+        with patch.dict(NAMESPACE, {'claude_background': False}):
+            NAMESPACE['start_agent']('claude', folder)
+        assert launched.pop() == ('claude', ['claude'], folder, False) and not commands
+
+
+def test_resume_attaches_known_jobs_and_never_copies_an_open_session(tmp_path):
+    launched = []
+    view = {'id': NEW, 'state': '{}'}
+    job = {'id': NEW[:8], 'sessionId': NEW, 'state': 'stopped'}
+
+    def resume(peers, jobs, view=view):
+        for name in (tmp_path / 'sessions').glob('*.json') if (tmp_path / 'sessions').exists() else ():
+            name.unlink()
+        settings = live_claude(tmp_path, peers)
+        settings['claude_background_sessions'] = lambda finished=False: list(jobs) if finished else []
+        with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+                'launch': lambda *args: launched.append(args[1]),
+                'start_claude_job': lambda arguments, cwd: launched.append(arguments) or 'started'}):
+            NAMESPACE['resume_claude'](view, '/work')
+        result = launched[:]
+        del launched[:]
+        return result
+
+    assert resume({}, [job]) == [['claude', 'attach', NEW[:8]]]
+    assert resume({}, []) == [['--resume', NEW], ['claude', 'attach', 'started']]
+    assert resume({101: {'sessionId': NEW}}, []) == [['claude', '--resume', NEW]]
+    # a background session once, now open in a terminal, cannot be attached to
+    assert resume({101: {'sessionId': NEW}}, [job]) == [['claude', '--resume', NEW]]
+    # moved to the background and gone before anything was said there
+    moved = tmp_path / f'{OLD}.jsonl'
+    moved.touch()
+    assert resume({}, [job], {'id': NEW, 'state': json.dumps({'moved': str(moved)})}) == [
+        ['--resume', OLD], ['claude', 'attach', 'started']]
+
+
+def test_claude_forks_into_another_folder_unless_the_session_is_ambiguous(tmp_path):
+    settings = claude_home(tmp_path, {OLD: ('work', [said('user', 'hi')])})
+    calls = []
+    settings.update({'require': lambda name: name,
+                     'launch_claude': lambda *args: calls.append(args),
+                     'continue_with_context': lambda *args: calls.append('context')})
+    path = str(tmp_path / 'projects' / 'work' / f'{OLD}.jsonl')
+    with patch.dict(NAMESPACE, settings):
+        NAMESPACE['fork_session']('claude', path, 'claude', str(tmp_path))
+        assert calls.pop() == (['--resume', OLD, '--fork-session'], str(tmp_path), False)
+        claude_home(tmp_path, {OLD: ('copy', [said('user', 'hi')])})
+        NAMESPACE['fork_session']('claude', path, 'claude', str(tmp_path))
+        assert calls.pop() == 'context' and not calls
+        # moved to the background: claude has the conversation under the old ID
+        moved = tmp_path / f'{NEW}.jsonl'
+        moved.touch()
+        view = {'id': OLD, 'cwd': str(tmp_path), 'state': json.dumps({'moved': str(moved)})}
+        with patch.dict(NAMESPACE, {'ensured_session': lambda *args: (None, None, view)}):
+            NAMESPACE['fork_session']('claude', path, 'claude', str(tmp_path))
+            assert calls.pop()[0] == ['--resume', NEW, '--fork-session']
+            moved.unlink()
+            NAMESPACE['fork_session']('claude', path, 'claude', str(tmp_path))
+            assert calls.pop() == 'context' and not calls
+
+
+def test_prompt_is_sent_on_a_terminal_of_its_own(tmp_path):
+    import pytest
+    arguments = tmp_path / 'arguments'
+    session = tmp_path / 'session.jsonl'
+    session.write_text('')
+    view = {'id': NEW, 'cwd': str(tmp_path), 'path': str(session)}
+    claude = tmp_path / 'claude'
+
+    def send(script, text='- run it', timeout=10):
+        claude.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {arguments}\n{script}\n')
+        claude.chmod(0o755)
+        with patch.dict(NAMESPACE, {'require': lambda name: str(claude),
+                                    'SEND_PROMPT_TIMEOUT_SECONDS': timeout}):
+            NAMESPACE['send_as_prompt'](view, text)
+
+    # it stays attached after it sent the prompt, and is ended
+    start = time.monotonic()
+    send("test -t 0 && printf '\\033[2mSent \\033[0myour prompt to the session' ; exec sleep 30")
+    assert time.monotonic() - start < 8
+    assert arguments.read_text() == f'--resume\n{NEW}\n--\n- run it\n'
+    with pytest.raises(ValueError, match='^it is waiting on your answer$'):
+        send("echo 'Your prompt was not sent to it: it is waiting on your answer. Run `claude attach`'; exit 1")
+    with pytest.raises(TimeoutError):
+        send('exec sleep 30', timeout=0.5)
+    # other words, but the session has the prompt
+    line = json.dumps({'type': 'queue-operation', 'operation': 'enqueue', 'content': '- run it'},
+                      separators=(',', ':'))
+    send(f"echo '{line}' >> {session}; exec sleep 30", timeout=1)
+    with pytest.raises(ValueError, match='command line'):
+        send('exit 0', 'x' * NAMESPACE['ARGUMENT_MAX_BYTES'])
+
+
+def test_send_falls_back_to_the_inbox_only_when_the_prompt_was_refused(tmp_path):
+    import pytest
+    settings = live_claude(tmp_path, {
+        101: {'sessionId': NEW, 'kind': 'interactive', 'promptedAt': 9},
+        102: {'sessionId': NEW, 'kind': 'bg', 'promptedAt': 1}},
+        [{'id': NEW[:8], 'sessionId': NEW, 'state': 'done'}])
+    inbox = []
+    errors = []
+
+    def prompt(view, text):
+        if errors:
+            raise errors.pop()
+
+    settings.update({'ensured_session': lambda *args: (None, None, {'id': NEW}),
+                     'send_as_prompt': prompt,
+                     'send_over_socket': lambda pid, peer, text: inbox.append((pid, text))})
+    with patch.dict(NAMESPACE, settings):
+        NAMESPACE['send_message']('claude', 'key', 'hello')
+        assert not inbox
+        errors.append(ValueError('refused'))
+        NAMESPACE['send_message']('claude', 'key', '/hello')
+        assert inbox == [(102, '/hello')]
+        errors.append(TimeoutError('silent'))
+        with pytest.raises(SystemExit):
+            NAMESPACE['send_message']('claude', 'key', 'hello')
+        assert len(inbox) == 1
+
+
+def test_background_fork_keeps_a_transcript_claude_has_to_read(tmp_path):
+    import pytest
+    folder = tmp_path / 'fork'
+    folder.mkdir()
+    (folder / 'old.md').write_text('old')
+    os.utime(folder / 'old.md', (1, 1))
+    launched = []
+    prompts = []
+    settings = {'FORK_FOLDER': str(folder), 'launch': lambda *args: launched.append(args[1]),
+                'start_claude_job': lambda arguments, cwd: prompts.extend(arguments) or 'job'}
+    for text, kept in [('short', False), ('x' * NAMESPACE['FORK_PROMPT_MAX_BYTES'], True)]:
+        with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+                'session_markdown': lambda *args: text}):
+            NAMESPACE['continue_with_context']('codex', 'claude', 'key', str(tmp_path))
+        assert launched.pop() == ['claude', 'attach', 'job']
+        files = list(folder.iterdir())
+        assert len(files) == kept
+        prompt = prompts.pop()
+        assert (str(files[0]) in prompt and text in files[0].read_text()) if kept else text in prompt
+        # a start nobody confirmed may still have made a session that reads it
+        for path in files:
+            path.unlink()
+
+        def uncertain(arguments, cwd):
+            raise SystemExit(1)
+
+        with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+                'session_markdown': lambda *args: text, 'start_claude_job': uncertain}):
+            with pytest.raises(SystemExit):
+                NAMESPACE['continue_with_context']('codex', 'claude', 'key', str(tmp_path))
+        files = list(folder.iterdir())
+        assert len(files) == kept
+        for path in files:
+            path.unlink()
+        # no background session after all: gone with the claude of the terminal
+        with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+                'session_markdown': lambda *args: text, 'exec_in_tmux': lambda *args: None,
+                'start_claude_job': lambda arguments, cwd: None}), \
+                patch.object(subprocess, 'run'), patch.object(os, 'chdir'), \
+                patch.dict(NAMESPACE, {'open': lambda path, *args, **options: open(
+                    os.devnull if path == '/dev/tty' else path, *args, **options)}):
+            NAMESPACE['continue_with_context']('codex', 'claude', 'key', str(tmp_path))
+        assert not list(folder.iterdir())

@@ -11,10 +11,13 @@ The messages are in a full-text table as well, which is what makes a search
 over all of them answer at once instead of grepping gigabytes of tool output.
 """
 
+import fcntl
 import hashlib
 import json
 import os
+import pty
 import re
+import select
 import shlex
 import signal
 import socket
@@ -23,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unicodedata
 import urllib.parse
@@ -39,6 +43,8 @@ CLAUDE_PROJECTS = os.path.join(CLAUDE_HOME, 'projects')
 # claude writes a file per running process here, naming the session it has
 # open and what that session is doing
 CLAUDE_PEERS = os.path.join(CLAUDE_HOME, 'sessions')
+# and a folder per background session here, named by its short ID
+CLAUDE_JOBS = os.path.join(CLAUDE_HOME, 'jobs')
 CODEX_HOME = os.environ.get('CODEX_HOME') or os.path.join(HOME, '.codex')
 CODEX_SESSIONS = os.path.join(CODEX_HOME, 'sessions')
 DATA_HOME = os.environ.get('XDG_DATA_HOME') or os.path.join(HOME, '.local', 'share')
@@ -47,6 +53,7 @@ CACHE_FOLDER = os.path.join(
     os.environ.get('XDG_CACHE_HOME') or os.path.join(HOME, '.cache'), 'agent-session')
 INDEX_FILE = os.path.join(CACHE_FOLDER, 'index.sqlite')
 RENDER_FOLDER = os.path.join(CACHE_FOLDER, 'render')
+FORK_FOLDER = os.path.join(CACHE_FOLDER, 'fork')
 ARCHIVE_FILE = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.join(HOME, '.local', 'state'),
                             'agent-session', 'archive.sqlite')
 
@@ -85,6 +92,8 @@ LIST_PREVIEW_MARGIN = 6
 PRINT_TITLE_MAX_WIDTH = 50
 PRINT_PROMPT_MAX_WIDTH = 60
 FORK_PROMPT_MAX_BYTES = 100000
+# a transcript a background session was told to read is kept this long
+FORK_FILE_DAYS = 7
 # Only the beginning of a prompt is ever shown or searched, and a pasted log can
 # make a prompt megabytes long.
 PROMPT_SCAN_CHARS = 8192
@@ -104,7 +113,7 @@ PREVIEW_MAX_CHARS = 40000
 PREVIEW_WIDTH_MARGIN = 1
 # what the preview cache holds is rendered by this version of the preview; a
 # render of another one is made again
-PREVIEW_RENDER_VERSION = 3
+PREVIEW_RENDER_VERSION = 4
 # The watcher of an open picker waits for the files of the sessions to change;
 # where it cannot be told of that (no inotify) it looks this often instead.
 WATCH_POLL_SECONDS = 2
@@ -120,7 +129,7 @@ PREVIEW_STALE_SECONDS = 5.0
 # the ages of the list change by the minute, and a process that ends writes
 # nothing, so the list is made again this often anyway
 WATCH_LIST_SECONDS = 60
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # A message to a running claude goes into its inbox, a unix socket, wrapped
 # the way its own SendMessage wraps one; the receiver shows it as from this name.
 CLAUDE_MESSAGE_TAG = 'cross-session-message'
@@ -131,6 +140,14 @@ SEND_TIMEOUT_SECONDS = 5
 # the alias always names the current Haiku
 SEND_FALLBACK_MODEL = 'haiku'
 SEND_FALLBACK_TIMEOUT_SECONDS = 180
+# how long claude has to say that it handed a prompt to a background session
+SEND_PROMPT_TIMEOUT_SECONDS = 20
+# Linux takes no argument of a command longer than this, its end included
+ARGUMENT_MAX_BYTES = 131072
+# A background session of claude edits in a git worktree of its own unless told
+# otherwise; one started here works in its folder, as a claude in a terminal does.
+CLAUDE_IN_PLACE = json.dumps({'worktree': {'bgIsolation': 'none'}})
+CLAUDE_START_TIMEOUT_SECONDS = 60
 
 C_AGENTS = {
     'claude': '\033[38;5;141m',
@@ -172,6 +189,9 @@ LIVE_MARKERS = {
     'open': ' ' + C_LIVE_OPEN + '✔' + C_RESET,
 }
 LIVE_EMPTY = '  '
+# what is shown of a session open more than once: the state that matters most
+STATE_ORDER = ('waiting', 'working', 'open')
+CLAUDE_STATES = {'busy': 'working', 'shell': 'working', 'waiting': 'waiting'}
 AGE_OPTIONS = {
     'units': 'wdhms', 'minimum': 1, 'drop_seconds': 60, 'drop_minutes': 7200,
     'drop_hours': 172800, 'colors': [(3600, C_AGE_SHORT), (None, C_AGE_LONG)],
@@ -182,6 +202,10 @@ CLAUDE_SKIP_USER = ('<command-name>', '<local-command-', '<tool_result>')
 CODEX_SKIP_USER = ('<environment_context>', '<user_instructions>', '<user_shell>')
 OPENCODE_PLACEHOLDER_TITLE = re.compile(r'^(New|Child) session - \d{4}-')
 ANSI_PATTERN = re.compile(r'\033\[[0-9;]*m')
+PEER_MESSAGE = b'<cross-session-message'
+PEER_ENVELOPE = re.compile(r'<cross-session-message[^>]*>\n?(.*?)\n?</cross-session-message>', re.DOTALL)
+# what a program draws on a terminal beside its text
+TERMINAL_PATTERN = re.compile(rb'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Z0-9]|[0-9=>])')
 CWD_PATTERN = re.compile(rb'"cwd":"((?:[^"\\]|\\.)*)"')
 CODEX_FILE_PATTERN = re.compile(
     r'^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$')
@@ -227,6 +251,10 @@ Options:
     --tmux, --no-tmux   Start --new, --connect, --resume or --fork with or
                         without tmux. Default on over SSH outside tmux when
                         installed, off otherwise
+    --no-background     Start claude with --new, --resume or --fork as a process
+                        of this terminal. By default it becomes a background
+                        session this terminal is attached to: closing the
+                        terminal leaves it running, and others can join it
     --connect SESSION   Join a live Codex app-server thread or Claude background
                         session in this terminal without stopping it
     --archive SESSION   Hide the session from Recent only
@@ -238,7 +266,8 @@ Options:
                         missing
     --send SESSION      Send a message to the running claude of SESSION: the
                         text of --message, else standard input when it is no
-                        terminal, else asked for
+                        terminal, else asked for. A background session takes
+                        it as your prompt, any other as a peer message
     -m, --message TEXT  The message for --send
     --index             Bring the index up to date for the selected sessions
                         and exit; the picker does this in the background
@@ -317,16 +346,19 @@ preview and Ctrl-G changes its width. The list refreshes at most once every
 Asked for the selected session, esc stepping back one question and out of
 the first one into the picker again:
     Resume              Resume the session in its original directory,
-                        asking to create it when it is missing
+                        asking to create it when it is missing. Claude resumes
+                        as a background session, to be joined with Connect
     Focus terminal      Bring a local terminal to the front outside SSH
     Connect             Join a running Codex thread on a local Unix socket,
                         attach a Claude background job, or select and attach
                         the agent's tmux pane. The session keeps running
-    Send message        Only for a running claude: ask for a message and put it
-                        into the inbox of that claude, which takes it up once
-                        its turn is done; where the inbox does not take it, a
-                        claude --model {SEND_FALLBACK_MODEL} delivers it with SendMessage.
-                        The picker stays open
+    Send message        Only for a running claude: ask for a message. A
+                        background session gets it as your prompt. Any other
+                        claude, and one that does not take the prompt, gets it
+                        into its inbox as the message of another session, taken
+                        up once its turn is done; where the inbox does not take
+                        it, a claude --model {SEND_FALLBACK_MODEL} delivers it with
+                        SendMessage. The picker stays open
     Fork                Continue it, asking for the folder and the agent, and
                         to create the folder when it is missing
     Take over           Stop the session and resume here. If a standalone
@@ -334,7 +366,8 @@ the first one into the picker again:
     Terminate           Stop the session and keep the picker open. On shared
                         Codex servers this briefly archives and restores the
                         thread to unload it. Claude jobs use claude stop.
-                        Standalone processes get SIGTERM
+                        Standalone processes get SIGTERM, every one that has
+                        the session open
     Copy                Copy raw Markdown to the clipboard
     Print               Print it, asking for rendered Markdown or raw; both
                         start with the session ID
@@ -348,6 +381,10 @@ current client. Attaching an existing pane always uses its tmux session.
 Take over and Terminate ask first, no going back to the question before."""
 
 verbose_enabled = False
+# claude is started as a background session, which any number of terminals can
+# attach to, all of them showing and typing into the same; --no-background
+# turns it off
+claude_background = True
 
 
 def usage():
@@ -974,12 +1011,76 @@ def claude_text(content):
     return ''
 
 
+def claude_peer_text(record):
+    """The message another session sent, named after its sender; empty for
+    everything else claude adds, the report of a subagent among it."""
+    origin = record.get('origin')
+    text = claude_text(record['message'].get('content'))
+    match = PEER_ENVELOPE.search(text)
+    if not match or not isinstance(origin, dict) or origin.get('kind') != 'peer':
+        return ''
+    body = origin.get('body')
+    if not isinstance(body, str):
+        body = match.group(1)
+    if not body.strip():
+        return ''
+    return f"*Message from @{origin.get('name') or 'another session'}:*\n\n{body.strip()}"
+
+
+def claude_moved_from(session_id):
+    """The file of the conversation a session was moved to the background
+    from with /bg. The session has a new ID there, and its own file holds
+    nothing of the conversation before the next message. Claude does not
+    promise to keep the file this is read from, so without it the session is
+    merely shown empty until then."""
+    try:
+        job = json.loads(read_text(os.path.join(CLAUDE_JOBS, session_id[:8], 'state.json')) or '{}')
+        if job.get('sessionId') != session_id:
+            return None
+        previous = str(uuid.UUID(job['movedFromSessionId']))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    paths = claude_session_files(previous)
+    return paths[0] if previous != session_id and paths else None
+
+
+def claude_session_files(session_id):
+    """The files of a session: one, unless its folder was copied."""
+    try:
+        projects = [project.path for project in os.scandir(CLAUDE_PROJECTS)]
+    except OSError:
+        return []
+    paths = [os.path.join(project, session_id + '.jsonl') for project in projects]
+    return [path for path in paths if os.path.isfile(path)]
+
+
 def parse_claude(candidate, parsed):
+    """The conversation of a session, or, where it was moved to the background
+    and has none of its own yet, the one it was moved from."""
+    if parsed.state.get('moved'):
+        # the file grew: from here on the session has the conversation itself
+        parsed.restart = True
+        return
+    read_claude(candidate.path, parsed)
+    if parsed.messages or not parsed.reset or parsed.values['last_role']:
+        return
+    previous = claude_moved_from(candidate.id)
+    if not previous:
+        return
+    offset, title = parsed.offset, parsed.values['title']
+    parsed.offset = 0
+    read_claude(previous, parsed)
+    parsed.offset = offset
+    parsed.values['title'] = title or parsed.values['title']
+    parsed.state['moved'] = previous
+
+
+def read_claude(path, parsed):
     """Claude writes a line per event. The few that matter are told apart by
     their bytes before one of them is decoded: requests, tool calls and tool
     output make up nearly all of a file and are never parsed."""
     state = parsed.state
-    for offset, line in read_lines(candidate.path, parsed.offset):
+    for offset, line in read_lines(path, parsed.offset):
         parsed.offset = offset
         if line.startswith(b'{"type":"api-'):
             continue
@@ -1012,7 +1113,12 @@ def parse_claude(candidate, parsed):
                 continue
         else:
             continue
-        if b'"isMeta":true' in line or b'"isSidechain":true' in line:
+        if b'"isSidechain":true' in line:
+            continue
+        # what claude adds on its own is left out, a message another session
+        # or agent-session itself sent is part of the conversation
+        meta = b'"isMeta":true' in line
+        if meta and PEER_MESSAGE not in line:
             continue
         try:
             record = json.loads(line)
@@ -1021,6 +1127,9 @@ def parse_claude(candidate, parsed):
         role = record.get('type')
         message = record.get('message')
         if role not in ('user', 'assistant') or not isinstance(message, dict):
+            continue
+        if record.get('isMeta'):
+            parsed.add('m', role, claude_peer_text(record), prompt=False)
             continue
         text = claude_text(message.get('content')).strip()
         if role == 'user' and text.startswith(CLAUDE_SKIP_USER):
@@ -1678,14 +1787,15 @@ def codex_servers(pids):
     return servers
 
 
-def claude_background_sessions():
+def claude_background_sessions(finished=False):
     """Claude identifies attachable jobs by a short ID separate from the
-    conversation UUID. Older versions only have interactive peers."""
-    if not os.path.isdir(os.path.join(CLAUDE_HOME, 'jobs')) or not which('claude'):
+    conversation UUID. Older versions only have interactive peers. With
+    `finished` also those whose process is gone: attaching wakes them."""
+    if not os.path.isdir(CLAUDE_JOBS) or not which('claude'):
         return []
     try:
-        result = subprocess.run(['claude', 'agents', '--json'], stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=3, check=True)
+        result = subprocess.run(['claude', 'agents', '--json'] + (['--all'] if finished else []),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=True)
         jobs = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as exception:
         verbose(f'claude agents: {exception}')
@@ -1693,8 +1803,24 @@ def claude_background_sessions():
     if not isinstance(jobs, list):
         return []
     return [job for job in jobs if isinstance(job, dict) and job.get('kind') == 'background'
-            and job.get('state') in ('working', 'blocked', 'done')
+            and (finished or job.get('state') in ('working', 'blocked', 'done'))
             and job.get('id') and job.get('sessionId')]
+
+
+def claude_peer_state(peer):
+    return CLAUDE_STATES.get(peer.get('status'), 'open')
+
+
+def claude_job_state(job, peer):
+    """What a background session does. Claude calls one blocked as well that
+    only waits for its first prompt since it was started or moved to the
+    background: its process has been given none, and it is merely open."""
+    status = peer.get('status') if peer else None
+    if status in CLAUDE_STATES:
+        return CLAUDE_STATES[status]
+    if job['state'] == 'blocked' and status == 'idle' and not peer.get('promptedAt'):
+        return 'open'
+    return {'working': 'working', 'blocked': 'waiting'}.get(job['state'], 'open')
 
 
 class Live:
@@ -1706,8 +1832,11 @@ class Live:
         self.detail = {}
         self.pid = {}
         self.path = {}
-        # what a running claude publishes about itself, its inbox among it
+        # what a running claude publishes about itself, its inbox among it. A
+        # session can be open in several of them, each going its own way: the
+        # one used last stands for it, `peers` has all of them
         self.peer = {}
+        self.peers = {}
         self.jobs = {}
         self.servers = {}
         processes = agent_processes() if ('codex' in agents or 'opencode' in agents) else {}
@@ -1716,8 +1845,11 @@ class Live:
             for job in claude_background_sessions():
                 key = ('claude', job['sessionId'])
                 self.jobs[key] = job['id']
-                self.state[key] = {'working': 'working', 'blocked': 'waiting',
-                                   'done': 'open'}[job['state']]
+                hosts = [peer for peer in self.peers.get(key, []) if peer.get('kind') == 'bg']
+                states = [claude_job_state(job, hosts[0] if hosts else None)]
+                states += [claude_peer_state(peer) for peer in self.peers.get(key, [])
+                           if peer.get('kind') != 'bg']
+                self.state[key] = min(states, key=STATE_ORDER.index)
         if 'codex' in agents:
             self.load_codex(processes.get('codex', []))
         if 'opencode' in agents:
@@ -1741,14 +1873,17 @@ class Live:
             # out again, so the start of the process has to agree
             if not session_id or not pid or str(process_start(pid)) != str(peer.get('procStart')):
                 continue
-            key = ('claude', session_id)
-            self.pid[key] = pid
-            self.peer[key] = peer
-            status = peer.get('status')
-            self.state[key] = {'busy': 'working', 'shell': 'working',
-                               'waiting': 'waiting'}.get(status, 'open')
-            if peer.get('waitingFor'):
-                self.detail[key] = str(peer['waitingFor'])
+            self.peers.setdefault(('claude', session_id), []).append(peer)
+        for key, peers in self.peers.items():
+            peers.sort(key=lambda peer: max(
+                peer.get(name) or 0 for name in ('promptedAt', 'startedAt')), reverse=True)
+            self.peer[key] = peers[0]
+            self.pid[key] = peers[0]['pid']
+            self.state[key] = min(map(claude_peer_state, peers), key=STATE_ORDER.index)
+            for peer in peers:
+                if peer.get('waitingFor'):
+                    self.detail[key] = str(peer['waitingFor'])
+                    break
 
     def load_codex(self, pids):
         """A Codex process or app server holds its rollouts open. The last
@@ -2704,9 +2839,101 @@ def launch(agent, command, cwd, tmux=False):
     exec_on_tty(command, cwd)
 
 
-def resume_command(agent, session_id, cwd):
+def shown_command(command, cwd):
+    parts = [part if len(part) <= 200 else part[:60] + '...' for part in command]
+    muted(f'cd -- {shlex.quote(cwd)} && {shlex.join(parts)}')
+
+
+def start_claude_job(arguments, cwd):
+    """Starts a background session of claude and returns the short ID to
+    attach to, None where this claude cannot do that. In a folder that is not
+    trusted yet claude has to ask on the terminal, where its output cannot be
+    read: the job is then the one that was not there before."""
+    command = ['claude', '--bg', '--settings', CLAUDE_IN_PLACE] + arguments
+    shown_command(command, cwd)
+    try:
+        result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=CLAUDE_START_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        # it may have started: a second one in a terminal could split the session
+        fail(f'claude --bg did not answer within {CLAUDE_START_TIMEOUT_SECONDS}s, see claude agents')
+    except OSError as exception:
+        muted(f'Cannot start a background session ({exception}), starting claude in this terminal')
+        return None
+    output = ANSI_PATTERN.sub('', result.stdout + '\n' + result.stderr)
+    if result.returncode == 0:
+        for line in output.splitlines():
+            if line.startswith('note:'):
+                muted(line)
+        match = re.search(r'^backgrounded \S+ ([0-9a-f]+)\b', output, re.MULTILINE)
+        if not match:
+            fail('claude --bg names no session, see claude agents')
+        return match.group(1)
+    if 'not trusted' not in output:
+        muted(f'Cannot start a background session ({single_line(output)[:200]}),'
+              ' starting claude in this terminal')
+        return None
+    before = {job['id'] for job in claude_background_sessions(True)}
+    try:
+        with open('/dev/tty', 'r+b', buffering=0) as tty:
+            started = subprocess.run(command, cwd=cwd, stdin=tty, stdout=tty, stderr=tty)
+    except OSError:
+        fail(single_line(output))
+    if started.returncode != 0:
+        sys.exit(started.returncode)
+    folder = os.path.realpath(cwd)
+    new = [job['id'] for job in claude_background_sessions(True)
+           if job['id'] not in before and os.path.realpath(job.get('cwd') or '') == folder]
+    if len(new) != 1:
+        fail('Cannot tell which background session was started, see claude agents')
+    return new[0]
+
+
+def launch_claude(arguments, cwd, tmux=False):
+    """Starts claude and shows it on this terminal: as a background session
+    this terminal is attached to, or as a process of this terminal."""
+    job = start_claude_job(arguments, cwd) if claude_background else None
+    launch('claude', ['claude', 'attach', job] if job else ['claude'] + arguments, cwd, tmux)
+
+
+def start_agent(agent, cwd, tmux=False):
     if agent == 'claude':
-        return ['claude', '--resume', session_id]
+        launch_claude([], cwd, tmux)
+    else:
+        launch(agent, [agent], cwd, tmux)
+
+
+def claude_conversation_id(view):
+    """The ID claude has the conversation of a session under: that of the
+    session, or of the one it was moved to the background from as long as it
+    was said nothing there. None where that one is gone."""
+    moved = json.loads(view.get('state') or '{}').get('moved')
+    if not moved:
+        return view['id']
+    return os.path.basename(moved)[:-len('.jsonl')] if os.path.isfile(moved) else None
+
+
+def resume_claude(view, cwd, tmux=False):
+    """A background session keeps its ID and its options when it is attached
+    to, also after it was stopped. Any other session becomes one, unless a
+    claude in a terminal has it open: claude would make a copy of it then."""
+    session = ('claude', view['id'])
+    live = Live(['claude'])
+    session_id = view['id']
+    if session in live.pid and session not in live.jobs:
+        launch('claude', ['claude', '--resume', session_id], cwd, tmux)
+        return
+    if session not in live.pid:
+        session_id = claude_conversation_id(view) or session_id
+    if claude_background:
+        for job in claude_background_sessions(True):
+            if job['sessionId'] == session_id:
+                launch('claude', ['claude', 'attach', job['id']], cwd, tmux)
+                return
+    launch_claude(['--resume', session_id], cwd, tmux)
+
+
+def resume_command(agent, session_id, cwd):
     if agent == 'codex':
         return ['codex', 'resume', '-C', cwd, session_id]
     return ['opencode', '--session', session_id]
@@ -2720,7 +2947,10 @@ def resume_session(agent, key, tmux=False):
     if not ask_create_directory(cwd):
         fail(f'Session directory not found: {cwd}')
     require(agent)
-    launch(agent, resume_command(agent, view['id'], cwd), cwd, tmux)
+    if agent == 'claude':
+        resume_claude(view, cwd, tmux)
+    else:
+        launch(agent, resume_command(agent, view['id'], cwd), cwd, tmux)
 
 
 def context_in_tmux(command, path, inline):
@@ -2736,14 +2966,31 @@ def context_in_tmux(command, path, inline):
     return ['sh', '-c', '"$@"; status=$?; rm -f -- "$0"; exit "$status"', path] + command
 
 
+def fork_folder():
+    """Where the transcript for a background session goes: the session may
+    read it long after this terminal is detached, and nothing tells when it
+    did, so the files stay for days and a later fork removes them."""
+    os.makedirs(FORK_FOLDER, mode=0o700, exist_ok=True)
+    for entry in os.scandir(FORK_FOLDER):
+        try:
+            if entry.stat().st_mtime < time.time() - FORK_FILE_DAYS * 86400:
+                os.unlink(entry.path)
+        except OSError:
+            pass
+    return FORK_FOLDER
+
+
 def continue_with_context(agent, target_agent, key, directory, tmux=False):
     """A fresh session of the target agent with the conversation handed over
     as its first prompt: how a fork into another agent works, and one into a
     folder the agent would not look the session up in. A transcript too large
     for a command line stays in its file and the agent is told to read it."""
     content = session_markdown(agent, key)
+    background = target_agent == 'claude' and claude_background
     handle = tempfile.NamedTemporaryFile(
-        'w', suffix='.md', prefix='agent-session-fork.', delete=False)
+        'w', suffix='.md', prefix='agent-session-fork.', delete=False,
+        dir=fork_folder() if background else None)
+    keep = False
     with handle:
         handle.write(f'User wants to continue a previous {agent} session. '
                      f'This is the complete context:\n\n---\n\n{content}\n\n---\n\n'
@@ -2762,6 +3009,18 @@ def continue_with_context(agent, target_agent, key, directory, tmux=False):
             'codex': ['codex', '-C', directory, prompt],
             'opencode': ['opencode', '--prompt', prompt],
         }[target_agent]
+        # a background session outlives this terminal, and may run even where
+        # its start seemed to fail: a file it has to read stays
+        keep = background and not inline
+        job = start_claude_job([prompt], directory) if background else None
+        if job:
+            if inline:
+                os.unlink(handle.name)
+                keep = True
+            launch(target_agent, ['claude', 'attach', job], directory, tmux)
+            return
+        # an agent in this terminal has read the file when it ends
+        keep = False
         if tmux:
             # the file is removed there; here only where the start failed
             exec_in_tmux(target_agent, context_in_tmux(command, handle.name, inline), directory)
@@ -2774,15 +3033,16 @@ def continue_with_context(agent, target_agent, key, directory, tmux=False):
         with open('/dev/tty', 'r+b', buffering=0) as tty:
             subprocess.run(command, stdin=tty, stdout=tty, stderr=tty)
     finally:
-        os.unlink(handle.name)
+        if not keep:
+            os.unlink(handle.name)
 
 
 def fork_session(agent, key, target_agent, directory, tmux=False):
     """Continues the session in the chosen folder the shortest way the CLIs
-    allow: codex takes the working root as an argument and forks natively
-    anywhere, claude and opencode look a session up by the folder they run in
-    and fork natively only in the folder of the session. Everything else
-    starts fresh with the conversation as context."""
+    allow: codex takes the working root as an argument, claude finds a session
+    from any folder as long as only one has it, and opencode forks natively
+    only in the folder of the session. Everything else starts fresh with the
+    conversation as context."""
     require(target_agent)
     if not directory:
         fail('Directory not found')
@@ -2793,8 +3053,11 @@ def fork_session(agent, key, target_agent, directory, tmux=False):
         same_folder = view['cwd'] and resolve_directory(view['cwd']) == resolve_directory(directory)
         if agent == 'codex':
             launch(agent, ['codex', 'fork', '-C', directory, view['id']], directory, tmux)
-        if agent == 'claude' and same_folder:
-            launch(agent, ['claude', '--resume', view['id'], '--fork-session'], directory, tmux)
+        if agent == 'claude':
+            session_id = claude_conversation_id(view)
+            if session_id and (same_folder or len(claude_session_files(session_id)) == 1):
+                launch_claude(['--resume', session_id, '--fork-session'], directory, tmux)
+                return
         if agent == 'opencode' and same_folder:
             launch(agent, ['opencode', '--session', view['id'], '--fork'], directory, tmux)
     continue_with_context(agent, target_agent, key, directory, tmux)
@@ -2948,35 +3211,53 @@ def stop_codex_thread(live, pid, session_id):
 
 def terminate_session(agent, key, wait=False):
     """Stop managed sessions through their agent. Signal only standalone
-    processes and wait for exit before takeover."""
+    processes, every one that has the session open, and wait for their exit
+    before takeover."""
     _, _, view = ensured_session(agent, key)
     live = Live([agent])
     session = (agent, view['id'])
     pid = live.pid.get(session)
+    pids = [peer['pid'] for peer in live.peers.get(session, [])] or ([pid] if pid else [])
     if session in live.jobs:
         try:
             subprocess.run([require('claude'), 'stop', live.jobs[session]], check=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as exception:
             fail(f'Cannot stop Claude session: {exception}')
-        return True
-    if not pid:
+        # what is left are terminals that resumed the session on their own
+        pids = [peer['pid'] for peer in live.peers.get(session, []) if peer.get('kind') != 'bg']
+        if not pids:
+            return True
+    if not pids:
         fail('Session is not running')
     if agent == 'codex' and pid in live.servers:
         stop_codex_thread(live, pid, view['id'])
         return True
     # Never signal a shared process even if we didn't recognize its server.
-    shared = sum(1 for other in live.pid.values() if other == pid)
-    if shared > 1:
-        fail(f'Process {pid} runs {shared} sessions, not terminating it')
-    start = process_start(pid)
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    for pid in pids:
+        shared = sum(1 for other in live.pid.values() if other == pid)
+        if shared > 1:
+            fail(f'Process {pid} runs {shared} sessions, not terminating it')
+    started = [(pid, process_start(pid)) for pid in pids]
+    signalled = 0
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            fail(f'Not allowed to terminate process {pid}')
+        signalled += 1
+        muted(f'Sent SIGTERM to {agent} (PID {pid})')
+    if not signalled:
         fail('Session is not running')
-    except PermissionError:
-        fail(f'Not allowed to terminate process {pid}')
-    muted(f'Sent SIGTERM to {agent} (PID {pid})')
-    if not wait or wait_exit(pid, start, TERMINATE_WAIT_SECONDS):
+    # every one of them is asked about, also after a no to one before
+    return not wait or all([exited_or_killed(agent, pid, start) for pid, start in started])
+
+
+def exited_or_killed(agent, pid, start):
+    """Whether the process is gone, after SIGTERM or, where that is not
+    enough and the user agrees, after SIGKILL."""
+    if wait_exit(pid, start, TERMINATE_WAIT_SECONDS):
         return True
     # an agent that ignores SIGTERM is killed only when asked to
     require('prompt-no-yes')
@@ -3140,8 +3421,95 @@ def send_with_claude(peer, text):
                                        f'claude exited with {result.returncode}'))
 
 
+def prompt_recorded(path, offset, text):
+    """Whether claude noted the prompt in the session since offset."""
+    try:
+        for _, line in read_lines(path, offset):
+            if b'"enqueue"' not in line and b'"type":"user"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            content = record.get('content')
+            if content is None and isinstance(record.get('message'), dict):
+                content = claude_text(record['message'].get('content'))
+            if isinstance(content, str) and content.strip() == text.strip():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def send_as_prompt(view, text):
+    """Hands text to a background session as what the user typed, which claude
+    only does on a terminal, before it attaches to the session: so it gets a
+    terminal nobody sees, taken away again once it says that the prompt was
+    sent. Raises ValueError where it was not sent, with the reason, and
+    TimeoutError where that cannot be told."""
+    if '\0' in text or len(text.encode()) >= ARGUMENT_MAX_BYTES:
+        raise ValueError('it does not fit on a command line')
+    command = [require('claude'), '--resume', view['id'], '--', text]
+    cwd = view['cwd'] if view['cwd'] and os.path.isdir(view['cwd']) else os.getcwd()
+    try:
+        offset = os.path.getsize(view['path'])
+    except OSError:
+        offset = 0
+    pid, terminal = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(cwd)
+            os.execvp(command[0], command)
+        finally:
+            os._exit(127)
+    output = b''
+    ended = False
+    try:
+        # as large as no other terminal of the session, which would have to
+        # shrink to this one
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 200, 500, 0, 0))
+        deadline = time.monotonic() + SEND_PROMPT_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if not select.select([terminal], [], [], 0.2)[0]:
+                continue
+            try:
+                data = os.read(terminal, 65536)
+            except OSError:
+                data = b''
+            if not data:
+                ended = True
+                break
+            output += data
+            if b'Sent your prompt' in TERMINAL_PATTERN.sub(b'', output):
+                return
+    finally:
+        # without its terminal it ends; the session goes on without it
+        os.close(terminal)
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, number)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 2
+            while (gone := os.waitpid(pid, os.WNOHANG)[0]) == 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if gone:
+                break
+        else:
+            os.waitpid(pid, 0)
+    if prompt_recorded(view['path'], offset, text):
+        return
+    said = single_line(TERMINAL_PATTERN.sub(b'', output).decode(errors='replace'))
+    if not ended:
+        raise TimeoutError(f'claude did not confirm it within {SEND_PROMPT_TIMEOUT_SECONDS}s')
+    reason = re.search(r'not sent to it: (.*?)\. Run ', said)
+    raise ValueError(reason.group(1) if reason else said[:200] or 'claude ended without a word')
+
+
 def send_message(agent, key, text):
-    """Sends text to the running claude of the session, as a message it takes
+    """Sends text to the running claude of the session. A background session
+    gets it as a prompt of the user. Any other claude, and one that does not
+    take the prompt, gets it as a message of another session, which it takes
     up once its turn is done: straight into its inbox, and where that fails
     through a claude that delivers it with SendMessage."""
     if agent != 'claude':
@@ -3154,6 +3522,22 @@ def send_message(agent, key, text):
     if not pid:
         fail('Session is not running')
     peer = live.peer.get((agent, view['id']), {})
+    job = live.jobs.get((agent, view['id']))
+    if job:
+        try:
+            send_as_prompt(view, text)
+            muted(f'Sent the prompt to claude (background session {job})')
+            return
+        except TimeoutError as exception:
+            # sent again it could arrive twice
+            fail(f'The prompt may not have arrived: {exception}')
+        except ValueError as exception:
+            muted(f'claude did not take it as a prompt ({exception}), leaving it as a message')
+        hosts = [peer for peer in live.peers[(agent, view['id'])] if peer.get('kind') == 'bg']
+        peer = hosts[0] if hosts else peer
+        pid = peer['pid']
+    elif len(live.peers.get((agent, view['id']), [])) > 1:
+        muted('The session is open more than once, sending to the claude used last')
     # a message too large for the inbox is too large for SendMessage as well
     claude_message_lines('0' * 32, text)
     try:
@@ -4347,7 +4731,7 @@ def completion(arguments):
     if previous not in SESSION_ACTIONS:
         print('-h --help -a --agent -l --last -n --limit -d --days -A --all-directories '
               '-c --current-directory -o --open -R --recent --repo --reviews -p --print '
-              '-P --prompt-column -g --grep -i --igrep -r --raw -N --new --tmux --no-tmux '
+              '-P --prompt-column -g --grep -i --igrep -r --raw -N --new --tmux --no-tmux --no-background '
               + ' '.join(SESSION_ACTIONS) + ' '
               '-m --message --index --verbose')
     for candidate in discover(agents, 0):
@@ -4363,7 +4747,7 @@ def preselected_agents():
 
 
 def main(argv):
-    global verbose_enabled
+    global verbose_enabled, claude_background
     options = Options()
     options.agents = preselected_agents()
     options.raw = False
@@ -4457,6 +4841,8 @@ def main(argv):
             if tmux is not None and tmux != (argument == '--tmux'):
                 fail('--tmux and --no-tmux cannot be used together')
             tmux = argument == '--tmux'
+        elif argument == '--no-background':
+            claude_background = False
         elif argument in SESSION_ACTIONS or argument in ('-N', '--new'):
             if direct:
                 fail(f'{direct} cannot be used with {argument}')
@@ -4548,6 +4934,8 @@ def main(argv):
             fail('--tmux and --no-tmux require --new, --resume, --connect or --fork')
         if tmux:
             require('tmux')
+    if not claude_background and direct not in ('--new', '--resume', '--fork'):
+        fail('--no-background requires --new, --resume or --fork')
     if direct:
         for given, name in ((session_id, 'SESSION'), (last, '--last'), (options.grep, '--grep'),
                             (options.igrep, '--igrep'), (options.print, '--print'), (index_only, '--index')):
@@ -4575,7 +4963,7 @@ def main(argv):
     elif direct == '--new':
         agent, tmux = new_agent(options.agents, tmux=tmux)
         if agent:
-            launch(agent, [agent], options.launch_directory, tmux)
+            start_agent(agent, options.launch_directory, tmux)
     elif direct:
         # the session is named, so it is looked for wherever it was recorded
         candidate = find_session(options, target_id, True)
