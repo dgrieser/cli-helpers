@@ -51,7 +51,7 @@ APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
 # teamviewer, spotify, himalaya, wireplumber, glow, sublime-text, jq, qwen), the dconf
 # settings of extensions and apps, the Chrome settings and search engines,
 # systemd user units, a cron file and the Files and Eye of GNOME plugins
-CONFIGDIRS := launcher clip-history yazi powerline-shell claude codex opencode zed terminator gradia gimp vim rquickshare \
+CONFIGDIRS := launcher fontconfig clip-history yazi powerline-shell claude codex opencode zed terminator gradia gimp vim rquickshare \
 	cam-settings screen-color git streamdown mimeapps zoom teamviewer spotify spotify-user himalaya \
 	wireplumber wireplumber-radeon glow sublime-text jq qwen dconf chrome systemd-user cron nautilus-python eog
 # a shell pipe, not a list: config file names can hold spaces (Sublime Text's)

@@ -11,7 +11,7 @@
 # Ptyxis (GNOME's monospace font where it uses the system's). 0xProto Launcher
 # is 0xProto Nerd Font Mono with a line 1.25 times the font size instead of
 # 1.56, which updater makes with font-line-height when it installs the Nerd Fonts
-font = 0xProto Launcher 11
+font = 0xProto Launcher 12
 
 # the prompt of bash, followed by a space; bash's escapes work (\w for the
 # directory), and a spec of color-parse in braces colors it from there on

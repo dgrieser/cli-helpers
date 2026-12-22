@@ -2322,6 +2322,8 @@ nerd_fonts_launcher_copy() {
     local source
     local stale=0
     [ -e "${sources[0]}" ] || return 0
+    # Existing copies also need the rule for VTE's cached m glyph.
+    config_update fontconfig "${CURRENT_USER_HOME}/.config/fontconfig" || return 1
     for source in "${sources[@]}"; do
         [ "${source}" -nt "${font_dir}/0xProtoLauncher-${source##*-}" ] && stale=1
     done
