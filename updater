@@ -506,7 +506,7 @@ apt_add_with_repo() {
         local tmp_key_file
         tmp_key_file="$(mktemp --suffix "${repo_key_ext}")"
         [ "${verbose}" -eq 1 ] && echo "+ curl -fsSL ${repo_key_url} > ${tmp_key_file}" 1>&2
-        if ! curl -fsSL "${repo_key_url}" > "${tmp_key_file}"; then
+        if ! curl_retry -fsSL "${repo_key_url}" > "${tmp_key_file}"; then
             rm -f "${tmp_key_file}"
             return 1
         fi
@@ -832,7 +832,7 @@ gnome_extension_update() {
     local tmp_zip
 
     shell_version="$(gnome-shell --version | grep -oE '[0-9]+' | head -n 1)"
-    if ! info="$(curl -fsS "${ego_url}/extension-info/?uuid=${uuid}&shell_version=${shell_version}")"; then
+    if ! info="$(curl_retry -fsS "${ego_url}/extension-info/?uuid=${uuid}&shell_version=${shell_version}")"; then
         error "No version of ${uuid} for GNOME Shell ${shell_version} on ${ego_url}"
         return 1
     fi
@@ -848,7 +848,7 @@ gnome_extension_update() {
             tmp_zip="$(mktemp --suffix .zip)" || return 1
             trap 'rm -f "${tmp_zip}"; trap - RETURN' RETURN
             verbose "curl -fsSL ${ego_url}${download_url} -o ${tmp_zip}"
-            curl -fsSL "${ego_url}${download_url}" -o "${tmp_zip}" || return 1
+            curl_retry -fsSL "${ego_url}${download_url}" -o "${tmp_zip}" || return 1
             chmod 644 "${tmp_zip}"
             verbose "${SUDO_USER} gnome-extensions install --force ${tmp_zip}"
             ${SUDO_USER} gnome-extensions install --force "${tmp_zip}" || return 1
@@ -1530,7 +1530,7 @@ flatpak_update() {
     fi
 }
 
-# curl_update [--session] PKG URL [ARG...]: pipe the install script at URL into bash,
+# curl_update [--session] PKG URL [ARG...]: feed the install script at URL into bash,
 # with ARGs for the script
 # --session: a script that runs as the other user gets the session bus of that user,
 #            which sudo removes from the environment (e.g. to reach the keyring)
@@ -1546,14 +1546,11 @@ curl_update() {
     [ -z "${pkg}" ] && echo "ERROR: curl_update requires a package name" 1>&2 && return 1
     needs packages curl || return $(( $? == 3 ? 0 : 1 ))
     require_cmd curl || return 1
-    curl_args=( "--fail" "--location" )
-    [ "${verbose}" -eq 0 ] && curl_args+=( "--silent" "--show-error" )
-    curl_args+=( "${url}" )
     if [ "${dry_run}" -eq 0 ]; then
-        [ "${verbose}" -eq 1 ] && echo "+ curl ${curl_args[*]} | ${SUDO_USER} ${shell[*]} -s -- ${*}" 1>&2
-        curl "${curl_args[@]}" | ${SUDO_USER} "${shell[@]}" -s -- "${@}"
+        verbose "curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
+        curl_script "${url}" ${SUDO_USER} "${shell[@]}" -s -- "${@}"
     else
-        echo "+ curl ${curl_args[*]} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
+        echo "+ curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
     fi
 }
 
@@ -1587,7 +1584,7 @@ install_nodejs() {
     local node_latest
     local node_installed
 
-    latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${nvm_repo_url}/releases/latest")" || return 1
+    latest_url="$(curl_retry -fsSLI -o /dev/null -w '%{url_effective}' "${nvm_repo_url}/releases/latest")" || return 1
     nvm_version="${latest_url##*/}"
     if [[ ! "${nvm_version}" =~ ^v[0-9.]+$ ]]; then
         error "Failed to get latest version of nvm from ${latest_url}"
@@ -1619,7 +1616,7 @@ install_nodejs() {
     if [ "${installed_nvm_version}" != "${nvm_version}" ]; then
         echo "${APP_NAME}: Installing nvm ${installed_nvm_version} -> ${nvm_version}..." 1>&2
         verbose "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh | ${SUDO_USER} bash"
-        curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh" | ${SUDO_USER} bash || return 1
+        curl_script "https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh" ${SUDO_USER} bash || return 1
         nvm_load || { error "nvm not found in ${NVM_DIR} after install"; return 1; }
     fi
 
@@ -2071,6 +2068,7 @@ software-039-qemu@dev@gui() { apt_upgrade qemu-system qemu-utils ovmf swtpm spic
 software-040-flatpak@base@gui() { flatpak_update; }
 software-041-vim@base() {
     local plug="${CURRENT_USER_HOME}/.vim/autoload/plug.vim"
+    local plug_content
     needs packages vim || return $(( $? == 3 ? 0 : 1 ))
     # the plugins the vimrc uses: Codeium (its status in the statusline, sign in
     # once with :Codeium Auth, or setup.sh restores its API key from the
@@ -2084,8 +2082,10 @@ software-041-vim@base() {
             echo "Would download vim-plug to ${plug}" 1>&2
         else
             needs packages curl || return $(( $? == 3 ? 0 : 1 ))
-            verbose "${SUDO_USER} curl -fsSL --create-dirs -o ${plug} https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim"
-            ${SUDO_USER} curl -fsSL --create-dirs -o "${plug}" "https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim" || return 1
+            verbose "curl -fsSL https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim | ${SUDO_USER} tee ${plug}"
+            plug_content="$(curl_retry -fsSL "https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim")" || return 1
+            ${SUDO_USER} mkdir -p "$(dirname "${plug}")" || return 1
+            printf '%s\n' "${plug_content}" | ${SUDO_USER} tee "${plug}" > /dev/null || return 1
         fi
     fi
     # ~/.vimrc and ~/.vim/plugin/jq-lsp.vim, merged into the user's
@@ -2216,7 +2216,7 @@ software-059-swagger-codegen@dev() {
     local installed_version
     local tmp_jar
 
-    version="$(curl -fsSL "${maven_url}/maven-metadata.xml" | grep -oP '(?<=<release>)[^<]+')"
+    version="$(curl_retry -fsSL "${maven_url}/maven-metadata.xml" | grep -oP '(?<=<release>)[^<]+')"
     if [ -z "${version}" ]; then
         error "Failed to get latest version of swagger-codegen from ${maven_url}"
         return 1
@@ -2235,7 +2235,7 @@ software-059-swagger-codegen@dev() {
     tmp_jar="$(mktemp --suffix .jar)" || return 1
     trap 'rm -f "${tmp_jar}"; trap - RETURN' RETURN
     verbose "curl -fsSL ${maven_url}/${version}/swagger-codegen-cli-${version}.jar -o ${tmp_jar}"
-    curl -fsSL "${maven_url}/${version}/swagger-codegen-cli-${version}.jar" -o "${tmp_jar}" || return 1
+    curl_retry -fsSL "${maven_url}/${version}/swagger-codegen-cli-${version}.jar" -o "${tmp_jar}" || return 1
     ${SUDO} install -D -m 0644 "${tmp_jar}" "${jar_path}" || return 1
     printf '#!/bin/sh\nexec java -jar %s "$@"\n' "${jar_path}" | ${SUDO} tee "${bin_path}" > /dev/null || return 1
     ${SUDO} chmod 755 "${bin_path}" || return 1
@@ -2357,7 +2357,7 @@ software-110-nerd-fonts@base@gui() {
     font_dir="${CURRENT_USER_HOME}/.local/share/fonts"
     version_file="${font_dir}/.nerd-fonts-version"
 
-    latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${repo_url}/releases/latest")" || return 1
+    latest_url="$(curl_retry -fsSLI -o /dev/null -w '%{url_effective}' "${repo_url}/releases/latest")" || return 1
     version="${latest_url##*/}"
     if [[ ! "${version}" =~ ^v[0-9.]+$ ]]; then
         error "Failed to get latest version of Nerd Fonts from ${latest_url}"
@@ -2382,7 +2382,7 @@ software-110-nerd-fonts@base@gui() {
     for font in "${fonts[@]}"; do
         echo "${APP_NAME}: Installing Nerd Font ${font} ${version}..." 1>&2
         verbose "curl -fsSL ${repo_url}/releases/download/${version}/${font}.tar.xz | ${SUDO_USER} tar -xJf - -C ${font_dir} --wildcards '*.ttf'"
-        curl -fsSL "${repo_url}/releases/download/${version}/${font}.tar.xz" \
+        curl_retry -fsSL "${repo_url}/releases/download/${version}/${font}.tar.xz" \
             | ${SUDO_USER} tar -xJf - -C "${font_dir}" --wildcards '*.ttf' \
             || return 1
     done
@@ -2461,7 +2461,7 @@ software-130-slack@comms@gui() {
     # again unless /etc/default/slack turns that off
     slack_repo_remove || return 1
 
-    slack_release_response="$(curl -sS "${slack_release_url}")" || return 1
+    slack_release_response="$(curl_retry -sS "${slack_release_url}")" || return 1
     version="$(echo "${slack_release_response}" | jq -r '.version // empty')"
     slack_deb_url="$(echo "${slack_release_response}" | jq -r '.download_url // empty')"
     if [[ ! "${version}" =~ ^[0-9\.]+$ ]] || [[ "${slack_deb_url}" != https://* ]]; then
@@ -2482,7 +2482,7 @@ software-130-slack@comms@gui() {
         echo "${APP_NAME}: Update available for Slack ${installed_version} -> ${version}" 1>&2
         slack_deb_file_path="$(mktemp --suffix ".deb")" || return 1
         trap 'rm -f "${slack_deb_file_path}"; trap - RETURN' RETURN
-        if ! curl -fL "${slack_deb_url}" -o "${slack_deb_file_path}"; then
+        if ! curl_retry -fL "${slack_deb_url}" -o "${slack_deb_file_path}"; then
             error "Failed to download latest version of Slack from ${slack_deb_url}"
             return 1
         fi
@@ -2758,7 +2758,7 @@ software-256-ipod-shuffle-4g@media() {
     tmp_file="$(mktemp)" || return 1
     trap 'rm -f "${tmp_file}"; trap - RETURN' RETURN
     verbose "curl -fsSL ${url} -o ${tmp_file}"
-    curl -fsSL "${url}" -o "${tmp_file}" || return 1
+    curl_retry -fsSL "${url}" -o "${tmp_file}" || return 1
     if cmp -s "${tmp_file}" "${bin_path}"; then
         echo "${APP_NAME}: ipod-shuffle-4g is up to date" 1>&2
         return 0
@@ -2927,7 +2927,7 @@ software-330-zoom@comms@gui() {
     local version
     local installed_version
 
-    zoom_rest_response="$(curl -sS "${zoom_rest_url}")" || return 1
+    zoom_rest_response="$(curl_retry -sS "${zoom_rest_url}")" || return 1
     version="$(echo "${zoom_rest_response}" | jq -r '.result.downloadVO.zoom.version')"
     if [ -z "${version}" ] || [[ ! "${version}" =~ ^[0-9\.]+$ ]]; then
         error "Failed to get latest version of Zoom"
@@ -2946,7 +2946,7 @@ software-330-zoom@comms@gui() {
     else
         echo "${APP_NAME}: Update available for Zoom ${installed_version} -> ${version}" 1>&2
         trap 'rm -f "${zoom_deb_file_path}"; trap - RETURN' RETURN
-        if ! curl -L "${zoom_client_url}/${version}/${zoom_deb_file_name}" -o "${zoom_deb_file_path}"; then
+        if ! curl_retry -L "${zoom_client_url}/${version}/${zoom_deb_file_name}" -o "${zoom_deb_file_path}"; then
             error "Failed to download latest version of Zoom from ${zoom_client_url}"
             return 1
         fi
@@ -3153,7 +3153,7 @@ software-365-kubectl@dev@k8s() {
     require_cmd curl || return 1
     local stable
     local minor
-    stable="$(curl -fsSL https://dl.k8s.io/release/stable.txt)" || return 1
+    stable="$(curl_retry -fsSL https://dl.k8s.io/release/stable.txt)" || return 1
     if [[ ! "${stable}" =~ ^(v[0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
         error "Unexpected kubernetes stable version: ${stable}"
         return 1
@@ -3256,7 +3256,7 @@ software-435-chatgpt@agents@gui() {
     # --max-filesize stops a server that ignores the range and sends all of it
     chatgpt_head_file_path="$(mktemp --suffix ".deb")" || return 1
     trap 'rm -f "${chatgpt_head_file_path}" "${chatgpt_deb_file_path}"; trap - RETURN' RETURN
-    if ! curl -fsSL -r 0-262143 --max-filesize 1048576 "${chatgpt_deb_url}" -o "${chatgpt_head_file_path}"; then
+    if ! curl_retry -fsSL -r 0-262143 --max-filesize 1048576 "${chatgpt_deb_url}" -o "${chatgpt_head_file_path}"; then
         error "Failed to get latest version of ChatGPT from ${chatgpt_deb_url}"
         return 1
     fi
@@ -3282,7 +3282,7 @@ software-435-chatgpt@agents@gui() {
     else
         echo "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}" 1>&2
         chatgpt_deb_file_path="$(mktemp --suffix ".deb")" || return 1
-        if ! curl -fL "${chatgpt_deb_url}" -o "${chatgpt_deb_file_path}"; then
+        if ! curl_retry -fL "${chatgpt_deb_url}" -o "${chatgpt_deb_file_path}"; then
             error "Failed to download latest version of ChatGPT from ${chatgpt_deb_url}"
             return 1
         fi
@@ -3306,7 +3306,7 @@ software-445-ollama@dev() {
     local version
     local installed_version
 
-    latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/ollama/ollama/releases/latest")" || return 1
+    latest_url="$(curl_retry -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/ollama/ollama/releases/latest")" || return 1
     version="${latest_url##*/v}"
     if [[ ! "${version}" =~ ^[0-9.]+$ ]]; then
         error "Failed to get latest version of Ollama from ${latest_url}"
@@ -3334,7 +3334,7 @@ software-445-ollama@dev() {
     bin_dir_mode="$(stat -c '%a' "${bin_dir}")" || return 1
     # the install script sets up /usr/local and the ollama systemd service, so it runs as root
     verbose "curl -fsSL https://ollama.com/install.sh | ${SUDO} sh"
-    curl -fsSL "https://ollama.com/install.sh" | ${SUDO} sh || rc=1
+    curl_script "https://ollama.com/install.sh" ${SUDO} sh || rc=1
     verbose "chown ${bin_dir_owner} ${bin_dir}"
     ${SUDO} chown "${bin_dir_owner}" "${bin_dir}" || rc=1
     verbose "chmod ${bin_dir_mode} ${bin_dir}"
@@ -3365,7 +3365,7 @@ software-450-aws@dev() {
         mkdir -p "${aws_target_parent_folder}" || return 1
         trap '${SUDO} rm -rf "${aws_file_path}" "${aws_folder_path}" "${aws_target_parent_folder}"; trap - RETURN' RETURN
     fi
-    curl -sS -L "${aws_url}" -o "${aws_file_path}" || return 1
+    curl_retry -sS -L "${aws_url}" -o "${aws_file_path}" || return 1
     unzip "${aws_file_path}" -d "${aws_folder_path}" || return 1
     install_args=("--install-dir" "${aws_target_parent_folder}/${aws_name}" "--bin-dir" "${aws_target_parent_folder}/bin")
     [ -d "${aws_target_parent_folder}/${aws_name}" ] && install_args+=("--update")
@@ -3446,7 +3446,7 @@ software-460-aws-v1@dev() {
         mkdir -p "${aws_target_parent_folder}" || return 1
         trap '${SUDO} rm -rf "${aws_file_path}" "${aws_folder_path}" "${aws_target_parent_folder}"; trap - RETURN' RETURN
     fi
-    curl -sS -L "${aws_url}" -o "${aws_file_path}" || return 1
+    curl_retry -sS -L "${aws_url}" -o "${aws_file_path}" || return 1
     unzip "${aws_file_path}" -d "${aws_folder_path}" || return 1
     # its shebang wants "python", which recent Ubuntu does not ship
     ${SUDO} python3 "${aws_folder_path}/awscli-bundle/install" \
@@ -3545,7 +3545,7 @@ software-550-go@dev() {
         i386) go_arch="386" ;;
     esac
 
-    release_json="$(curl -fsSL "${go_dl_url}/?mode=json")" || return 1
+    release_json="$(curl_retry -fsSL "${go_dl_url}/?mode=json")" || return 1
     version="$(echo "${release_json}" | jq -r '.[0].version')"
     file_name="$(echo "${release_json}" | jq -r --arg arch "${go_arch}" '.[0].files[] | select(.os == "linux" and .arch == $arch and .kind == "archive") | .filename')"
     sha256="$(echo "${release_json}" | jq -r --arg arch "${go_arch}" '.[0].files[] | select(.os == "linux" and .arch == $arch and .kind == "archive") | .sha256')"
@@ -3573,7 +3573,7 @@ software-550-go@dev() {
 
     echo "${APP_NAME}: Installing Go ${installed_version} -> ${version}..." 1>&2
     verbose "curl -fsSL ${go_dl_url}/${file_name} | ${SUDO_USER} tee ${staging_dir}/${file_name}"
-    curl -fsSL "${go_dl_url}/${file_name}" | ${SUDO_USER} tee "${staging_dir}/${file_name}" > /dev/null || return 1
+    curl_retry -fsSL "${go_dl_url}/${file_name}" | ${SUDO_USER} tee "${staging_dir}/${file_name}" > /dev/null || return 1
     if [ "$(sha256sum "${staging_dir}/${file_name}" | cut -d' ' -f1)" != "${sha256}" ]; then
         error "Checksum mismatch for ${file_name}"
         return 1
@@ -3694,7 +3694,7 @@ software-565-rustup@dev() {
     fi
     # ~/.profile and ~/.bashrc already source ~/.cargo/env
     verbose "curl -fsSL https://sh.rustup.rs | ${SUDO_USER} sh -s -- -y --no-modify-path"
-    curl -fsSL "https://sh.rustup.rs" | ${SUDO_USER} sh -s -- -y --no-modify-path
+    curl_script "https://sh.rustup.rs" ${SUDO_USER} sh -s -- -y --no-modify-path
 }
 software-570-gitlab-timelogs@dev() { cargo_install_update gitlab-timelogs; }
 # powerline_drop_cwd CONFIG: removes the stock "cwd" segment from the user's prompt
@@ -3893,6 +3893,9 @@ fi
 local_config_library="$(dirname "$(readlink -f "${0}")")/lib/cli-helpers/local-config"
 [ -r "${local_config_library}" ] || local_config_library="/usr/local/lib/cli-helpers/local-config"
 . "${local_config_library}"
+curl_library="$(dirname "$(readlink -f "${0}")")/lib/cli-helpers/lib-curl"
+[ -r "${curl_library}" ] || curl_library="/usr/local/lib/cli-helpers/lib-curl"
+. "${curl_library}" || fail "Failed to load ${curl_library}"
 
 
 if [ "${dry_run}" -eq 0 ]; then

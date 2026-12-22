@@ -38,7 +38,7 @@ EXTENSION_UUIDS := cli-helpers-window-bridge@dgrieser.de cli-helpers-overview-ti
 # the folder the extension zips are packaged into, one <uuid>.shell-extension.zip each
 EXTENSION_ZIPDIR ?= /tmp
 SHAREDDIR := lib/cli-helpers
-SHARED := lib-desktop lib-clipboard gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config review-agents review-models.json review_comments.py opencode-mittwald-models pip-packages chrome-profile browser-audio-record.js codex-argv0.mjs \
+SHARED := lib-desktop lib-clipboard lib-curl gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config review-agents review-models.json review_comments.py opencode-mittwald-models pip-packages chrome-profile browser-audio-record.js codex-argv0.mjs \
 	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview clip-plugins
 # the app definitions of app-shortcut, one YAML file per app
 APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))

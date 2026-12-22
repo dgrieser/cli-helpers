@@ -1,6 +1,10 @@
 #!/bin/bash
 
 APP_NAME="$(basename "${0}")"
+curl_library="$(dirname "$(readlink -f "${0}")")/lib/cli-helpers/lib-curl"
+[ -r "${curl_library}" ] || curl_library="/usr/local/lib/cli-helpers/lib-curl"
+# shellcheck source=lib/cli-helpers/lib-curl
+. "${curl_library}" || { echo "ERROR: Failed to load ${curl_library}" 1>&2; exit 1; }
 
 
 function usage() {
@@ -177,7 +181,7 @@ function api_curl() {
         [ -z "${token}" ] && command -v glab &> /dev/null && token="$(glab config get token --host "${host}" 2> /dev/null)"
         [ -n "${token}" ] && curl_args+=( "-H" "PRIVATE-TOKEN: ${token}" )
     fi
-    curl "${curl_args[@]}" "${@}"
+    curl_retry "${curl_args[@]}" "${@}"
 }
 
 # api_get PROJECT ENDPOINT: the response of the REST API of the project's host
@@ -411,13 +415,19 @@ function store_cached_pattern() {
 # its file in MANUAL_ARTIFACT, since its name need not match the patterns
 function manual_download() {
     local manual_dir="${tmpfolder}/manual"
+    local file_name
     MANUAL_DOWNLOAD=1
     echo 1>&2
     download_url="$(prompt-input "Please provide download URL:")"
     [ -z "${download_url}" ] && abort
     rm -rf "${manual_dir}"
     mkdir -p "${manual_dir}" || fail "Failed to create '${manual_dir}'"
-    (cd "${manual_dir}" && curl -fL -O "${download_url}") || fail "Failed to download ${download_url}"
+    # the name curl -O takes: the last part of the path, without query and fragment
+    file_name="${download_url%%[?#]*}"
+    file_name="${file_name#*://}"
+    [[ "${file_name}" == */* ]] && file_name="${file_name##*/}" || file_name=""
+    [ -z "${file_name}" ] && fail "No file name in ${download_url}"
+    curl_retry -fL -o "${manual_dir}/${file_name}" "${download_url}" || fail "Failed to download ${download_url}"
     MANUAL_ARTIFACT="$(find "${manual_dir}" -mindepth 1 -maxdepth 1 -type f | head -n 1)"
     [ -z "${MANUAL_ARTIFACT}" ] && fail "Nothing downloaded from ${download_url}"
     return 0

@@ -1,0 +1,106 @@
+#!/bin/bash
+
+# curl_retry ARG...: curl --fail with ARGs, tried again after a dropped connection
+# or a temporary server error. A download continues where it stopped, unless the
+# file changed on the server (ETag). Without "-o FILE" the body is written to
+# stdout once it is complete, so a pipe never gets a partial or repeated one.
+# Only the separate form "-o FILE" is recognized, not "-oFILE" or "--output"
+curl_retry() {
+    local max_attempts=5
+    local attempt
+    local rc
+    local arg
+    local previous=""
+    local output=""
+    local body
+    local resumable=1
+    local status
+    local etag
+    local validator=""
+    local tmp_dir
+    local -a args
+
+    for arg in "${@}"; do
+        [ "${previous}" = "-o" ] && output="${arg}"
+        [ "${arg}" = "-r" ] && resumable=0
+        previous="${arg}"
+    done
+    tmp_dir="$(mktemp -d)" || return 1
+    body="${output:-${tmp_dir}/body}"
+    # nothing of an older file may be taken for the start of the download
+    if [ "${body}" = "/dev/null" ]; then
+        resumable=0
+    elif ! : > "${body}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+
+    for (( attempt = 1; ; attempt++ )); do
+        args=( "--fail" "-D" "${tmp_dir}/headers" )
+        [ -z "${output}" ] && args+=( "-o" "${body}" )
+        if [ -n "${validator}" ] && [ -s "${body}" ]; then
+            args+=( "-C" "-" "-H" "If-Range: ${validator}" )
+        fi
+        : > "${tmp_dir}/headers"
+        rc=0
+        # stdout is what -w prints, which a failed attempt prints as well
+        curl "${args[@]}" "${@}" > "${tmp_dir}/stdout" || rc=$?
+        [ "${rc}" -eq 0 ] && break
+
+        # of the last response, after any redirects
+        status="$(tr -d '\r' < "${tmp_dir}/headers" \
+            | awk '/^HTTP\// { status = $2 } END { print status }')"
+        etag="$(tr -d '\r' < "${tmp_dir}/headers" \
+            | awk '/^HTTP\// { etag = "" } tolower($1) == "etag:" { sub(/^[^:]*:[ \t]*/, ""); etag = $0 } END { print etag }')"
+        case "${rc}" in
+            # resolve, connect, HTTP/2, partial file, timeout, TLS, empty reply, send, receive, stream
+            5|6|7|16|18|28|35|52|55|56|92) ;;
+            22) [[ "${status}" =~ ^(408|416|429|5[0-9][0-9])$ ]] || break ;;
+            # the server sent the whole file instead of the rest
+            33) ;;
+            *) break ;;
+        esac
+        # 416 and 33 are only temporary when they answer an attempt to continue
+        if [ "${status}" = "416" ] || [ "${rc}" -eq 33 ]; then
+            [ -n "${validator}" ] || break
+        fi
+        [ "${attempt}" -ge "${max_attempts}" ] && break
+
+        case "${status}" in
+            200)
+                # a new file: it can be continued only if this attempt began it
+                if [ -z "${validator}" ] && [ "${resumable}" -eq 1 ] && [[ "${etag}" == \"* ]]; then
+                    validator="${etag}"
+                else
+                    validator=""
+                fi
+                ;;
+            416) validator="" ;;
+        esac
+        [ -z "${validator}" ] && [ "${body}" != "/dev/null" ] && : > "${body}"
+        echo "WARNING: Download failed (curl exit code ${rc}), trying again in ${attempt}s (attempt $(( attempt + 1 )) of ${max_attempts})" 1>&2
+        sleep "${attempt}"
+    done
+
+    if [ "${rc}" -eq 0 ]; then
+        if [ -z "${output}" ]; then
+            cat "${body}" || rc=$?
+        fi
+        cat "${tmp_dir}/stdout" || rc=$?
+    fi
+    rm -rf "${tmp_dir}"
+    return "${rc}"
+}
+
+# curl_script URL COMMAND...: runs COMMAND (a shell) with the script at URL as
+# its stdin, and fails without running it when the download fails
+curl_script() {
+    local url="${1}"; shift
+    local script
+    script="$(curl_retry -fsSL "${url}")" || return 1
+    if [ -z "${script}" ]; then
+        echo "ERROR: ${url} is empty" 1>&2
+        return 1
+    fi
+    "${@}" <<< "${script}"
+}
