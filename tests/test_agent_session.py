@@ -124,7 +124,7 @@ def session_choices(running, in_tmux, can_send=False, tmux=False, environment=No
 
 
 def test_session_actions_order():
-    tail = ['Copy', 'Copy last message', 'Copy session ID', 'Print', 'Print last message']
+    tail = ['Copy', 'Copy last message', 'Copy messages', 'Copy session ID', 'Print', 'Print last message']
     assert session_choices(False, False) == ['Resume', 'Fork'] + tail
     assert session_choices(True, False) == ['Focus terminal', 'Fork', 'Take over',
                                             'Terminate'] + tail
@@ -135,8 +135,35 @@ def test_session_actions_order():
     assert session_choices(False, False, True) == ['Resume', 'Fork'] + tail
 
 
+def test_ctrl_c_cancels_the_picker_from_prompts(tmp_path, capsys):
+    from unittest.mock import mock_open
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1)})
+    key = str(tmp_path / 'codex/sessions/rollout-one.jsonl')
+    answers = str(tmp_path / 'answers')
+    options = NAMESPACE['Options']()
+    options.agents = ['codex']
+    state = str(tmp_path / 'state')
+    options.write_state(state)
+    tty_run = NAMESPACE['tty_run']
+
+    def interrupt(command, capture=True):
+        with patch('builtins.open', mock_open()), patch.object(subprocess, 'run',
+                return_value=subprocess.CompletedProcess(command, 130)):
+            return tty_run(command, capture)
+
+    with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+            'Live': lambda agents: Live([]), 'which': lambda name: name, 'tty_run': interrupt}):
+        for action in ('ask', 'takeover-ask', 'terminate-ask'):
+            args = ['--fzf-answers', answers, '--fzf-action']
+            NAMESPACE['main'](args + [action, 'codex', key])
+            NAMESPACE['main'](args + ['become', 'codex', key])
+            assert capsys.readouterr().out == 'abort'
+        NAMESPACE['main'](['--fzf-state', state, '--fzf-new'])
+        assert capsys.readouterr().out == 'abort'
+
+
 def test_starting_actions_share_their_row_with_a_tmux_variant():
-    tail = ['Copy', 'Copy last message', 'Copy session ID', 'Print', 'Print last message']
+    tail = ['Copy', 'Copy last message', 'Copy messages', 'Copy session ID', 'Print', 'Print last message']
     # each right after the action it is the variant of, which the row starts with
     assert session_choices(False, False, tmux=True) == [
         'Resume', 'Resume with tmux', 'Fork', 'Fork with tmux'] + tail
@@ -153,7 +180,7 @@ def test_starting_actions_share_their_row_with_a_tmux_variant():
         'fork|fork-tmux', 'takeover|takeover-tmux']
     # without tmux there is no variant, and no row to walk
     assert cycles(session_question(False, False)) == [
-        'clipboard|clipboard-last|clipboard-id', 'print|print-last']
+        'clipboard|clipboard-last|clipboard-messages|clipboard-id', 'print|print-last']
     # over ssh the agent would end with the connection: the rows start with tmux
     ssh = {'SSH_CONNECTION': '10.0.0.1 50000 10.0.0.2 22'}
     assert session_choices(False, False, tmux=True, environment=ssh) == [
@@ -507,6 +534,57 @@ def test_preview_identity_and_recovery(tmp_path):
     assert other == preview_key(tmp_path, b, '56')
 
 
+def test_copy_messages_in_fzf(tmp_path):
+    """Drive the action menu and nested picker with a private clipboard."""
+    import pytest
+    import shutil
+    pexpect = pytest.importorskip('pexpect')
+    if not shutil.which('fzf'):
+        pytest.skip('fzf required')
+    records = [session_meta('cli'), user_message('first message\nmore text'),
+               message('AgentMessage', content=[{'type': 'text', 'text': 'skip this'}]),
+               message('AgentMessage', content=[{'type': 'text', 'text': 'final reply\tend'}])]
+    settings = codex_sessions(tmp_path, {'one': (records, 1)})
+    root = Path(__file__).resolve().parents[1]
+    script = shutil.copy(root / 'agent-session', tmp_path)
+    clip = tmp_path / 'clip'
+    clip.write_text('#!/bin/sh\ncat > "$HOME/copied"\n')
+    clip.chmod(0o755)
+    copied = tmp_path / 'copied'
+    answers = tmp_path / 'answers'
+    for keys, expected in [('\t\x1b[B\t\r', 'first message\nmore text\n\nfinal reply\tend'),
+                           ('\r', 'final reply\tend'), ('\x1b', None), ('\x03', None)]:
+        child = pexpect.spawn(
+            script, ['--fzf-answers', str(answers), '--fzf-action', 'ask', 'codex',
+                     str(tmp_path / 'codex/sessions/rollout-one.jsonl')],
+            env=dict(os.environ, HOME=str(tmp_path), CODEX_HOME=settings['CODEX_HOME'],
+                     XDG_CACHE_HOME=str(tmp_path / 'cache'), PATH=str(root) + ':' + os.environ['PATH'],
+                     TERM='xterm-256color', FZF_DEFAULT_OPTS='', FZF_DEFAULT_OPTS_FILE=''),
+            encoding='utf-8', timeout=6, dimensions=(32, 132))
+        try:
+            child.expect_exact('Continue session')
+            child.send('jj\t\t')
+            child.expect_exact('Copy messages')
+            child.send('\r')
+            child.expect_exact('Copy messages >')
+            child.expect_exact('final reply')
+            child.send(keys)
+            if keys == '\x1b':
+                child.expect_exact('Continue session')
+                child.send('\x1b')
+            child.expect(pexpect.EOF)
+        finally:
+            child.close(force=True)
+        assert child.exitstatus == 0
+        if expected is not None:
+            assert copied.read_text() == expected
+            copied.unlink()
+        else:
+            assert not copied.exists()
+        assert NAMESPACE['read_answers'](str(answers)) == (
+            {'action': 'abort'} if keys == '\x03' else None)
+
+
 def test_shared_session_preview_in_fzf(tmp_path):
     """Drive the actual picker bindings without a live watcher or session store."""
     import pytest
@@ -721,6 +799,24 @@ def fitted(width, titles, **settings):
         setattr(options, name, value)
     lines, _ = NAMESPACE['format_rows'](rows, Live([]), options)
     return [re.sub(r'\x1b\[[0-9;]*m', '', line) for line in lines]
+
+
+def test_waiting_keyboard_aligns_with_all_states_and_the_header():
+    live = Live([])
+    rows = []
+    for state in ('waiting', 'working', 'open', None):
+        if state:
+            live.state['codex', state] = state
+        rows.append(dict(agent='codex', id=state, cwd=os.getcwd(), mtime=time.time() - 120,
+                         display_title='Example', prompt='Hello'))
+    options = NAMESPACE['Options']()
+    options.prompt_column = True
+    width = NAMESPACE['visible_width']
+    for options.print in (True, False):
+        lines, _ = NAMESPACE['format_rows'](rows, live, options)
+        assert NAMESPACE['C_LIVE_WAITING'] + '⌨︎' in lines[1]
+        for column, value in [('AGE', '2m'), ('TITLE', 'Example'), ('PROMPT', 'Hello')]:
+            assert {width(line.split(value)[0]) for line in lines[1:]} == {lines[0].rindex(column)}
 
 
 def test_title_takes_the_room_the_list_has_left():
@@ -1075,6 +1171,46 @@ def test_native_picker_passes_explicit_tmux_choice_to_launch(tmp_path):
             assert launches.pop() == ('codex', ['codex', 'resume', '--remote', 'unix:///test',
                                                 '-C', str(tmp_path), 'one'],
                                       str(tmp_path), choice == 'native-tmux')
+
+
+def test_codex_send_targets_only_the_live_server_and_never_retries(tmp_path, capsys):
+    import pytest
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1)})
+    live = Live([])
+    session = ('codex', 'one')
+    live.state[session] = 'working'
+    live.pid[session] = 123
+    key = str(tmp_path / 'codex/sessions/rollout-one.jsonl')
+    answer = str(tmp_path / 'answers')
+    choices = []
+    args = ['-a', 'codex', '--send', 'one', '-m', '-first\nsecond']
+    with patch.dict(NAMESPACE, settings), patch.dict(NAMESPACE, {
+            'Live': lambda agents: live, 'which': lambda name: name,
+            'tty_run': lambda command: choices.append(command), 'tmux_pane': lambda pid: None}), \
+            patch.object(subprocess, 'run') as run:
+        NAMESPACE['session_ask']('codex', key, answer, os.getcwd())
+        assert 'send=Send message' not in choices.pop()
+        with pytest.raises(SystemExit):
+            NAMESPACE['main'](args)
+        run.assert_not_called()
+        live.servers[123] = '/test'
+        NAMESPACE['session_ask']('codex', key, answer, os.getcwd())
+        assert 'send=Send message' in choices.pop()
+        with patch.dict(NAMESPACE, {'codex_endpoint': lambda state, pid: 'unix://' + state.servers[pid]}):
+            run.return_value = subprocess.CompletedProcess([], 0)
+            assert NAMESPACE['main'](args) == 0
+            assert run.call_args.args[0] == [
+                'codex', 'queue', '--remote', 'unix:///test', '--thread', 'one', '--message=-first\nsecond']
+            run.reset_mock()
+            for text in ('  ', 'a\0b', 'x' * NAMESPACE['ARGUMENT_MAX_BYTES']):
+                with pytest.raises(SystemExit):
+                    NAMESPACE['main'](args[:-1] + [text])
+            run.assert_not_called()
+            run.side_effect = subprocess.TimeoutExpired(['codex'], 20)
+            with pytest.raises(SystemExit):
+                NAMESPACE['main'](args)
+            assert 'may already be queued' in capsys.readouterr().err
+            run.assert_called_once()
 
 
 def test_direct_launches_honor_ssh_and_tmux_overrides(tmp_path):

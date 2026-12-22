@@ -140,7 +140,7 @@ SEND_TIMEOUT_SECONDS = 5
 # the alias always names the current Haiku
 SEND_FALLBACK_MODEL = 'haiku'
 SEND_FALLBACK_TIMEOUT_SECONDS = 180
-# how long claude has to say that it handed a prompt to a background session
+# How long Claude or Codex has to acknowledge a prompt.
 SEND_PROMPT_TIMEOUT_SECONDS = 20
 # Linux takes no argument of a command longer than this, its end included
 ARGUMENT_MAX_BYTES = 131072
@@ -179,16 +179,14 @@ C_LIVE_OPEN = '\033[38;5;40m'
 # what the prompt of the picker names the open and the recent sessions in
 C_SHOW = {'open': C_LIVE_OPEN, 'recent': C_AGE_SHORT, 'repo': '\033[38;5;81m'}
 # The marker of a session that is open in a running agent: what it is doing
-# decides its symbol and its color. The glyphs are drawn at different widths,
-# the keyboard two columns wide, so the narrow ones are led by a space and all
-# of them take two columns. The leading space of the narrow ones doubles as
-# the gap to the agent column, which is why that gap is a single space.
+# decides its symbol and its color. Use text presentation for the keyboard
+# so all three markers occupy one cell in the terminal and in fzf.
 LIVE_MARKERS = {
-    'working': ' ' + C_LIVE_WORKING + '▶' + C_RESET,
+    'working': C_LIVE_WORKING + '▶' + C_RESET,
     'waiting': C_LIVE_WAITING + '⌨︎' + C_RESET,
-    'open': ' ' + C_LIVE_OPEN + '✔' + C_RESET,
+    'open': C_LIVE_OPEN + '✔' + C_RESET,
 }
-LIVE_EMPTY = '  '
+LIVE_EMPTY = ' '
 # what is shown of a session open more than once: the state that matters most
 STATE_ORDER = ('waiting', 'working', 'open')
 CLAUDE_STATES = {'busy': 'working', 'shell': 'working', 'waiting': 'waiting'}
@@ -264,10 +262,9 @@ Options:
     --fork SESSION      Fork the session with SESSION, asking for the folder
                         and the agent, and to create the folder when it is
                         missing
-    --send SESSION      Send a message to the running claude of SESSION: the
-                        text of --message, else standard input when it is no
-                        terminal, else asked for. A background session takes
-                        it as your prompt, any other as a peer message
+    --send SESSION      Queue a prompt on a live local Codex app-server thread
+                        or send a message to a running Claude. Use --message,
+                        pipe the text in or enter it when prompted
     -m, --message TEXT  The message for --send
     --index             Bring the index up to date for the selected sessions
                         and exit; the picker does this in the background
@@ -335,7 +332,7 @@ Interactive keys:
     ctrl-x              Terminate a running session, after asking
     ctrl-r              Refresh sessions
     esc                 Clear an active search, exit without one
-    ctrl-c              Exit
+    ctrl-c              Exit, including from the session prompts
 
 The preview shows the end of the conversation and keeps adding the new messages
 of the selected session. PgUp and PgDn scroll without stopping updates.
@@ -352,13 +349,12 @@ the first one into the picker again:
     Connect             Join a running Codex thread on a local Unix socket,
                         attach a Claude background job, or select and attach
                         the agent's tmux pane. The session keeps running
-    Send message        Only for a running claude: ask for a message. A
-                        background session gets it as your prompt. Any other
-                        claude, and one that does not take the prompt, gets it
-                        into its inbox as the message of another session, taken
-                        up once its turn is done; where the inbox does not take
-                        it, a claude --model {SEND_FALLBACK_MODEL} delivers it with
-                        SendMessage. The picker stays open
+    Send message        Codex queues a prompt on the same local Unix socket
+                        as Connect. A background Claude gets it as your prompt.
+                        Other Claude sessions and those that refuse the prompt
+                        get a peer message in their inbox after the current turn.
+                        If the inbox fails, claude --model {SEND_FALLBACK_MODEL} delivers it
+                        with SendMessage. The picker stays open
     Fork                Continue it, asking for the folder and the agent, and
                         to create the folder when it is missing
     Take over           Stop the session and resume here. If a standalone
@@ -369,11 +365,14 @@ the first one into the picker again:
                         Standalone processes get SIGTERM, every one that has
                         the session open
     Copy                Copy raw Markdown to the clipboard
+    Copy messages       Pick individual messages in fzf, newest first. Tab
+                        marks several, Enter copies their text in conversation
+                        order, Esc returns to the session actions
     Print               Print it, asking for rendered Markdown or raw; both
                         start with the session ID
 
-Copy shares its row with a last message and a session ID variant, Print with
-a last message variant, tab (shift-tab backwards) walking over them.
+Tab (shift-tab backwards) cycles Copy through Copy last message, Copy messages
+and Copy session ID. It toggles Print between the session and its last message.
 When tmux is installed, tab toggles tmux for New, native Connect, Resume,
 Fork and Take over. Over SSH outside tmux these default to a new tmux
 session, as does ctrl-t. Inside tmux, choosing a new session switches the
@@ -2425,7 +2424,7 @@ def format_rows(rows, live, options):
     age_width = max([len('AGE')] + [visible_width(cell[3]) for cell in cells])
     title_width = max([len('TITLE')] + [text_width(cell[4]) for cell in cells])
     prompt_width = max([len('PROMPT')] + [text_width(cell[5]) for cell in cells])
-    lead = f"{pad('AGENT', agent_width)} {LIVE_EMPTY}  {pad('AGE', age_width)}  "
+    lead = f"{pad('AGENT', agent_width)}  {LIVE_EMPTY}  {pad('AGE', age_width)}  "
     if fit:
         # everything but the title: what stands before it, the two blanks
         # after each column, the prompt, the widest directory
@@ -2443,7 +2442,7 @@ def format_rows(rows, live, options):
     states = []
     rows_here = []
     for agent, marker, words, age, title, prompt, cwd, here in cells:
-        line = (f'{C_AGENTS.get(agent, C_AGENT_OTHER)}{pad(AGENT_LABELS.get(agent, agent[:AGENT_WIDTH]), agent_width)}{C_RESET} {marker}  '
+        line = (f'{C_AGENTS.get(agent, C_AGENT_OTHER)}{pad(AGENT_LABELS.get(agent, agent[:AGENT_WIDTH]), agent_width)}{C_RESET}  {marker}  '
                 f'{pad(age, age_width)}  {C_TITLE}{pad(title, title_width)}{C_RESET}  ')
         if options.prompt_column:
             line += f'{C_PROMPT}{pad(prompt, prompt_width)}{C_RESET}  '
@@ -2724,13 +2723,15 @@ def preview(agent, key, state_file=None):
 
 def tty_run(command, capture=True):
     """A command that asks on the terminal, its answer read from its output;
-    None where it was not answered."""
+    None on Esc or a negative answer. Ctrl-C cancels the entire picker."""
     try:
         with open('/dev/tty') as tty:
             result = subprocess.run(command, stdin=tty, text=True,
                                     stdout=subprocess.PIPE if capture else None)
     except OSError:
         return None
+    if result.returncode in (130, -signal.SIGINT):
+        raise KeyboardInterrupt
     if result.returncode != 0:
         return None
     return result.stdout.rstrip('\n') if capture else ''
@@ -3506,14 +3507,34 @@ def send_as_prompt(view, text):
     raise ValueError(reason.group(1) if reason else said[:200] or 'claude ended without a word')
 
 
+def queue_codex_prompt(live, pid, session_id, text):
+    """Target the server holding the thread. A local queue without --remote
+    can accept a message without waking the running thread."""
+    endpoint = codex_endpoint(live, pid)
+    message = '--message=' + text
+    if '\0' in message or len(message.encode()) >= ARGUMENT_MAX_BYTES:
+        fail('The message does not fit on the Codex command line')
+    command = [require('codex'), 'queue', '--remote', endpoint, '--thread', session_id, message]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=SEND_PROMPT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        fail('Codex timed out. The prompt may already be queued. Check the thread before retrying')
+    except OSError as exception:
+        fail(f'Cannot run codex queue: {exception}')
+    if result.returncode:
+        fail(result.stderr.strip() or f'codex queue exited with {result.returncode}')
+    muted(f'Queued the prompt for Codex thread {session_id}')
+
+
 def send_message(agent, key, text):
-    """Sends text to the running claude of the session. A background session
+    """Queue a Codex prompt or send text to a running Claude. A background session
     gets it as a prompt of the user. Any other claude, and one that does not
     take the prompt, gets it as a message of another session, which it takes
     up once its turn is done: straight into its inbox, and where that fails
     through a claude that delivers it with SendMessage."""
-    if agent != 'claude':
-        fail(f'Sending a message is only supported for claude, not {agent}')
+    if agent not in ('claude', 'codex'):
+        fail(f'Sending a message is unavailable for {agent}')
     if not text.strip():
         fail('The message is empty')
     _, _, view = ensured_session(agent, key)
@@ -3521,6 +3542,8 @@ def send_message(agent, key, text):
     pid = live.pid.get((agent, view['id']))
     if not pid:
         fail('Session is not running')
+    if agent == 'codex':
+        return queue_codex_prompt(live, pid, view['id'], text)
     peer = live.peer.get((agent, view['id']), {})
     job = live.jobs.get((agent, view['id']))
     if job:
@@ -3617,10 +3640,48 @@ def ask_message():
     return text if text and text.strip() else None
 
 
+def copy_messages(agent, key):
+    """Keep the original messages and their order even if the session grows
+    while fzf is open. Only the sequence numbers come back from fzf."""
+    index, _, view = ensured_session(agent, key)
+    messages = index.messages(view['key'])
+    if not messages:
+        fail('Session has no messages')
+    # NUL separates records so even a multiline message is one choice. The
+    # preview reads a file from fzf, keeping long messages out of argv.
+    rows = []
+    for seq, role, text in messages:
+        color = C_PROMPT if role == 'user' else C_AGENTS[agent]
+        display = text.replace('\0', '␀').replace('\033', '␛')
+        rows.append(f'{seq}\t{color}{ROLE_LABELS[role]:<9}{C_RESET}  {display}\0')
+    command = [
+        require('fzf'), '--multi', '--ansi', '--read0', '--no-multi-line',
+        '--layout=reverse', '--tac', '--no-sort', '--no-hscroll', '--tabstop=4',
+        '--delimiter', '\t', '--accept-nth=1', '--prompt', 'Copy messages > ',
+        '--header', 'Tab mark · Enter copy · PgUp/PgDn scroll · Esc back · Ctrl-C exit',
+        '--preview', 'cat {f2..}', '--preview-window', 'right,60%,wrap',
+        '--bind', 'pgup:preview-page-up,pgdn:preview-page-down,ctrl-p:toggle-preview',
+        # fzf normally returns 130 for both Esc and Ctrl-C.
+        '--bind', 'esc:become(true),ctrl-c:abort',
+    ]
+    result = subprocess.run(command, input=''.join(rows), text=True, stdout=subprocess.PIPE)
+    if result.returncode in (130, -signal.SIGINT):
+        raise KeyboardInterrupt
+    if result.returncode not in (0, 1):
+        fail('Could not select messages with fzf')
+    selected = set(result.stdout.splitlines())
+    texts = [text for seq, _, text in messages if str(seq) in selected]
+    if not texts:
+        return False
+    if subprocess.run([require('clip')], input='\n\n'.join(texts), text=True).returncode:
+        fail('Failed to copy messages to clipboard')
+    muted(f'Copied {len(texts)} message{"s" if len(texts) != 1 else ""} to clipboard')
+    return True
+
+
 def ask_session_action(running, in_tmux=False, can_send=False, native=None, can_focus=True):
-    """Copying and printing come in a whole and a last message variant, and
-    copying also as the session ID alone, that share a row, tab walking over
-    them; a session open in a running agent is resumed already, so focusing
+    """Tab walks the variants of Copy and Print on their respective rows.
+    A session open in a running agent is resumed already, so focusing
     its terminal, or connecting to its tmux session, takes the place of
     resuming. What starts an agent - resuming, forking, taking over - shares
     its row with a variant that starts it in a tmux session of its own, where
@@ -3641,10 +3702,10 @@ def ask_session_action(running, in_tmux=False, can_send=False, native=None, can_
         choices += launch_choices('takeover', 'Take over', cycles)
         choices.append('terminate=Terminate')
     choices += ['clipboard=Copy', 'clipboard-last=Copy last message',
-               'clipboard-id=Copy session ID',
+               'clipboard-messages=Copy messages', 'clipboard-id=Copy session ID',
                'print=Print', 'print-last=Print last message']
     return tty_run(['prompt-select', '--prompt', 'Continue session:', '--no-abort-message']
-                   + cycles + ['--cycle', 'clipboard|clipboard-last|clipboard-id',
+                   + cycles + ['--cycle', 'clipboard|clipboard-last|clipboard-messages|clipboard-id',
                                '--cycle', 'print|print-last'] + choices)
 
 
@@ -3721,7 +3782,7 @@ def session_ask(agent, key, answer_file, current_directory):
     while True:
         if step == 'action':
             action = ask_session_action(session in live.state, in_tmux,
-                                        can_send=session in live.peer, native=native,
+                                        can_send=session in live.peer or native == 'codex', native=native,
                                         can_focus=bool(pid))
             if action is None:
                 return
@@ -3734,6 +3795,9 @@ def session_ask(agent, key, answer_file, current_directory):
                     break
             elif action in ('connect', 'native', 'clipboard', 'clipboard-last', 'clipboard-id'):
                 break
+            elif action == 'clipboard-messages':
+                if session_action(action, agent, key):
+                    return
             elif action == 'takeover':
                 # no to taking over, or to killing an agent that outlives
                 # SIGTERM, asks again
@@ -3826,7 +3890,9 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
     elif action == 'become':
         # an unanswered question leaves the file empty: nothing to become
         answers = read_answers(answer_file)
-        if answers and answers.get('action') == 'terminate':
+        if answers and answers.get('action') == 'abort':
+            sys.stdout.write('abort')
+        elif answers and answers.get('action') == 'terminate':
             open(answer_file, 'w').close()
             if reload_actions:
                 sys.stdout.write(reload_actions)
@@ -3853,9 +3919,12 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
         if subprocess.run([require('clip')], input=content + '\n', text=True).returncode:
             fail('Failed to copy session to clipboard')
         muted('Copied the last message to clipboard' if last_only else 'Copied to clipboard')
-    elif action == 'send':
+    elif action in ('send', 'clipboard-messages'):
         try:
-            send_message(agent, key, message if message is not None else ask_message() or '')
+            if action == 'send':
+                send_message(agent, key, message if message is not None else ask_message() or '')
+            elif not copy_messages(agent, key):
+                return False
         except SystemExit:
             if sys.stderr.isatty():
                 tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
@@ -3864,6 +3933,7 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
         if sys.stderr.isatty():
             # the confirmation stays readable before the picker is drawn again
             time.sleep(1)
+        return True
     elif action == 'focus':
         try:
             focus_session(agent, key)
@@ -3872,22 +3942,24 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
                 tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
                         capture=False)
             raise
-    elif action in ('terminate', 'terminate-ask'):
+    elif action == 'terminate':
         try:
-            if action == 'terminate' or confirm_terminate(agent, key):
-                terminate_session(agent, key)
+            terminate_session(agent, key)
         except SystemExit:
             if sys.stderr.isatty():
                 tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
                         capture=False)
             raise
-    elif action == 'takeover-ask':
-        # ctrl-t: terminated here, resumed by the become that follows; no to
-        # either question goes back to the picker
+    elif action in ('takeover-ask', 'terminate-ask'):
+        # Stop here, then resume or refresh through the transform that follows.
         open(answer_file, 'w').close()
-        if confirm_terminate(agent, key, 'Take over') and take_over(agent, key):
-            with open(answer_file, 'w') as handle:
-                json.dump({'action': 'resume', 'tmux': tmux_by_default()}, handle)
+        if action == 'terminate-ask':
+            if not confirm_terminate(agent, key):
+                return
+            session_action('terminate', agent, key)
+            write_json(answer_file, {'action': 'terminate'})
+        elif confirm_terminate(agent, key, 'Take over') and take_over(agent, key):
+            write_json(answer_file, {'action': 'resume', 'tmux': tmux_by_default()})
     elif action == 'resume':
         resume_session(agent, key, tmux_by_default())
     elif action == 'connect':
@@ -4137,6 +4209,8 @@ def browse(options, query):
         answers = shlex.quote(answer_file)
         enter_command = (f'{state_command} --fzf-answers {answers} --fzf-enter {reload_quoted}'
                          ' {2} {3}')
+        ask = f'{state_command} --fzf-answers {answers}'
+        become = f'{ask} --fzf-reload {reload_quoted} --fzf-action become {{2}} {{3}}'
         # the search view types its search into the query line: each change
         # reloads the list with a command that waits for the typing to pause
         # and searches then; fzf ends a reload still running for the next one
@@ -4188,12 +4262,8 @@ def browse(options, query):
                       f'+{reload_actions}',
             '--bind', f'alt-u:execute-silent({state_command} --fzf-unarchive {{2}} {{3}})'
                       f'+{reload_actions}',
-            '--bind', f'ctrl-t:execute({state_command} --fzf-answers {answers}'
-                      f' --fzf-action takeover-ask {{2}} {{3}})'
-                      f'+transform:{state_command} --fzf-answers {answers}'
-                      f' --fzf-action become {{2}} {{3}}',
-            '--bind', f'ctrl-x:execute({script} --fzf-action terminate-ask {{2}} {{3}})'
-                      f'+{reload_actions}',
+            '--bind', f'ctrl-t:execute({ask} --fzf-action takeover-ask {{2}} {{3}})+transform:{become}',
+            '--bind', f'ctrl-x:execute({ask} --fzf-action terminate-ask {{2}} {{3}})+transform:{become}',
             '--bind', f'enter:transform:{enter_command}',
         ]
         if not over_ssh():
@@ -4264,7 +4334,11 @@ def picker_state_action(options, state_file, action, arguments):
         options.write_state(state_file)
         sys.stdout.write(leave + arguments[0])
     elif action == 'new':
-        agent, tmux = new_agent(options.agents, picker=True)
+        try:
+            agent, tmux = new_agent(options.agents, picker=True)
+        except KeyboardInterrupt:
+            sys.stdout.write('abort')
+            return
         if agent:
             mode = '--tmux' if tmux else '--no-tmux'
             sys.stdout.write(f'become({quoted(SCRIPT_PATH, "--new", mode, "--agent", agent)})')
@@ -4891,14 +4965,21 @@ def main(argv):
 
     if fzf_action:
         name, agent, key = fzf_action
-        if name in ('ask', 'become', 'run', 'takeover-ask') and not answer_file:
+        if name in ('ask', 'become', 'run', 'takeover-ask', 'terminate-ask') and not answer_file:
             fail('The picker questions require --fzf-answers')
         current_directory = options.current_directory
         if state_file:
             options.read_state(state_file)
             current_directory = options.launch_directory
-        session_action(name, agent, key, answer_file, current_directory, state_file,
-                       reload_actions)
+        try:
+            session_action(name, agent, key, answer_file, current_directory, state_file,
+                           reload_actions)
+        except KeyboardInterrupt:
+            # fzf ignores the exit code of execute. Pass Ctrl-C to its
+            # following transform, just like a selected action.
+            if name not in ('ask', 'takeover-ask', 'terminate-ask'):
+                raise
+            write_json(answer_file, {'action': 'abort'})
         return 0
 
     if limit_explicit and days_explicit:
