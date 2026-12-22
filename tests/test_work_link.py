@@ -47,7 +47,7 @@ class ConnectionPolicyTest(unittest.TestCase):
     def rejected(self, profile, uplink, password, reserve):
         reserve()
         self.assertEqual(
-            self.budget.used(), self.network.vpn_up.call_count,
+            self.budget.used().auth, self.network.vpn_up.call_count,
             "The attempt must be persisted before sending credentials.",
         )
         return "authentication rejected"
@@ -61,7 +61,7 @@ class ConnectionPolicyTest(unittest.TestCase):
     def test_unknown_wifi_gets_vpn_after_failed_probe_without_switching(self):
         def connected(profile, uplink, password, reserve):
             reserve()
-            self.assertEqual(self.budget.used(), 1)
+            self.assertEqual(self.budget.used().auth, 1)
             return "connected"
 
         self.network.vpn_up.side_effect = connected
@@ -69,7 +69,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.assertTrue(self.step())
         self.network.wifi_up.assert_not_called()
         self.network.vpn_up.assert_called_once()
-        self.assertEqual(self.budget.used(), 0)
+        self.assertEqual(self.budget.used().auth, 0)
 
     def test_attempt_limit_survives_service_restart_and_wifi_switch(self):
         self.assertFalse(self.step())
@@ -82,7 +82,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.now += 3600
         self.assertFalse(self.step())
         self.assertEqual(self.network.vpn_up.call_count, 2)
-        self.assertEqual(self.budget.used(), 2)
+        self.assertEqual(self.budget.used().auth, 2)
         self.assertEqual(self.credential.call_count, 2)
 
     def test_ambiguous_timeout_is_also_capped(self):
@@ -97,7 +97,43 @@ class ConnectionPolicyTest(unittest.TestCase):
             self.assertFalse(self.step())
             self.now += 120
         self.assertEqual(self.network.vpn_up.call_count, 2)
-        self.assertIn("paused after two attempts", self.keeper.notify.call_args.args[0])
+        self.assertIn("paused after two possible login attempts", self.keeper.notify.call_args.args[0])
+
+    def test_pre_auth_failures_allow_five_attempts_across_restarts(self):
+        def failed(profile, uplink, password, reserve):
+            reserve()
+            self.assertEqual(self.budget.used(), work_link.Attempts(self.network.vpn_up.call_count, 1))
+            return work_link.NM.VpnConnectionStateReason.SERVICE_START_FAILED
+
+        self.network.vpn_up.side_effect = failed
+        for attempt in range(1, 6):
+            self.restart()
+            self.assertFalse(self.step())
+            expected = "Connecting…" if attempt == 1 else f"Connecting · attempt {attempt}/5…"
+            self.keeper.report.assert_any_call("VPN", expected)
+            self.assertEqual(self.budget.used(), work_link.Attempts(attempt, 0))
+        self.restart()
+        self.assertFalse(self.step())
+        self.assertEqual(self.network.vpn_up.call_count, 5)
+        self.assertIn("paused after five attempts", self.keeper.report.call_args.args[1])
+
+    def test_pre_auth_failure_preserves_legacy_login_reservation(self):
+        self.budget.state.write_text("1\n")
+        outcomes = iter([work_link.NM.VpnConnectionStateReason.NO_SECRETS, "activation failed"])
+
+        def failed(profile, uplink, password, reserve):
+            reserve()
+            return next(outcomes)
+
+        self.network.vpn_up.side_effect = failed
+        self.assertFalse(self.step())
+        self.assertEqual(self.budget.used(), work_link.Attempts(2, 1))
+        self.now += 120
+        self.assertFalse(self.step())
+        self.assertEqual(self.budget.used(), work_link.Attempts(3, 2))
+        self.restart()
+        self.assertFalse(self.step())
+        self.assertEqual(self.network.vpn_up.call_count, 2)
 
     def test_credential_failures_back_off_without_spending_attempts(self):
         self.credential.return_value = None
@@ -107,7 +143,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.now += 15
         self.assertFalse(self.step())
         self.assertEqual(self.credential.call_count, 2)
-        self.assertEqual(self.budget.used(), 0)
+        self.assertEqual(self.budget.used().auth, 0)
         self.network.vpn_up.assert_not_called()
 
     def test_background_checks_twice_before_dialling(self):
@@ -130,7 +166,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.assertFalse(self.step())  # rejected
         self.keeper.wake("Session unlocked")
         self.assertFalse(self.step())
-        self.assertEqual(self.budget.used(), 1)
+        self.assertEqual(self.budget.used().auth, 1)
         self.credential.assert_called_once()
 
     def test_resume_avoids_dialling_on_native_network_and_keeps_active_vpn_deadline(self):
@@ -156,6 +192,15 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.network.probe.assert_called_with(self.config.probe_urls, vpn_active=True, quick=True)
         self.assertEqual(self.keeper.retry_at, self.now + 1)
 
+    def test_foreground_failed_https_recheck_does_not_redial_or_report_ready(self):
+        self.network.vpn_up.side_effect = None
+        self.network.vpn_up.return_value = "connected"
+        with patch.object(work_link.time, "sleep"):
+            self.assertFalse(self.step())
+        self.assertEqual(self.network.probe.call_count, 3)
+        self.network.vpn_up.assert_called_once()
+        self.keeper.report.assert_called_with("Waiting", "VPN connected. Internal HTTPS is still unavailable.")
+
     def test_temporary_lookup_failure_retries_after_five_seconds_without_spending_attempts(self):
         def timeout(*_args):
             self.now += 10
@@ -172,7 +217,7 @@ class ConnectionPolicyTest(unittest.TestCase):
             self.assertEqual(self.credential.call_count, attempt)
             self.now += 1
         self.network.vpn_up.assert_not_called()
-        self.assertEqual(self.budget.used(), 0)
+        self.assertEqual(self.budget.used().auth, 0)
 
     def test_background_notifies_once_per_sustained_outage_with_cooldown(self):
         self.keeper.background = True
@@ -424,7 +469,7 @@ class ConnectionPolicyTest(unittest.TestCase):
         self.network.vpn_up.side_effect = None
         self.network.vpn_up.return_value = "network changed before dialling"
         self.assertFalse(self.step())
-        self.assertEqual(self.budget.used(), 0)
+        self.assertEqual(self.budget.used().auth, 0)
 
     def test_pressed_radio_switch_or_portal_does_not_dial(self):
         self.network.snapshot.return_value = work_link.Snapshot()
@@ -464,9 +509,10 @@ class ConnectionPolicyTest(unittest.TestCase):
                 pass
 
     def test_corrupt_attempt_state_fails_closed(self):
-        self.budget.state.write_text("unknown")
-        with self.assertRaises(ValueError):
-            self.step()
+        for state in ("unknown", "3", "6:1", "5:3", "1:2"):
+            self.budget.state.write_text(state)
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                self.step()
         self.network.vpn_up.assert_not_called()
 
 
@@ -502,12 +548,54 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.cli("status", "-q"), (0, ""))
         self.network.probe.return_value = False
         self.assertEqual(self.cli("status", "-q"), (1, ""))
-        self.budget.write(2)
+        self.budget.write(work_link.Attempts(2, 2))
         self.assertEqual(self.cli("reconnect")[0], 1)
         self.network.vpn_down.assert_not_called()
         self.assertEqual(self.cli("reset-auth")[0], 0)
-        self.assertEqual(self.budget.used(), 0)
+        self.assertEqual(self.budget.used().auth, 0)
         self.assertTrue(self.keeper.background)
+
+    def test_connect_reports_the_check_before_probing(self):
+        progress = ("Running", "Checking internal HTTPS…")
+        before_probe = []
+
+        def probe(*args, **kwargs):
+            before_probe.append(self.service.recent[-1])
+            return True
+
+        self.network.probe.side_effect = probe
+        for argv in ((), ("connect",)):
+            code, output = self.cli(*argv)
+            self.assertEqual(code, 0)
+            self.assertTrue(output.lstrip().startswith("Running  Checking internal HTTPS…\n"))
+        self.assertEqual(before_probe, [progress, progress])
+
+    def test_reconnect_reports_delayed_https_success_to_caller(self):
+        def connected(profile, uplink, password, reserve):
+            reserve()
+            return "connected"
+
+        self.network.vpn_up.side_effect = connected
+        self.network.probe.side_effect = [False, False, True]
+        with patch.object(work_link.time, "sleep") as sleep:
+            code, output = self.cli("reconnect")
+        sleep.assert_called_once_with(1)
+        self.assertEqual(code, 0)
+        self.assertIn("VPN  Connecting…", output)
+        self.assertNotIn("attempt", output)
+        self.assertIn("Waiting  VPN connected.", output)
+        self.assertTrue(output.endswith("Ready  Internal HTTPS reachable through VPN.\n"))
+        self.network.vpn_up.assert_called_once()
+        self.network.probe.assert_called_with(self.config.probe_urls, vpn_active=True)
+        self.assertEqual(self.budget.used(), work_link.Attempts())
+
+    def test_five_attempt_limit_blocks_teardown_until_reset(self):
+        self.budget.write(work_link.Attempts(5, 1))
+        self.assertIn("5/5 attempts used · 1/2 possible logins", self.cli("status")[1])
+        self.assertEqual(self.cli("reconnect")[0], 1)
+        self.network.vpn_down.assert_not_called()
+        self.assertEqual(self.cli("reset-auth")[0], 0)
+        self.assertEqual(self.budget.used(), work_link.Attempts())
 
     def test_queued_status_sees_progress_before_its_turn(self):
         # Hold a background operation open until the client has seen each step.
@@ -643,13 +731,18 @@ class ServiceTest(unittest.TestCase):
                 self.service.recent.pop()
 
     def test_only_absent_service_falls_back(self):
-        with (patch.object(sys, "argv", ["work-link", "connect"]), redirect_stdout(StringIO()),
+        def load_config(path):
+            self.assertIn("Loading HTTPS probes from the keyring…", output.getvalue())
+            return self.config
+
+        with (patch.object(sys, "argv", ["work-link", "connect"]), redirect_stdout(StringIO()) as output,
               patch.object(socket.socket, "connect", side_effect=ConnectionRefusedError),
-              patch.object(work_link.Config, "load", return_value=self.config) as load,
+              patch.object(work_link.Config, "load", side_effect=load_config) as load,
               patch.object(work_link, "AuthBudget", return_value=self.budget),
               patch.object(work_link, "Network", return_value=self.network)):
             self.assertEqual(work_link.main(), 0)
             load.assert_called_once()
+            self.assertIn("Checking internal HTTPS…", output.getvalue())
         with (patch.object(sys, "argv", ["work-link", "reconnect"]), redirect_stdout(StringIO()),
               patch.object(socket.socket, "connect"), patch.object(work_link, "check_peer"),
               patch.object(work_link, "send", side_effect=BrokenPipeError), patch.object(work_link.Config, "load") as load):
@@ -865,7 +958,7 @@ class NetworkAdapterTest(StandaloneTest):
         with (patch.object(sys, "argv", ["work-link", *argv]),
               patch.object(work_link.Config, "load"),
               patch.object(work_link.AuthBudget, "lock"),
-              patch.object(work_link.AuthBudget, "used", return_value=used),
+              patch.object(work_link.AuthBudget, "used", return_value=work_link.Attempts(used, used)),
               patch.object(work_link, "Keeper") as keeper,
               patch.object(work_link, "Network") as network,
               redirect_stdout(StringIO())):
@@ -991,7 +1084,7 @@ class NetworkAdapterTest(StandaloneTest):
         for flag in ("-f", "--follow"):
             with (self.subTest(flag=flag), patch.object(sys, "argv", ["work-link", "status", flag]),
                   patch.object(work_link.Config, "load"), patch.object(work_link, "Network") as network,
-                  patch.object(work_link.AuthBudget, "used", return_value=0), redirect_stdout(StringIO())):
+                  patch.object(work_link.AuthBudget, "used", return_value=work_link.Attempts()), redirect_stdout(StringIO())):
                 network.return_value.wait.side_effect = KeyboardInterrupt
                 self.assertEqual(work_link.main(), 130)
                 network.return_value.probe.assert_called_once()
@@ -1001,7 +1094,7 @@ class NetworkAdapterTest(StandaloneTest):
         with (patch.object(sys, "argv", ["work-link", "status", "--quiet"]),
               patch.object(work_link.Config, "load"),
               patch.object(work_link, "Network") as network,
-              patch.object(work_link.AuthBudget, "used", return_value=0),
+              patch.object(work_link.AuthBudget, "used", return_value=work_link.Attempts()),
               redirect_stdout(StringIO()) as stdout,
               redirect_stderr(StringIO()) as stderr):
             network.return_value.snapshot.return_value = work_link.Snapshot(uplink="/uplink/1")
@@ -1027,7 +1120,28 @@ class NetworkAdapterTest(StandaloneTest):
         self.assertIsNone(callback.call_args.args[2])
         self.assertIsNotNone(callback.call_args.args[3])
 
-    def activate_with_plugin_signals(self, senders):
+    def test_missing_replacement_secret_does_not_refund_login(self):
+        network = work_link.Network()
+        client = Mock()
+        profile = Mock()
+        profile.get_id.return_value = "VPN"
+        vpn = profile.get_setting_vpn.return_value
+        vpn.get_service_type.return_value = work_link.OPENVPN
+        vpn.get_persistent.return_value = False
+        vpn.get_data_item.side_effect = {"connection-type": "password", "password-flags": "2"}.get
+        client.get_connections.return_value = [profile]
+        client.get_active_connections.return_value = []
+        network.client = Mock(return_value=client)
+        network.uplink = Mock()
+        network.uplink.return_value.get_path.return_value = "/uplink"
+        missing = work_link.NM.VpnConnectionStateReason.NO_SECRETS
+        network.activate_vpn = Mock(return_value=missing)
+        with patch.object(work_link, "OneUseAgent") as agent:
+            for password, expected in (("unused", missing), (None, "activation failed")):
+                agent.return_value.password = password
+                self.assertEqual(network.vpn_up("VPN", "/uplink", "unused", Mock()), expected)
+
+    def activate_with_plugin_signals(self, senders, reason=work_link.NM.VpnConnectionStateReason.UNKNOWN):
         NM = work_link.NM
         bus = Mock()
         client = Mock()
@@ -1038,10 +1152,11 @@ class NetworkAdapterTest(StandaloneTest):
             handler = bus.signal_subscribe.call_args.args[6]
             for sender in senders:
                 handler(bus, sender, "/", work_link.VPN_PLUGIN, "StateChanged", work_link.GLib.Variant("(u)", (3,)))
-            handler(bus, senders[0], "/", work_link.VPN_PLUGIN, "Failure",
-                    work_link.GLib.Variant("(u)", (int(NM.VpnPluginFailure.LOGIN_FAILED),)))
+            if senders:
+                handler(bus, senders[0], "/", work_link.VPN_PLUGIN, "Failure",
+                        work_link.GLib.Variant("(u)", (int(NM.VpnPluginFailure.LOGIN_FAILED),)))
             changed = active.connect.call_args.args[1]
-            changed(active, int(NM.VpnConnectionState.FAILED), int(NM.VpnConnectionStateReason.UNKNOWN))
+            changed(active, int(NM.VpnConnectionState.FAILED), int(reason))
 
         client.activate_connection_async.side_effect = activate
         client.activate_connection_finish.return_value = active
@@ -1057,6 +1172,15 @@ class NetworkAdapterTest(StandaloneTest):
 
     def test_login_failure_with_concurrent_vpn_plugin_is_ambiguous(self):
         self.assertEqual(self.activate_with_plugin_signals([":1.2", ":1.3"]), "activation failed")
+
+    def test_only_explicit_pre_auth_failures_release_the_login_slot(self):
+        reasons = work_link.NM.VpnConnectionStateReason
+        for reason in (reasons.SERVICE_START_FAILED, reasons.SERVICE_START_TIMEOUT, reasons.NO_SECRETS):
+            self.assertEqual(self.activate_with_plugin_signals([], reason), reason)
+            self.assertEqual(self.activate_with_plugin_signals([":1.2"], reason), "authentication rejected")
+            self.assertEqual(self.activate_with_plugin_signals([":1.2", ":1.3"], reason), "activation failed")
+        for reason in (reasons.UNKNOWN, reasons.CONNECT_TIMEOUT, reasons.SERVICE_STOPPED):
+            self.assertEqual(self.activate_with_plugin_signals([], reason), "activation failed")
 
     def test_probe_keeps_urls_out_of_argv_and_requires_verified_https(self):
         urls = ("https://one.example/", "https://two.example/")

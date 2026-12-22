@@ -30,7 +30,13 @@ gi.require_version("NM", "1.0")
 from gi.repository import Gio, GLib, NM
 
 NAME = "work-link"
+VPN_LIMIT = 5
 AUTH_LIMIT = 2
+PRE_AUTH_FAILURES = {
+    NM.VpnConnectionStateReason.SERVICE_START_FAILED: "VPN service failed to start",
+    NM.VpnConnectionStateReason.SERVICE_START_TIMEOUT: "VPN service startup timed out",
+    NM.VpnConnectionStateReason.NO_SECRETS: "VPN credentials were not provided",
+}
 CREDENTIAL_RETRY = 5
 ALERT_DELAY = 600
 ALERT_COOLDOWN = 1800
@@ -119,6 +125,16 @@ class Config:
         return cls(probe_urls=load_probe_urls(key), **data)
 
 
+@dataclass(frozen=True)
+class Attempts:
+    total: int = 0
+    auth: int = 0
+
+    @property
+    def exhausted(self):
+        return self.total >= VPN_LIMIT or self.auth >= AUTH_LIMIT
+
+
 class AuthBudget:
     """Serialize CLI and service jobs and persist reservations before activation."""
 
@@ -137,17 +153,24 @@ class AuthBudget:
         try:
             count = self.state.read_text().strip()
         except FileNotFoundError:
-            return 0
-        if count not in {"0", "1", "2"}:
+            return Attempts()
+        # Older versions recorded only one count. Every attempt could have authenticated.
+        if count in {"0", "1", "2"}:
+            return Attempts(int(count), int(count))
+        match = re.fullmatch(r"([0-9]):([0-9])", count)
+        if not match:
             raise ValueError("Invalid authentication state. Review it before running reset-auth.")
-        return int(count)
+        total, auth = map(int, match.groups())
+        if total > VPN_LIMIT or auth > min(total, AUTH_LIMIT):
+            raise ValueError("Invalid authentication state. Review it before running reset-auth.")
+        return Attempts(total, auth)
 
     def write(self, count):
         # File and directory flushes keep a reservation across crashes and restarts.
         with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as pending:
             path = Path(pending.name)
             try:
-                pending.write(f"{count}\n")
+                pending.write(f"{count.total}:{count.auth}\n" if count.total != count.auth else f"{count.total}\n")
                 pending.flush()
                 os.fsync(pending.fileno())
                 path.replace(self.state)
@@ -635,7 +658,11 @@ class Network:
         try:
             agent.start()
             reserve()
-            return self.activate_vpn(client, profile, uplink)
+            outcome = self.activate_vpn(client, profile, uplink)
+            # A request for replacement credentials can also end in NO_SECRETS.
+            if outcome == NM.VpnConnectionStateReason.NO_SECRETS and agent.password is None:
+                return "activation failed"
+            return outcome
         finally:
             agent.password = None
             agent.destroy()
@@ -680,10 +707,13 @@ class Network:
             if state == NM.VpnConnectionState.ACTIVATED:
                 outcome = "connected"
             elif state in (NM.VpnConnectionState.FAILED, NM.VpnConnectionState.DISCONNECTED):
-                outcome = ("authentication rejected"
-                           if (login_failed and plugins == login_failed and len(plugins) == 1)
-                           or reason == NM.VpnConnectionStateReason.LOGIN_FAILED
-                           else "activation failed")
+                if (login_failed and plugins == login_failed and len(plugins) == 1
+                        or reason == NM.VpnConnectionStateReason.LOGIN_FAILED):
+                    outcome = "authentication rejected"
+                elif not login_failed and reason in PRE_AUTH_FAILURES:
+                    outcome = reason
+                else:
+                    outcome = "activation failed"
             else:
                 return
             loop.quit()
@@ -830,14 +860,15 @@ class Keeper:
                 self.last_alert = now
         return False
 
-    def blocked(self):
+    def blocked(self, used):
         if self.rejected:
-            self.report("Blocked", "VPN login rejected. Fix the credentials, then run work-link reset-auth.")
-            return self.unavailable("The VPN rejected the login. Fix the credentials and run work-link reset-auth.",
-                                    locked=True)
-        self.report("Blocked", "VPN paused after two attempts. Check credentials, then run work-link reset-auth.")
-        return self.unavailable("VPN paused after two attempts. Check credentials and run work-link reset-auth.",
-                                locked=True)
+            message = "VPN rejected the login. Fix the credentials, then run work-link reset-auth."
+        elif used.auth >= AUTH_LIMIT:
+            message = "VPN paused after two possible login attempts. Check credentials, then run work-link reset-auth."
+        else:
+            message = "VPN paused after five attempts. Check the connection, then run work-link reset-auth."
+        self.report("Blocked", message)
+        return self.unavailable(message, locked=True)
 
     def defer(self):
         self.retry_at = self.clock() + self.delay
@@ -956,8 +987,8 @@ class Keeper:
                 return False
             # GNOME already shows a missing network.
             return self.unavailable()
-        if snapshot.vpn == "activated" and self.budget.used():
-            self.budget.write(0)
+        if snapshot.vpn == "activated" and self.budget.used().total:
+            self.budget.write(Attempts())
             self.rejected = False
         if self.clock() < self.retry_at and not ask:
             return False
@@ -992,8 +1023,8 @@ class Keeper:
             return self.unavailable()
 
         used = self.budget.used()
-        if used >= AUTH_LIMIT:
-            return self.blocked()
+        if used.exhausted:
+            return self.blocked(used)
         if self.clock() < self.auth_retry_at and not ask:
             # Survives uplink changes: a retry with the same one-time code would be rejected again.
             self.report("Waiting", "VPN login rejected. Waiting for a new one-time code.")
@@ -1015,30 +1046,46 @@ class Keeper:
             return self.unavailable("VPN credentials are unavailable. Retrying in the background.")
 
         def reserve():
-            self.budget.write(used + 1)
-            self.report("VPN", f"Connecting · attempt {used + 1}/{AUTH_LIMIT}…")
+            self.budget.write(Attempts(used.total + 1, used.auth + 1))
+            suffix = f" · attempt {used.total + 1}/{VPN_LIMIT}" if used.total else ""
+            self.report("VPN", f"Connecting{suffix}…")
 
         outcome = self.network.vpn_up(self.config.vpn_profile, snapshot.uplink, password, reserve)
         if outcome == "connected":
-            self.budget.write(0)
+            self.budget.write(Attempts())
             self.rejected = False
             self.delay = 15
-            if self.network.probe(self.config.probe_urls, vpn_active=True, quick=self.background):
-                self.fast_until = 0
-                self.clear_alert()
-                self.report("Ready", "Internal HTTPS reachable through VPN.")
-                return True
-            self.report("Waiting", "VPN connected. Waiting for internal HTTPS.")
-            self.retry_at = self.clock() + 1
-            return self.unavailable()
-        self.report("VPN", outcome.capitalize() + ".")
+            if not self.network.probe(self.config.probe_urls, vpn_active=True, quick=True):
+                self.report("Waiting", "VPN connected. Waiting for internal HTTPS.")
+                if self.background:
+                    self.retry_at = self.clock() + 1
+                    return self.unavailable()
+                # The CLI exits after this step. Give DNS a moment, then check
+                # once with the normal VPN deadline without dialling again.
+                time.sleep(1)
+                if not self.network.probe(self.config.probe_urls, vpn_active=True):
+                    self.report("Waiting", "VPN connected. Internal HTTPS is still unavailable.")
+                    self.retry_at = self.clock() + 1
+                    return self.unavailable()
+            self.fast_until = 0
+            self.clear_alert()
+            self.report("Ready", "Internal HTTPS reachable through VPN.")
+            return True
+        # Missing LOGIN_FAILED is inconclusive. Release only the login slot
+        # when NetworkManager explicitly reports failure before authentication.
+        if outcome in PRE_AUTH_FAILURES:
+            self.budget.write(Attempts(used.total + 1, used.auth))
+            self.report("VPN", PRE_AUTH_FAILURES[outcome] + ".")
+        else:
+            self.report("VPN", outcome.capitalize() + ".")
         self.defer()
         if outcome == "authentication rejected":
             self.rejected = True
             self.auth_retry_at = self.clock() + OTP_WINDOW
             self.retry_at = max(self.retry_at, self.auth_retry_at)
-        if self.budget.used() >= AUTH_LIMIT:
-            return self.blocked()
+        used = self.budget.used()
+        if used.exhausted:
+            return self.blocked(used)
         return self.unavailable()
 
 
@@ -1110,7 +1157,9 @@ def client_command(args, report):
 def status(config, network, budget, report):
     snapshot = network.snapshot(config)
     report("Wi-Fi", snapshot.wifi or "Disconnected")
-    report("VPN", f"{snapshot.vpn or 'disconnected'} · {budget.used()}/{AUTH_LIMIT} attempts used")
+    used = budget.used()
+    report("VPN", f"{snapshot.vpn or 'disconnected'} · {used.total}/{VPN_LIMIT} attempts used"
+           f" · {used.auth}/{AUTH_LIMIT} possible logins")
     healthy = bool(snapshot.uplink and network.probe(config.probe_urls, vpn_active=snapshot.vpn == "activated"))
     report("Ready" if healthy else "Waiting", f"Internal HTTPS {'reachable' if healthy else 'unavailable'}.")
     return 0 if healthy else 1
@@ -1118,7 +1167,7 @@ def status(config, network, budget, report):
 
 def reset_auth(budget, report):
     with budget.lock():
-        budget.write(0)
+        budget.write(Attempts())
     report("VPN", "Authentication attempts reset.")
     return 0
 
@@ -1126,9 +1175,11 @@ def reset_auth(budget, report):
 def dial(args, keeper, peer=None):
     config, network, budget, report = keeper.config, keeper.network, keeper.budget, keeper.report
     with budget.lock():
-        if args.command == "reconnect" and budget.used() >= AUTH_LIMIT:
-            keeper.blocked()  # Keep the current link: a new VPN attempt is not allowed.
-            return 1
+        if args.command == "reconnect":
+            used = budget.used()
+            if used.exhausted:
+                keeper.blocked(used)  # Keep the current link: a new VPN attempt is not allowed.
+                return 1
         if args.command != "connect":
             report("VPN", "Disconnecting…")
             if not network.vpn_down(config.vpn_profile):
@@ -1158,6 +1209,8 @@ def dial(args, keeper, peer=None):
         # Explicit requests can skip ordinary backoff. The OTP cooldown and
         # persistent budget are enforced independently inside step().
         keeper.retry_at = 0
+        if args.command == "connect":
+            report("Running", "Checking internal HTTPS…")
         return 0 if keeper.step(ask=args.ask) else 1
 
 
@@ -1377,6 +1430,8 @@ def main():
         budget = AuthBudget(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state" / NAME)
         if args.command == "reset-auth":
             return reset_auth(budget, report)
+        if args.command == "connect":
+            report("Running", "Loading HTTPS probes from the keyring…")
         config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
         network = Network()
         if args.command == "status":
