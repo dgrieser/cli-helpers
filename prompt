@@ -9,6 +9,7 @@ ask in-process with `input_line()`, `multiline()`, `password()`, `confirm()`,
 running the command.
 """
 
+from collections import deque
 import io
 import os
 import sys
@@ -22,6 +23,7 @@ import shutil
 import termios
 import time
 import tty
+import unicodedata
 
 RESET = '\033[0m'
 HIDE_CURSOR = '\033[?25l'
@@ -460,6 +462,113 @@ class Renderer:
         self.term.flush()
 
 
+def progress_line(line, width):
+    """Clip a progress line by terminal cells. Keep the ellipsis inside the colour."""
+    line = line.expandtabs(TAB_WIDTH)
+    if not width or (len(line) <= width and line.isascii()):
+        return line
+    cells = 0
+    cut = 0
+    for token in re.finditer(ANSI_PATTERN.pattern + r'|.', line):
+        char = token[0]
+        if char.startswith('\033'):
+            if cells < width:
+                cut = token.end()
+            continue
+        if not unicodedata.combining(char):
+            cells += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+        if cells < width:
+            cut = token.end()
+        if cells > width:
+            return line[:cut] + ELLIPSIS + (RESET if '\033' in line else '')
+    return line
+
+
+class Progress:
+    """Hold only the visible tail, keeping original lines for width changes."""
+
+    def __init__(self, term, fd, until):
+        self.term = term
+        self.fd = fd
+        self.until = until
+        self.lines = deque()
+        self.partial = b''
+        self.done = False
+
+    def wait(self, size, keyboard=False):
+        inputs = [fd for fd in (self.fd, self.until) if fd is not None]
+        if keyboard:
+            inputs.append(self.term.in_fd)
+        # A resize need not produce either input or a new progress line.
+        while True:
+            ready, _, _ = select_syscall.select(inputs, [], [], 0.15)
+            if ready or self.term.size() != size:
+                break
+        if self.fd in ready:
+            data = os.read(self.fd, 65536)
+            if not data:
+                self.fd = None
+            elif not sys.stderr.isatty():
+                sys.stderr.buffer.write(data)
+                sys.stderr.buffer.flush()
+            else:
+                lines = (self.partial + data).split(b'\n')
+                self.partial = lines.pop()
+                self.lines.extend(line.rstrip(b'\r').decode(errors='replace') for line in lines)
+        # Drain writes that preceded the completion signal. When a separate
+        # signal is expected, closing the log alone must not end the picker.
+        if self.until in ready and self.fd in ready:
+            return 'redraw'
+        if self.until in ready or (self.until is None and self.fd is None):
+            self.done = True
+            return 'done'
+        if keyboard and self.term.in_fd in ready:
+            return 'key'
+        return 'redraw'
+
+    def draw(self, renderer, frame, size):
+        width, rows = size
+        available = max(0, rows - len(frame))
+        if len(self.lines) > available:
+            # Retire older lines to scrollback, outside the live frame.
+            renderer.clear()
+            while len(self.lines) > available:
+                self.term.write(progress_line(self.lines.popleft(), width) + '\r\n')
+        frame.extend(progress_line(line, width) for line in self.lines)
+        if frame:
+            renderer.draw(frame, cursor_line=0)
+
+    def follow(self):
+        """Continue redrawing after a choice, or without a picker."""
+        renderer = Renderer(self.term)
+        try:
+            while not self.done:
+                size = self.term.size()
+                self.draw(renderer, [], size)
+                self.wait(size)
+        finally:
+            renderer.clear()
+
+    def finish(self):
+        width, _ = self.term.size()
+        for line in self.lines:
+            self.term.write(progress_line(line, width) + '\r\n')
+        if self.partial:
+            self.term.write(progress_line(self.partial.decode(errors='replace'), width))
+        self.term.flush()
+
+
+def display_progress(fd, until=None):
+    """Keep live progress responsive to resizes outside the picker too."""
+    term = Terminal()
+    term.out = sys.stderr
+    progress = Progress(term, fd, until)
+    try:
+        progress.follow()
+    finally:
+        progress.finish()
+
+
 def raw_mode(fd):
     old_settings = termios.tcgetattr(fd)
     tty.setraw(fd)
@@ -780,7 +889,7 @@ def matching_variants(items, row, query):
 # The cursor then walks the rows that match; what is returned is always the
 # position of the row in the whole list.
 def run_select(term, theme, prompt, header, items, rows, selection, pointer, index, show_keys, max_height,
-               filtering=False, checked=None, until_readable=None, progress_fd=None):
+               filtering=False, checked=None, until_readable=None, progress=None):
     renderer = Renderer(term)
     total = len(rows)
     cycling = any(len(row) > 1 for row in rows)
@@ -791,7 +900,8 @@ def run_select(term, theme, prompt, header, items, rows, selection, pointer, ind
     try:
         while True:
             count = len(visible)
-            width, screen_rows = term.size()
+            size = term.size()
+            width, screen_rows = size
             width = max(20, width - 1)
             reserved = 3 + len(header) + (1 if query else 0) + (1 if query is not None and not count else 0)
             view = max_height if max_height > 0 else max(1, screen_rows - reserved)
@@ -802,25 +912,22 @@ def run_select(term, theme, prompt, header, items, rows, selection, pointer, ind
                                   cycling, numbers=visible, total=total, query=query, checked=checked)
             # Keep the hidden cursor at the start so resizing can reflow the
             # items and hints without moving the next redraw below the prompt.
-            renderer.draw(frame, cursor_line=0)
-            if until_readable is not None and not term.reader.buffer:
-                inputs = [term.in_fd, until_readable]
-                if progress_fd is not None:
-                    inputs.append(progress_fd)
-                ready, _, _ = select_syscall.select(inputs, [], [])
-                if progress_fd in ready:
-                    data = os.read(progress_fd, 65536)
-                    if data:
-                        renderer.clear()
-                        term.write(data.decode(errors='replace').replace('\n', '\r\n'))
-                        term.flush()
-                    else:
-                        progress_fd = None
+            if progress:
+                progress.draw(renderer, frame, size)
+            else:
+                renderer.draw(frame, cursor_line=0)
+            if not term.reader.buffer and progress:
+                event = progress.wait(size, keyboard=True)
+                if event == 'done':
+                    renderer.clear()
+                    return None
+                if event == 'redraw':
+                    continue
+            elif not term.reader.buffer and until_readable is not None:
+                ready, _, _ = select_syscall.select([term.in_fd, until_readable], [], [])
                 if until_readable in ready:
                     renderer.clear()
                     return None
-                if term.in_fd not in ready:
-                    continue
             key, char = term.read_key()
             if key == 'ctrl-c':
                 renderer.clear()
@@ -1432,13 +1539,14 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
         provider = lambda text: candidates
         menu_label = None
 
+    progress = Progress(term, args.progress_fd, args.until_readable) if args.progress_fd is not None else None
     old_settings = raw_mode(term.in_fd)
     result = None
     interrupted = False
     try:
         if select_mode:
             choice = run_select(term, theme, prompt, header, items, rows, selection, prompt_char, index, args.show_keys, height,
-                                args.filter, checked, args.until_readable, args.progress_fd)
+                                args.filter, checked, args.until_readable, progress)
             if choice is None:
                 if not args.no_abort_message:
                     term.write(theme.paint('hint', 'Abort.') + '\r\n')
@@ -1480,6 +1588,14 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
         term.flush()
     finally:
         restore_mode(term.in_fd, old_settings)
+        if progress:
+            try:
+                if args.follow_progress and not interrupted:
+                    progress.follow()
+            except KeyboardInterrupt:
+                sys.exit(130)
+            finally:
+                progress.finish()
 
     term.close()
     if interrupted:
@@ -1541,7 +1657,8 @@ def main():
     parser.add_argument('--height', type=int, help='Maximum number of list rows shown at once (default: fit the terminal)')
     parser.add_argument('--no-color', action='store_true', help='Disable colored output')
     parser.add_argument('--until-readable', type=int, metavar='FD', help='Close the picker without selecting when FD becomes readable')
-    parser.add_argument('--progress-fd', type=int, metavar='FD', help='Display progress from FD above the picker while waiting for --until-readable')
+    parser.add_argument('--progress-fd', type=int, metavar='FD', help='Display progress from FD below the picker while waiting for --until-readable')
+    parser.add_argument('--follow-progress', action='store_true', help='Keep displaying progress after closing the picker until --until-readable signals completion')
     parser.add_argument('--timeout', type=int, help='Single-line mode only: accept the input (or the default) after this many seconds without a key press, with a countdown next to the input; the first key stops the countdown')
     parser.add_argument('--no-abort-message', dest='no_abort_message', action='store_true', help='Leave the terminal as it was when the prompt is aborted, instead of noting the abort on a line of its own; for a caller that asks the next question in its place')
     parser.add_argument('prompt_fallback', nargs='*', type=str, help=argparse.SUPPRESS)
@@ -1648,6 +1765,8 @@ def main():
         parser.error('--until-readable requires select mode')
     if args.progress_fd is not None and args.until_readable is None:
         parser.error('--progress-fd requires --until-readable')
+    if args.follow_progress and args.progress_fd is None:
+        parser.error('--follow-progress requires --progress-fd')
     if (prompt_select or prompt_complete) and (prompt_protected or args.single_line):
         print('ERROR: --select and --complete cannot be combined with --protected or --single-line.', file=sys.stderr)
         sys.exit(1)

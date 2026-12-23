@@ -120,6 +120,13 @@ if Path(sys.argv[0]).name == "codex":
             if os.environ.get("DIRTY_WATCH"):
                 Path("local-change").touch()
         emit(id=i, result={"turn":{"id":str(i)}})
+        if os.environ.get("PROGRESS_DURING") == name:
+            emit(method="item/started", params={"threadId":thread, "item":{
+                "type":"commandExecution", "command":os.environ["PROGRESS_COMMAND"]}})
+            deadline = time.monotonic() + 8
+            while not (log / "finish").exists():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
         emit(method="item/completed", params={"threadId":thread,"item":{"type":"agentMessage","text":text}})
         emit(method="turn/completed", params={"threadId":thread,"turn":{"id":str(i),"status":"completed"}})
     sys.exit(0)
@@ -469,7 +476,7 @@ def test_terminal_progress(repo, monkeypatch, term, no_color, muted):
     assert result.returncode == 2, result.stdout
     lines = result.stdout.splitlines()
     for line in ("Reviewing whole repository (--full)", "[Codex] reviewing", "[Claude] reviewing"):
-        assert (f"\033[38;5;248m{line}\033[0m" if muted else line) in lines
+        assert (f"\033[38;5;245m{line}\033[0m" if muted else line) in lines
     assert "[Codex] Incomplete review — failed: Claude" in lines
     assert "Codex finding" in lines
 
@@ -477,10 +484,69 @@ def test_terminal_progress(repo, monkeypatch, term, no_color, muted):
 def test_redirected_progress(repo, monkeypatch):
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.delenv("NO_COLOR", raising=False)
+    command = "git show " + "x" * 220
+    monkeypatch.setenv("PROGRESS_DURING", "codex")
+    monkeypatch.setenv("PROGRESS_COMMAND", command)
+    (repo / "finish").touch()
     result = run("full")
     assert result.returncode == 0, result.stderr
     assert "Reviewing whole repository" in result.stderr and "[Codex] reviewing" in result.stderr
+    assert "[Codex] " + command in result.stderr
     assert "\033" not in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["watch", "review", "print"])
+def test_progress_tracks_terminal_width_while_idle(repo, mode):
+    pexpect = pytest.importorskip("pexpect")
+    setup_merge_request(repo)
+    (repo / ".gitignore").write_text("*\n")
+    (repo / "bin/prompt-select").unlink()
+    (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+    command = "glab api " + "path/" * 34 + "discussions"
+    line = "[Codex] " + command
+    env = dict(os.environ, TERM="xterm-256color", PROGRESS_COMMAND=command, WATCH_RESULT="Test stopped",
+               PROGRESS_DURING="watch" if mode == "watch" else "codex")
+    env.pop("NO_COLOR", None)
+    args = {"watch": ["--watch"], "review": ["full"], "print": ["--print", "full"]}[mode]
+    with pexpect.spawn(str(ROOT / "code-review"), args, encoding="utf-8", timeout=5,
+                       dimensions=(16, 75), env=env) as child:
+        child.expect_exact("\033[38;5;245m" + line[:74] + "…\033[0m")
+        if mode != "print":
+            # The last redraw has the picker first and the live log below.
+            frame = child.before.rsplit("\033[J", 1)[-1]
+            assert "Draft MR !1 comments" in frame and "Nothing" in frame
+        child.setwinsize(16, 220)
+        child.expect_exact("\033[38;5;245m" + line + "\033[0m")
+        if mode != "print":
+            child.send("\r")
+            child.expect_exact("Nothing")
+        child.setwinsize(16, 49)
+        child.expect_exact("\033[38;5;245m" + line[:48] + "…\033[0m")
+        (repo / "finish").touch()
+        child.expect_exact("Watch stopped" if mode == "watch" else "Verified report")
+        if mode == "review":
+            child.expect_exact("Quit")
+            child.send("q")
+        child.expect(pexpect.EOF)
+
+
+@pytest.mark.parametrize("args", [["full"], ["--print", "full"]])
+def test_cancel_progress_after_picker(repo, args):
+    pexpect = pytest.importorskip("pexpect")
+    setup_merge_request(repo)
+    (repo / "bin/prompt-select").unlink()
+    (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+    env = dict(os.environ, TERM="xterm-256color", NO_COLOR="1",
+               PROGRESS_DURING="codex", PROGRESS_COMMAND="sleep 300")
+    with pexpect.spawn(str(ROOT / "code-review"), args, encoding="utf-8", timeout=4,
+                       dimensions=(16, 75), env=env) as child:
+        child.expect_exact("[Codex] sleep 300")
+        if "--print" not in args:
+            child.send("\r")
+            child.expect_exact("After review: Nothing")
+        child.sendcontrol("c")
+        child.expect(pexpect.EOF)
+    assert child.exitstatus == 130
 
 
 @pytest.mark.parametrize("failure", ["codex", "claude", "codex,claude", "verify"])
@@ -804,7 +870,7 @@ def test_tab_to_post_directly(repo, case):
         child.expect_exact("Prompt")
         child.expect_exact("Quit")
         child.send("j\t")
-        child.expect_exact("Post directly to MR !1 with suggestions (no preview)")
+        child.expect_exact("Post MR !1 comments")
         child.send("\t")
         child.expect_exact("Approve MR !1")
         child.send("\t")
@@ -815,7 +881,7 @@ def test_tab_to_post_directly(repo, case):
                             "changed": "Posting stopped."}[case])
         assert "Review draft comments:" not in child.before
         child.expect_exact("Quit")
-        assert all(label not in child.before for label in ("Draft MR", "Post directly", "Copy response"))
+        assert all(label not in child.before for label in ("Draft MR", "Post MR", "Copy response"))
         assert "Approve MR" in child.before
         if case == "post":
             child.send("j\t")
@@ -842,9 +908,11 @@ def test_choose_while_review_runs(repo, confirm):
     (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
     with pexpect.spawn(str(ROOT / "code-review"), ["full"], encoding="utf-8", timeout=10,
                        dimensions=(30, 120), env=dict(os.environ, SLOW="claude", NO_COLOR="1")) as child:
-        child.expect_exact("❯ 4  Nothing")
-        child.send("2" + ("\r" if confirm else ""))
-        child.expect_exact("❯ 2  Post directly")
+        child.expect_exact("❯ 2  Nothing")
+        child.send("1\t\t" + ("\r" if confirm else ""))
+        child.expect_exact("❯ 1  Draft MR !1 comments\r\n")
+        child.expect_exact("❯ 1  Post MR !1 comments\r\n")
+        child.expect_exact("❯ 1  Approve/Post MR !1 comments\r\n")
         child.expect_exact("Verified report")
         if confirm:
             child.expect_exact("Posted 1.")
@@ -1044,12 +1112,12 @@ def test_isolated_branch_keeps_host_and_remote_only_default(tracking_branch, mon
     ("nothing", "findings", None),
     ("comments", "findings", "draft"),
     ("post-direct", "findings", "posted"),
-    ("approve", "findings", None),
+    ("approve-post", "findings", "posted"),
     ("post-direct", "clean", None),
     ("comments", "clean", None),
-    ("approve", "clean", "approved"),
-    ("approve", "incomplete", None),
-    ("approve", "failed", None),
+    ("approve-post", "clean", "approved"),
+    ("approve-post", "incomplete", None),
+    ("approve-post", "failed", None),
 ])
 def test_after_review_actions(repo, monkeypatch, selection, outcome, expected):
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -1064,7 +1132,9 @@ def test_after_review_actions(repo, monkeypatch, selection, outcome, expected):
     command = shlex.join([str(ROOT / "code-review"), "full"])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
     assert result.returncode == 0, result.stdout
-    assert "--default nothing" in (repo / "start-menus").read_text()
+    start = (repo / "start-menus").read_text()
+    assert "--default nothing" in start
+    assert "--cycle comments|post-direct|approve-post" in start
     assert (repo / "draft.args").exists() == (expected in ("draft", "posted"))
     assert (repo / "posted").exists() == (expected == "posted")
     assert (repo / "approved").exists() == (expected == "approved")
@@ -1083,7 +1153,7 @@ def test_start_watching(remote_repo, monkeypatch):
     data["refs"].update(head_sha=base, base_sha=base)
     setup_merge_request(repo, data)
     monkeypatch.setenv("UPDATED_HEAD", head)
-    monkeypatch.setenv("AFTER_REVIEW", "approve")
+    monkeypatch.setenv("AFTER_REVIEW", "approve-post")
     monkeypatch.setenv("OUTCOME", "clean")
     (repo / "choices").write_text("quit\n")
     command = shlex.join([str(ROOT / "code-review"), "--deep", "--watch", URL])
@@ -1092,6 +1162,7 @@ def test_start_watching(remote_repo, monkeypatch):
     assert (repo / "calls").read_text().splitlines()[0] == "watch"
     assert (repo / "start-menus").read_text().count("After ") == 1
     assert "After watch and review:" in (repo / "start-menus").read_text()
+    assert "--cycle comments|post-direct|approve-post" in (repo / "start-menus").read_text()
     assert "all existing review threads" in (repo / "watch.prompt").read_text()
     assert json.loads((repo / "watch.args").read_text())[0] == "review-deep"
     assert "+only on the request" in (repo / "claude.prompt").read_text()

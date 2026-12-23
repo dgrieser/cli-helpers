@@ -26,12 +26,12 @@ Without a target, the review is chosen from the repository state:
   - on the default branch (as detected by git-default): the whole repository
   - on any other branch: the changes against the default branch
 
-In a terminal with an open PR/MR, choose an action while the review runs.
-Nothing is the default. Draft and Post directly require findings. Automatic
-approval requires a complete review with no findings and matching revisions.
-Afterwards Tab on Draft cycles through Post directly and Approve.
-Enter on Post directly generates and posts suggestions without a preview.
-Manual approval requires confirmation.
+In a terminal with an open PR/MR, press Tab on Draft while the review runs
+to cycle through Post and Approve/Post. Nothing is the default.
+Post publishes comments for confirmed findings. Approve/Post also approves
+a complete review with no findings and matching revisions.
+Afterwards Tab on Draft cycles through Post and Approve. Manual approval
+requires confirmation.
 On interactive exit, including Ctrl-C, confirm whether to delete the
 isolated worktree (default yes). Answer no to keep it at the printed path.
 Otherwise, or with --print, only the response goes to stdout.
@@ -70,9 +70,15 @@ EOF
     exit 1
 }
 
+# Decide before the interactive worker's stderr is piped through the picker.
+export CODE_REVIEW_PROGRESS_COLOR=""
+if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+    CODE_REVIEW_PROGRESS_COLOR=245
+fi
+
 progress() {
-    if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
-        printf '\033[38;5;248m%s\033[0m\n' "${1}" >&2
+    if [ -n "${CODE_REVIEW_PROGRESS_COLOR}" ]; then
+        printf '\033[38;5;%sm%s\033[0m\n' "${CODE_REVIEW_PROGRESS_COLOR}" "${1}" >&2
     else
         printf '%s\n' "${1}" >&2
     fi
@@ -166,10 +172,10 @@ exit_on_disconnect() {
 ask_after_review() {
     local choice="${work_dir}/after-review" status
     prompt-select --prompt "${1}" --default nothing --no-abort-message \
-        --until-readable 3 --progress-fd 4 \
-        "comments=Draft ${pr_ref} comments if there are findings" \
-        "post-direct=Post directly to ${pr_ref} if there are findings (no preview)" \
-        "approve=Approve ${pr_ref} if there are no findings" "nothing=Nothing" \
+        --until-readable 3 --progress-fd 4 --follow-progress \
+        --cycle "comments|post-direct|approve-post" \
+        "comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments" \
+        "approve-post=Approve/Post ${pr_ref} comments" "nothing=Nothing" \
         </dev/tty >"${choice}" 3<"/dev/fd/${ready}" 4<&"${review_log}"
     status=$?
     if [ "${status}" = 130 ]; then
@@ -179,8 +185,8 @@ ask_after_review() {
     fi
 }
 
-# Keep the private reviewer sessions alive between menu actions. Route progress
-# through the picker while it owns the terminal, then straight to stderr.
+# Keep the private reviewer sessions alive between menu actions. The picker
+# and the foreground progress reader take turns displaying the worker's log.
 session_request() {
     local result ready
     if [ -z "${REVIEW_SESSION_PID:-}" ]; then
@@ -215,6 +221,7 @@ session_request() {
 run_worker() {
     local worker_pid="" interrupt_status=0 status
     local new_answer_file="${work_dir}/answer.new"
+    local log="${work_dir}/worker-progress"
     rm -f "${new_answer_file}"
     trap 'interrupt_review 129' HUP
     trap 'interrupt_review 130' INT
@@ -225,10 +232,22 @@ run_worker() {
         session_request "${@}"
         status=$?
     else
-        set -m
-        "${helpers}/review-agents" "${work_dir}" "${@}" <&0 &
+        # A standalone worker closes its pipe at exit. Keep terminal drawing
+        # in the foreground so resizing works during long watches too.
+        if [[ -t 2 && "${TERM:-}" != dumb && "${1}" != post ]] && mkfifo "${log}"; then
+            set -m
+            "${helpers}/review-agents" "${work_dir}" "${@}" <&0 2>"${log}" &
+        else
+            log=""
+            set -m
+            "${helpers}/review-agents" "${work_dir}" "${@}" <&0 &
+        fi
         worker_pid=$!
         set +m
+        if [ -n "${log}" ]; then
+            "${helpers}/review-agents" "${work_dir}" progress 3<"${log}"
+            unlink "${log}"
+        fi
         if [ "${interrupt_status}" -eq 0 ]; then
             wait "${worker_pid}"
             status=$?
@@ -371,8 +390,7 @@ ask_next() {
     local -a cycles=() choices=()
     [ "${copy_available}" = 0 ] || choices+=("copy=Copy response")
     if [[ -n "${pr_url}" && "${comments_available}" = 1 && "${outcome}" = findings ]]; then
-        choices+=("comments=Draft ${pr_ref} comments"
-                  "post-direct=Post directly to ${pr_ref} with suggestions (no preview)")
+        choices+=("comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments")
         if [ "${pr_approved}" -eq 0 ]; then
             actions+="|approve"
             choices+=("approve=Approve ${pr_ref}")
@@ -979,7 +997,7 @@ draft_comments() {
     local -a choices
 
     if [ "${posting}" = post-direct ]; then
-        progress "Generating suggestions for ${pr_ref} to post without preview."
+        progress "Preparing ${pr_ref} comments to post."
     fi
     write_comment_schema > "${work_dir}/comment-schema.json" || return 1
     while true; do
@@ -1008,7 +1026,7 @@ draft_comments() {
             show_comment_draft "${draft}" || return 1
             choices=("prompt=Prompt to revise")
             if [ "${count}" -gt 0 ]; then
-                choices+=("show=Show suggestions" "select=Select comments" "edit=Edit comment text" "post=Post as is")
+                choices+=("show=Show suggestions" "select=Select comments" "edit=Edit comment text" "post=Post ${pr_ref} comments")
             fi
             choices+=("back=Back")
             action="$(prompt-select --prompt 'Review draft comments:' --no-abort-message "${choices[@]}" </dev/tty)" || return 0
@@ -1173,15 +1191,12 @@ review_finished() {
     comments_available=1
     copy_available=1
     case "${after_review}:${outcome}" in
-        comments:findings|post-direct:findings)
-            draft_comments "${after_review}"
-            copy_available=0
-            ;;
-        approve:clean)
-            approve_pull_request automatic
-            copy_available=0
-            ;;
+        comments:findings) draft_comments comments ;;
+        post-direct:findings|approve-post:findings) draft_comments post-direct ;;
+        approve-post:clean) approve_pull_request automatic ;;
+        *) return 0 ;;
     esac
+    copy_available=0
 }
 
 interactive_loop() {

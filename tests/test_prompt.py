@@ -1,11 +1,22 @@
 """Check what interactive prompts write before and after a terminal resize."""
 import os
 from pathlib import Path
+import runpy
 
 import pytest
 
 pexpect = pytest.importorskip("pexpect")
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_progress_clips_by_terminal_cells_inside_colour():
+    clip = runpy.run_path(str(ROOT / "prompt"))["progress_line"]
+    colour, reset = "\033[38;5;245m", "\033[0m"
+    text = colour + "a\u0301界xy" + reset
+    assert clip(text, 5) == text
+    assert clip(text, 4) == colour + "a\u0301界…" + reset
+    assert clip(text, 3) == colour + "a\u0301…" + reset
+    assert clip(text, 1) == colour + "…" + reset
 
 
 @pytest.mark.parametrize("color", [True, False])
