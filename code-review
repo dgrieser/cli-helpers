@@ -32,6 +32,8 @@ approval requires a complete review with no findings and matching revisions.
 Afterwards Tab on Draft cycles through Post directly and Approve.
 Enter on Post directly generates and posts suggestions without a preview.
 Manual approval requires confirmation.
+On interactive exit, including Ctrl-C, confirm whether to delete the
+isolated worktree (default yes). Answer no to keep it at the printed path.
 Otherwise, or with --print, only the response goes to stdout.
 
 Repositories:
@@ -155,6 +157,12 @@ interrupt_review() {
     fi
 }
 
+exit_on_disconnect() {
+    # Give the EXIT trap a reliable status even between worker requests.
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
+}
+
 ask_after_review() {
     local choice="${work_dir}/after-review" status
     prompt-select --prompt "${1}" --default nothing --no-abort-message \
@@ -208,6 +216,7 @@ run_worker() {
     local worker_pid="" interrupt_status=0 status
     local new_answer_file="${work_dir}/answer.new"
     rm -f "${new_answer_file}"
+    trap 'interrupt_review 129' HUP
     trap 'interrupt_review 130' INT
     trap 'interrupt_review 143' TERM
     if [[ "${print}" = 0 && ( "${1}" = review || "${1}" = recheck ||
@@ -226,16 +235,17 @@ run_worker() {
         fi
     fi
     if [ "${interrupt_status}" -ne 0 ]; then
-        trap '' INT TERM
+        trap '' HUP INT TERM
         kill -TERM -- "-${worker_pid}" 2>/dev/null
         wait "${worker_pid}" 2>/dev/null
-        if [ "${interrupt_status}" -eq 143 ]; then
-            exit 143
+        if [ "${interrupt_status}" -ne 130 ]; then
+            exit "${interrupt_status}"
         fi
         printf '\nCancelled.\n' >&2
         status=130
     fi
-    trap - INT TERM
+    trap - INT
+    exit_on_disconnect
     if [[ "${1}" = post || "${1}" = watch ]]; then return "${status}"; fi
     case "${1}:${status}" in
         *:0|review:2|recheck:2) ;;
@@ -464,16 +474,16 @@ isolate_repository() {
     branch="$(git -C "${source}" branch --show-current)" || fail "Could not read the current branch"
     if [ -n "${branch}" ] && command -v git-worktree >/dev/null 2>&1; then
         main="$(git -C "${source}" worktree list --porcelain | sed -n '1s/^worktree //p')"
-        checkout="$(WORKSPACE="${main}" WORKSPACE_WORKTREE="${work_dir}/worktrees" \
+        checkout="$(WORKSPACE="${main}" WORKSPACE_WORKTREE="${temp_dir}/worktrees" \
             git-worktree add --isolate -w "${source}" -b "${branch}")" || fail "Could not isolate ${branch}"
         checkout="$(realpath -e -- "${checkout}")" || fail "Could not locate isolated checkout"
-        [[ "${checkout}" = "${work_dir}/worktrees/"* && -d "${checkout}/.git" && ! -L "${checkout}/.git" ]] ||
+        [[ "${checkout}" = "${temp_dir}/worktrees/"* && -d "${checkout}/.git" && ! -L "${checkout}/.git" ]] ||
             fail "Expected a private checkout from git-worktree"
         refs+=("^refs/heads/${branch}")
     else
         # Detached HEADs and installations without dev-helpers need the same
         # isolation. Fetch locally into an empty repository with its own refs.
-        checkout="${work_dir}/checkout"
+        checkout="${temp_dir}/checkout"
         git init -q --template= --object-format="$(git -C "${source}" rev-parse --show-object-format)" \
             "${checkout}" || fail "Could not prepare checkout"
         refs+=("${head}")
@@ -512,7 +522,7 @@ isolate_repository() {
         "${fetch_options[@]}" "${source}" "${refs[@]}" || fail "Could not copy review refs"
     if [ -z "${branch}" ]; then
         git checkout -q --detach "${head}" || fail "Could not check out ${head}"
-    elif [ "${checkout}" = "${work_dir}/checkout" ]; then
+    elif [ "${checkout}" = "${temp_dir}/checkout" ]; then
         git checkout -q -B "${branch}" "${head}" || fail "Could not check out ${branch}"
         if [ -n "${upstream}" ] && git show-ref --verify --quiet "${upstream}"; then
             git update-ref "refs/remotes/${local_upstream:-origin}/${merge#refs/heads/}" "${upstream}" ||
@@ -541,7 +551,7 @@ isolate_repository() {
 # of a linked revision independent of the original checkout.
 link_checkout() {
     local root="${1}" branch="${2}" remote url dir="" source="${1}.git"
-    local checkout="${work_dir}/checkout"
+    local checkout="${temp_dir}/checkout"
     local -a reference=()
     dir="$(git-find-repo --no-checkout --no-history --no-git-clone "${root}" 2>/dev/null)" || dir=""
     [ -n "${dir}" ] || dir="$(git rev-parse --show-toplevel 2>/dev/null)"
@@ -1383,17 +1393,53 @@ if [ "${print}" -eq 0 ]; then
     command -v clip >/dev/null 2>&1 || fail "clip not found"
 fi
 
-work_dir="$(mktemp -d)" || fail "Could not create temporary directory"
-work_dir="$(realpath -e -- "${work_dir}")" || fail "Could not locate temporary directory"
+temp_dir="$(mktemp -d)" || fail "Could not create temporary directory"
+temp_dir="$(realpath -e -- "${temp_dir}")" || fail "Could not locate temporary directory"
+work_dir="${temp_dir}/session"
+isolated_checkout=""
+isolated_checkout_clean() {
+    local changes
+    changes="$(git -C "${isolated_checkout}" status --porcelain --untracked-files=normal)" &&
+        [ -z "${changes}" ]
+}
+
 cleanup() {
+    local status=$? answer="" disconnected=0
+    # A hangup can arrive even while the deletion question is on screen.
+    # Finish cleanup instead of exiting a second time from the EXIT trap.
+    trap '' INT
+    trap 'disconnected=1' HUP TERM
+    case "${status}" in 129|143) disconnected=1 ;; esac
     if [ -n "${REVIEW_SESSION_PID:-}" ]; then
         local pid="${REVIEW_SESSION_PID}" input="${REVIEW_SESSION[1]}"
         exec {input}>&-
         wait "${pid}" 2>/dev/null
     fi
-    rm -rf "${work_dir}"
+    # Private answers and drafts must go even when the checkout is kept.
+    rm -rf -- "${work_dir}"
+    if [ -n "${isolated_checkout}" ] && [ -d "${isolated_checkout}" ]; then
+        if [[ "${print}" = 0 && "${disconnected}" = 0 && -t 1 ]]; then
+            printf 'Isolated worktree: %s\n' "${isolated_checkout}" >&2
+            isolated_checkout_clean || echo "Warning: worktree may contain uncommitted changes." >&2
+            prompt-yes-no "Delete isolated worktree?" </dev/tty
+            answer=$?
+            case "${answer}" in 129|143) disconnected=1 ;; esac
+        fi
+        if [[ -z "${answer}" || "${disconnected}" = 1 || ! -t 1 ]]; then
+            # Recheck after a disconnect in case files changed during the prompt.
+            isolated_checkout_clean
+            answer=$?
+        fi
+        if [ "${answer}" != 0 ]; then
+            echo "Kept isolated worktree at ${isolated_checkout}" >&2
+            return
+        fi
+    fi
+    rm -rf -- "${temp_dir}"
 }
 trap cleanup EXIT
+exit_on_disconnect
+mkdir "${work_dir}" || fail "Could not create review session directory"
 answer_file="${work_dir}/answer.md"
 reviewed_head=""
 reviewed_base=""
@@ -1415,6 +1461,7 @@ if [ -n "${repository}" ]; then
     # A caller such as a Git hook can pin Git to a different work tree even after cd.
     unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
     select_repository "${repository}" >&2
+    isolated_checkout="${PWD}"
     git config remote.origin.pushurl file:///dev/null || fail "Could not disable pushes from the review checkout"
 fi
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"

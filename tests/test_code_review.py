@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 from unittest.mock import patch
@@ -410,11 +411,14 @@ def test_link_without_local_checkout_and_interactive_recheck(remote_repo):
         stub(repo, name, "exit 1")
     stub(repo, "glow", 'cat "${!#}"')
     stub(repo, "prompt-select", PICKER)
+    stub(repo, "prompt-yes-no", 'echo "$1" >> "$LOG/cleanup"')
     (repo / "choices").write_text("recheck\nquit\n")
     command = shlex.join([str(ROOT / "code-review"), URL.removeprefix("https://") + "/diffs"])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], text=True, capture_output=True, timeout=12)
     assert result.returncode == 0 and "Updated report" in result.stdout, result.stdout
     assert (repo / "menus").read_text().count("Approve MR !1") == 2
+    assert (repo / "cleanup").read_text().splitlines() == ["Delete isolated worktree?"]
+    assert not Path((repo / "codex.cwd").read_text()).exists()
     assert f"against {base} from merge base" in (repo / "recheck.prompt").read_text()
 
 
@@ -614,6 +618,7 @@ def setup_merge_request(repo, data=None):
     for name, body in {
         "gh": "exit 1", "git-default": "echo main", "prompt": "echo Shorten", "clip": "exit 1",
         "prompt-no-yes": "exit 1", "glow": 'cat "${!#}"',
+        "prompt-yes-no": '[[ "$1" == "Delete isolated worktree?" ]]',
         "prompt-select": PICKER,
         "glab": """python3 - "$@" 3<&0 <<'PYTHON'
 import os,sys,json
@@ -936,6 +941,88 @@ test ! -e .git/objects/info/alternates
     assert not Path((repo / "codex.cwd").read_text()).exists()
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("answer", ["", "n", "interrupt"])
+def test_interactive_isolate_cleanup(tracking_branch, tmp_path_factory, monkeypatch, interrupt, answer):
+    pexpect = pytest.importorskip("pexpect")
+    repo, base, _ = tracking_branch
+    temp = tmp_path_factory.mktemp("review")
+    monkeypatch.setenv("TMPDIR", str(temp))
+    stub(repo, "prompt-select", "echo quit")
+    (repo / "bin/prompt-yes-no").symlink_to(ROOT / "prompt-yes-no")
+    if interrupt:
+        stub(repo, "claude", 'echo "$PWD" > "$LOG/claude.cwd"; echo "Waiting for Ctrl-C" >&2; exec sleep 30')
+    with pexpect.spawn(str(ROOT / "code-review"), [str(repo)], encoding="utf-8", timeout=8,
+                       dimensions=(30, 80), env=dict(os.environ, NO_COLOR="1")) as child:
+        if interrupt:
+            child.expect_exact("Waiting for Ctrl-C")
+            child.sendcontrol("c")
+        else:
+            child.expect_exact("Verified report")
+        checkout = Path((repo / "claude.cwd").read_text().strip())
+        child.expect_exact(f"Isolated worktree: {checkout}")
+        child.expect_exact("Delete isolated worktree? [Y/n]:")
+        assert checkout.is_relative_to(temp) and checkout.is_dir()
+        if answer == "interrupt":
+            child.sendcontrol("c")
+        else:
+            child.sendline(answer)
+        child.expect(pexpect.EOF)
+        if answer:
+            assert f"Kept isolated worktree at {checkout}" in child.before
+    assert child.exitstatus == (130 if interrupt else 0)
+    assert checkout.exists() == bool(answer)
+    if answer:
+        assert subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip() == base
+        assert not list(temp.rglob("context.json")) and not list(temp.rglob("answer.md"))
+    else:
+        assert not list(temp.iterdir())
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == base
+
+
+def test_cleanup_skips_in_place_and_print_reviews(tracking_branch):
+    repo, _, _ = tracking_branch
+    stub(repo, "prompt-select", "echo quit")
+    stub(repo, "prompt-yes-no", 'touch "$LOG/asked"; exit 1')
+    for args in [[], ["--print", str(repo)]]:
+        command = shlex.join([str(ROOT / "code-review"), *args])
+        result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+        assert result.returncode == 0 and "Verified report" in result.stdout, result.stdout
+        assert not (repo / "asked").exists()
+        checkout = Path((repo / "codex.cwd").read_text())
+        assert checkout.exists() == (checkout == repo) == (not args)
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+@pytest.mark.parametrize("during_prompt", [False, True])
+def test_hangup_cleanup(tracking_branch, tmp_path_factory, monkeypatch, dirty, during_prompt):
+    pexpect = pytest.importorskip("pexpect")
+    repo, _, _ = tracking_branch
+    monkeypatch.setenv("TMPDIR", str(tmp_path_factory.mktemp("review")))
+    if during_prompt:
+        stub(repo, "prompt-select", "echo quit")
+        (repo / "bin/prompt-yes-no").symlink_to(ROOT / "prompt-yes-no")
+    else:
+        stub(repo, "prompt-select", 'echo "Menu open" >&2; read -r; echo quit')
+        stub(repo, "prompt-yes-no", 'touch "$LOG/asked"; exit 1')
+    with pexpect.spawn(str(ROOT / "code-review"), [str(repo)], encoding="utf-8", timeout=8) as child:
+        child.expect_exact("Delete isolated worktree?" if during_prompt else "Menu open")
+        checkout = Path((repo / "codex.cwd").read_text())
+        if dirty:
+            (checkout / "local-change").touch()
+        if during_prompt:
+            # pexpect owns a separate terminal and process group for this CLI.
+            os.killpg(child.pid, signal.SIGHUP)
+        else:
+            child.kill(signal.SIGHUP)
+            child.sendline()
+        child.expect(pexpect.EOF)
+    if not during_prompt:
+        assert child.exitstatus == 129
+    assert not (repo / "asked").exists()
+    assert checkout.exists() == dirty
+
+
 @pytest.mark.parametrize("helpers", [True, False])
 def test_isolated_branch_keeps_host_and_remote_only_default(tracking_branch, monkeypatch, helpers):
     repo, base, _ = tracking_branch
@@ -1079,7 +1166,7 @@ if [[ "$1" == pull ]]; then
 fi
 exec {git} "$@"
 """)
-    stub(repo, "prompt-yes-no", 'touch "$LOG/asked"; exit 1')
+    stub(repo, "prompt-yes-no", '[[ "$1" == "Delete isolated worktree?" ]] && exit 0; touch "$LOG/asked"; exit 1')
     (repo / "choices").write_text("post-direct\nwatch\nquit\n")
     command = shlex.join([str(ROOT / "code-review"), "--deep", URL])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)

@@ -945,7 +945,9 @@ The primary reviewer loads `<profile>.config.toml` from its home directory for e
 
 Run `code-review` without a repository argument to review the current checkout in place, including local edits. To review another repository, pass a directory, name, qualified name such as `repo#team`, or URL before the review target. Names and repository URLs use [git-find-repo](https://github.com/dgrieser/dev-helpers#git-find-repo) when installed. Its normal lookup can offer to clone a missing repository. Use `--repo` for names that match a review target.
 
-Every explicit repository or URL uses a fresh temporary copy with pushes disabled. Local branches start at their committed tip using `git-worktree add --isolate` when available. Other targets use an independent Git checkout. Pulls affect only the copy, which is removed on exit. To review uncommitted changes, run `code-review uncommitted` in the original checkout.
+Every explicit repository or URL uses a fresh temporary copy with pushes disabled. Local branches start at their committed tip using `git-worktree add --isolate` when available. Other targets use an independent Git checkout. Pulls affect only the copy. To review uncommitted changes, run `code-review uncommitted` in the original checkout.
+
+On interactive exit, including Ctrl-C, `code-review` asks whether to delete the isolated worktree. Press Enter to delete it or type `n` to keep it at the printed temporary path. Private review files are removed either way. Non-interactive runs automatically remove clean copies and keep any with uncommitted changes.
 
 Paste a GitHub pull request or GitLab merge request URL to review that request, including requests from forks. Links to tabs or comments select the whole request. The command reads the head and base from `gh` or `glab` and reviews their diff in a temporary checkout. It reuses objects and the remote URL from a matching local repository when possible and otherwise fetches over HTTP(S).
 
