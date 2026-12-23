@@ -1,10 +1,12 @@
 #!/bin/bash
 
 FULL_REVIEW_PROMPT="Review the whole repository"
+unset CDPATH
 
 usage() {
     cat <<EOF 1>&2
-usage: code-review [OPTIONS] [full | base [BRANCH] | uncommitted | commit [SHA]]
+usage: code-review [OPTIONS] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]
+       code-review [OPTIONS] URL
 
 This local reviewer CLI runs independent reviews in parallel.
 
@@ -27,6 +29,13 @@ Approval requires confirmation. After drafting, the row hides until a new
 prompt or review.
 Otherwise, or with --print, only the response goes to stdout.
 
+Repositories:
+    REPO                Local directory or name resolved by git-find-repo
+                        (from dev-helpers). Defaults to the current directory.
+    URL                 Repository, branch, commit, GitHub pull request or
+                        GitLab merge request link. Request links review the
+                        remote diff in a temporary checkout using gh or glab.
+
 Targets:
     full                Review the whole repository
     base [BRANCH]       Review changes against BRANCH (default: the default
@@ -35,6 +44,7 @@ Targets:
     commit [SHA]        Review commit SHA, any commit ref (default: HEAD)
 
 Options:
+    -R, --repo REPO     Select a repository, even one named like a target
     --deep              Use the deep review models
     -p, --print         Print only the response, even in a terminal
     -h, --help          Display this help
@@ -81,9 +91,35 @@ list_branches() {
 # Arguments: the word before the cursor, then the command line words after the
 # command name, the last one being the word that is completed.
 completion() {
-    local prev="${1}"
-    local word=""
+    local prev="${1}" word repo="" mode="" expect_repo=0 path
     shift
+
+    [ "${#}" -gt 0 ] && set -- "${@:1:$(( ${#} - 1 ))}"
+    for word in "${@}"; do
+        if [ "${expect_repo}" = 1 ]; then
+            repo="${word}"
+            expect_repo=0
+            continue
+        fi
+        case "${word}" in
+            -R|--repo) expect_repo=1 ;;
+            full|base|uncommitted|commit) mode="${word}" ;;
+            -*) ;;
+            *) [ -n "${mode}" ] || repo="${word}" ;;
+        esac
+    done
+    # Completion must never clone a repository, switch branches or open a picker.
+    if [ "${expect_repo}" = 1 ] || { [ -z "${repo}" ] && [ -z "${mode}" ]; }; then
+        git-find-repo --list 2>/dev/null | cut -f1 | grep -E '^[[:alnum:]_./#-]+$'
+        [ "${expect_repo}" = 0 ] || return
+    elif [ -n "${repo}" ] && [[ "${prev}" = base || "${prev}" = commit ]]; then
+        path="${repo}"
+        if [ ! -d "${path}" ]; then
+            path="$(git-find-repo --list 2>/dev/null | awk -F '\t' -v name="${repo}" '$1 == name {print $2; exit}')"
+        fi
+        [ -n "${path}" ] || return
+        cd -- "${path}" || return
+    fi
 
     case "${prev}" in
         base)
@@ -99,13 +135,8 @@ completion() {
     esac
 
     echo "--deep -p --print -h --help --bash-completion"
-    [ "${#}" -gt 0 ] && set -- "${@:1:$(( ${#} - 1 ))}"
-    for word in "${@}"; do
-        case "${word}" in
-            full|base|uncommitted|commit) return ;;
-        esac
-    done
-    echo "full base uncommitted commit"
+    [ -n "${repo}" ] || echo "-R --repo"
+    [ -n "${mode}" ] || echo "full base uncommitted commit"
 }
 
 interrupt_review() {
@@ -291,6 +322,160 @@ remote_path() {
     sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#^[^:/]*(:[0-9]+/|[:/])##; s#\.git/?$##; s#/$##' <<< "${1}"
 }
 
+# A request may come from a fork, target a release branch, or have a dirty
+# checkout. Never use the local branch name to infer either end of its diff.
+request_checkout() {
+    local head base state head_ref base_ref
+    if [ "${pr_provider}" = github ]; then
+        head_ref="refs/pull/${pr_number}/head"
+    else
+        head_ref="refs/merge-requests/${pr_number}/head"
+    fi
+    read -r head base state base_ref < <(pull_request_refs) ||
+        fail "Could not determine the diff of ${pr_url}"
+    if ! git cat-file -e "${head}^{commit}" 2>/dev/null || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+        git check-ref-format "refs/heads/${base_ref}" || fail "Invalid target branch"
+        git fetch -q --no-tags origin "${head_ref}" "refs/heads/${base_ref}" || fail "Could not fetch ${pr_url}"
+    fi
+    git checkout -q --detach "${head}" || fail "Could not check out ${pr_url}"
+    git merge-base "${base}" HEAD >/dev/null || fail "Could not find the base of ${pr_url}"
+    linked_mode=base
+    linked_target="${base}"
+    [[ "${state}" = OPEN || "${state}" = opened ]] || pr_url=""
+}
+
+commit_checkout() {
+    local id="${1,,}" sha info
+    [[ "${id}" =~ ^[0-9a-f]{7,64}$ ]] || fail "Invalid commit URL"
+    if [[ "${#id}" = 40 || "${#id}" = 64 ]]; then
+        sha="${id}"
+    else
+        # A fetch needs the full object ID. Avoid treating a hex branch name
+        # as a commit when looking up an abbreviation in the local objects.
+        sha="$(git rev-parse --disambiguate="${id}")"
+        if [[ -z "${sha}" || "${sha}" = *$'\n'* ]]; then
+            if [[ "${repository}" = */-/commit/* ]]; then
+                info="$(glab api --hostname "${pr_host}" "projects/${pr_path//\//%2F}/repository/commits/${id}")" ||
+                    fail "Could not resolve commit ${id}"
+                sha="$(jq -r '.id' <<< "${info}")"
+            else
+                info="$(gh api --hostname "${pr_host}" "repos/${pr_path}/commits/${id}")" ||
+                    fail "Could not resolve commit ${id}"
+                sha="$(jq -r '.sha' <<< "${info}")"
+            fi
+        fi
+    fi
+    [[ "${sha}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && "${sha}" = "${id}"* ]] || fail "Invalid commit ID for ${id}"
+    git cat-file -e "${sha}^{commit}" 2>/dev/null ||
+        git fetch -q --no-tags origin "${sha}" || fail "Could not fetch commit ${sha}"
+    git checkout -q --detach "${sha}" || fail "Could not check out commit ${sha}"
+    linked_mode=commit
+    linked_target="${sha}"
+}
+
+# Reuse the local object store and the configured transport (often SSH).
+# All fetches and checkouts for a linked revision stay in the temporary repo.
+link_checkout() {
+    local root="${1}" branch="${2}" remote url dir="" source="${1}.git"
+    local checkout="${work_dir}/checkout"
+    local -a reference=()
+    dir="$(git-find-repo --no-checkout --no-history --no-git-clone "${root}" 2>/dev/null)" || dir=""
+    [ -n "${dir}" ] || dir="$(git rev-parse --show-toplevel 2>/dev/null)"
+    while IFS= read -r remote; do
+        url="$(git -C "${dir}" remote get-url "${remote}")" || continue
+        if [ "$(remote_host "${url}")" = "${pr_host}" ] && [ "$(remote_path "${url}")" = "${pr_path}" ]; then
+            source="${url}"
+            reference=(--reference-if-able "${dir}")
+            break
+        fi
+    done < <(git -C "${dir}" remote 2>/dev/null)
+    if [ -n "${branch}" ]; then
+        # A normal clone also provides the actual default branch for auto mode.
+        git clone -q -o origin "${reference[@]}" -- "${source}" "${checkout}" || fail "Could not clone ${root}"
+        # A tree link can name a directory below a branch that itself contains
+        # slashes. Try the full path first, then drop one component at a time.
+        until git -C "${checkout}" show-ref --verify --quiet "refs/remotes/origin/${branch}"; do
+            [[ "${branch}" = */* ]] || fail "No branch matches ${2}"
+            branch="${branch%/*}"
+        done
+        git check-ref-format --branch "${branch}" >/dev/null || fail "Invalid branch URL"
+        git -C "${checkout}" switch -q -- "${branch}" || fail "Could not check out branch ${branch}"
+    elif [ "${#reference[@]}" -gt 0 ]; then
+        git clone -q -o origin --shared --no-checkout -- "${dir}" "${checkout}" || fail "Could not prepare checkout"
+        git -C "${checkout}" remote set-url origin "${source}" || fail "Could not set origin"
+    else
+        git init -q "${checkout}" || fail "Could not prepare checkout"
+        git -C "${checkout}" remote add origin "${source}" || fail "Could not set origin"
+    fi
+    cd -- "${checkout}" || fail "Could not enter checkout"
+}
+
+select_repository() {
+    local repo="${1}" dir url root ref
+    if [[ -e "${repo}/.git" || "${repo}" = /* || "${repo}" = . || "${repo}" = .. || "${repo}" = ./* || "${repo}" = ../* ]]; then
+        cd -- "${repo}" || fail "Could not enter ${repo}"
+        return
+    fi
+
+    url="${repo%%[?#]*}"
+    url="${url%/}"
+    if [[ "${url}" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(:[0-9]+)?/ ]]; then
+        url="https://${url}"
+    fi
+    local host='https?://[A-Za-z0-9.-]+(:[0-9]+)?'
+    local project='[A-Za-z0-9_.-]+'
+    if [[ "${url}" =~ ^(${host}/${project}(/${project})+)/-/(merge_requests|commit|tree)(/|$) ]] ||
+       [[ "${url}" =~ ^(${host}/${project}/${project})/(pull|commit|tree)(/|$) ]]; then
+        root="${BASH_REMATCH[1]}"
+        ref="${url#"${root}"/}"
+        ref="${ref#-/}"
+        [[ "${ref}" = */?* && "${root}/" != */../* && "${root}/" != */./* ]] || fail "Invalid review URL"
+        repository="${url}"
+        pr_host="$(remote_host "${root}")"
+        pr_path="$(remote_path "${root}")"
+        case "${ref}" in
+            pull/*|merge_requests/*)
+                [ -z "${mode}" ] || fail "A request link already selects the review target"
+                [[ "${ref}" =~ ^(pull|merge_requests)/([1-9][0-9]*)(/|$) ]] || fail "Invalid request URL"
+                pr_number="${BASH_REMATCH[2]}"
+                if [[ "${ref}" = pull/* ]]; then
+                    pr_provider=github
+                    pr_url="${root}/pull/${pr_number}"
+                    pr_repo="${pr_host}/${pr_path}"
+                    pr_ref="PR #${pr_number}"
+                else
+                    pr_provider=gitlab
+                    pr_url="${root}/-/merge_requests/${pr_number}"
+                    pr_repo="${root}"
+                    pr_ref="MR !${pr_number}"
+                fi
+                link_checkout "${root}"
+                request_checkout
+                ;;
+            commit/*)
+                [ -z "${mode}" ] || fail "A commit link already selects the review target"
+                link_checkout "${root}"
+                commit_checkout "${ref#commit/}"
+                ;;
+            tree/*)
+                ref="$(python3 -c '
+import sys
+from urllib.parse import unquote
+branch = unquote(sys.argv[1], errors="strict")
+if not branch.isprintable():
+    sys.exit(1)
+print(branch)' "${ref#tree/}")" || fail "Invalid branch URL"
+                link_checkout "${root}" "${ref}"
+                ;;
+        esac
+        return
+    fi
+    command -v git-find-repo >/dev/null || fail "git-find-repo not found (from dev-helpers). Pass a local directory instead."
+    dir="$(git-find-repo --no-history --no-checkout "${repo}")" || fail "Could not find repository: ${repo}"
+    [ -n "${dir}" ] || fail "Empty path from git-find-repo"
+    cd -- "${dir}" || fail "Could not enter repository: ${repo}"
+}
+
 # Looks up the open PR/MR whose source is the current branch, pushed to the
 # repository of its upstream remote (else origin), and sets ${pr_provider},
 # ${pr_host}, ${pr_path}, ${pr_number}, ${pr_url}, ${pr_repo} and ${pr_ref};
@@ -298,6 +483,8 @@ remote_path() {
 find_pull_request() {
     local branch remote url host path json upstream default
 
+    # A linked request remains the only candidate, even on a detached HEAD.
+    [ "${linked_mode}" != base ] || return 0
     pr_provider="" pr_host="" pr_path="" pr_number="" pr_url="" pr_repo="" pr_ref="" pr_approved=0
     branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || return 0
     remote="$(git config --get "branch.${branch}.remote")"
@@ -356,21 +543,26 @@ find_pull_request() {
     fi
 }
 
-# The current head commit of the PR/MR and, on GitHub, the tip of its base
-# branch, on GitLab the merge base, separated by a space.
+# Head, base (target tip on GitHub, merge base on GitLab), state and target
+# branch. Read the same refs for the initial review and for approval checks.
 pull_request_refs() {
+    local info
     if [ "${pr_provider}" = github ]; then
-        gh pr view "${pr_url}" --json headRefOid,baseRefOid \
-            --jq '"\(.headRefOid) \(.baseRefOid)"' 2>/dev/null
+        info="$(gh pr view "${pr_url}" --json headRefOid,baseRefOid,state,baseRefName)" || return 1
     else
-        glab mr view "${pr_number}" --repo "${pr_repo}" --output json 2>/dev/null |
-            jq -r '"\(.sha // "") \(.diff_refs.base_sha // "")"'
+        info="$(glab mr view "${pr_number}" --repo "${pr_repo}" --output json)" || return 1
     fi
+    jq -er '
+        def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");
+        if .headRefOid then [.headRefOid,.baseRefOid,.state,.baseRefName]
+        else select(.sha == .diff_refs.head_sha) | [.sha,.diff_refs.base_sha,.state,.target_branch] end
+        | select((.[0] | oid) and (.[1] | oid)) | @tsv
+    ' <<< "${info}"
 }
 
 pull_request_head() {
-    local refs
-    refs="$(pull_request_refs)" && printf '%s\n' "${refs%% *}"
+    local head
+    read -r head _ < <(pull_request_refs) && printf '%s\n' "${head}"
 }
 
 # Whether the last review covered exactly the PR/MR diff: the PR/MR head is the
@@ -424,14 +616,12 @@ approve_github() {
 
 # Reads the PR/MR refs and checks that the last review covered its diff.
 check_coverage() {
-    local refs head
-    refs="$(pull_request_refs)"
-    head="${refs%% *}"
-    if [ -z "${head}" ] || [ "${head}" = "${refs}" ]; then
+    local head base
+    if ! read -r head base _ < <(pull_request_refs); then
         error "Could not read the head commit of ${pr_ref}"
         return 1
     fi
-    review_covers "${head}" "${refs#* }"
+    review_covers "${head}" "${base}"
 }
 
 # Approves only the reviewed commit, and only after a review that covered the
@@ -524,7 +714,7 @@ Omit findings without a complete applicable fix and explain why in notes.
 When revising, preserve unrequested parts of the current draft that still apply.
 Keep suggestion code in replacement only. Return only the schema-defined JSON.
 EOF
-    printf '\nThe open PR/MR found for the current branch: %s\n' "${pr_url}"
+    printf '\nThe selected open PR/MR is %s\n' "${pr_url}"
     printf '\n\nRequired JSON schema:\n'
     cat "${work_dir}/comment-schema.json"
     if [ -n "${1}" ]; then
@@ -789,6 +979,12 @@ detect_mode() {
     local branch
     local default
 
+    if [ -n "${linked_mode}" ]; then
+        mode="${linked_mode}"
+        target="${linked_target}"
+        selection="${repository}"
+        return
+    fi
     if [ -n "$(git status --porcelain --untracked-files=normal 2>/dev/null)" ]; then
         mode=uncommitted
         selection="auto-detected, working tree has uncommitted changes"
@@ -842,6 +1038,9 @@ resolve_review() {
 
 mode=""
 target=""
+repository=""
+linked_mode=""
+linked_target=""
 print=0
 standard_profile="${CODE_REVIEW_PROFILE:-${CODEX_REVIEW_PROFILE:-}}"
 initial_deep=off
@@ -860,6 +1059,12 @@ while [ "${#}" -gt 0 ]; do
         -h|--help) usage ;;
         --deep) initial_deep=on ;;
         -p|--print) print=1 ;;
+        -R|--repo)
+            [ -z "${repository}" ] || fail "Choose one repository"
+            shift
+            [[ -n "${1}" && "${1}" != -* ]] || fail "Missing repository for --repo"
+            repository="${1}"
+            ;;
         full|base|uncommitted|commit)
             [ -z "${mode}" ] || fail "Choose one review target"
             mode="${1}"
@@ -869,9 +1074,13 @@ while [ "${#}" -gt 0 ]; do
             usage
             ;;
         *)
-            [ "${mode}" = base ] || [ "${mode}" = commit ] || fail "Unexpected argument: ${1}"
-            [ -z "${target}" ] || fail "Too many arguments"
-            target="${1}"
+            if [ "${mode}" = base ] || [ "${mode}" = commit ]; then
+                [ -z "${target}" ] || fail "Too many arguments"
+                target="${1}"
+            else
+                [ -z "${repository}" ] && [ -n "${1}" ] || fail "Unexpected argument: ${1}"
+                repository="${1}"
+            fi
             ;;
     esac
     shift
@@ -882,7 +1091,6 @@ helpers="$(dirname "$(readlink -f "$0")")/lib/cli-helpers"
 [ -x "${helpers}/review-agents" ] || fail "review-agents not installed"
 command -v python3 >/dev/null 2>&1 || fail "python3 not found"
 command -v jq >/dev/null 2>&1 || fail "jq not found"
-git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "Not in a Git repository"
 
 # Without a terminal on both ends, there is nobody to answer the menu.
 if [ "${print}" -eq 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
@@ -895,15 +1103,8 @@ if [ "${print}" -eq 0 ]; then
     command -v clip >/dev/null 2>&1 || fail "clip not found"
 fi
 
-if [ -n "${mode}" ]; then
-    selection="--${mode}${target:+ ${target}}"
-else
-    detect_mode || exit 1
-fi
-
-resolve_review || exit 1
-
 work_dir="$(mktemp -d)" || fail "Could not create temporary directory"
+[[ "${work_dir}" = /* ]] || work_dir="${PWD}/${work_dir}"
 cleanup() {
     if [ -n "${REVIEW_SESSION_PID:-}" ]; then
         local pid="${REVIEW_SESSION_PID}" input="${REVIEW_SESSION[1]}"
@@ -924,6 +1125,20 @@ pr_url=""
 pr_repo=""
 pr_ref=""
 pr_approved=0
+
+if [ -n "${repository}" ]; then
+    # A caller such as a Git hook can pin Git to a different work tree even after cd.
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    select_repository "${repository}" >&2
+fi
+[ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"
+
+if [ -n "${mode}" ]; then
+    selection="--${mode}${target:+ ${target}}"
+else
+    detect_mode || exit 1
+fi
+resolve_review || exit 1
 
 run_review review "${initial_deep}" "${review_args[@]}"
 status=$?

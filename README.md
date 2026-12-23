@@ -943,13 +943,19 @@ Requires Python 3.11 or newer, `jq` and authenticated CLIs for the enabled revie
 
 The primary reviewer loads `<profile>.config.toml` from its home directory for each temporary thread. Setup uses the selected profiles for TUI presets 1 and 2. `CODE_REVIEW_PROFILE` overrides the standard profile for the review and follow-ups. Setting it to `review-deep` enables deep mode for all reviewers. The `--deep` flag takes precedence over a custom profile.
 
+Run `code-review` in a checkout, or pass a repository before the review target. Local directories work directly. Names, qualified names such as `repo#team` and repository URLs use [git-find-repo](https://github.com/dgrieser/dev-helpers#git-find-repo) when installed. Its normal lookup can offer to clone a missing repository. Use `--repo` for names that match a review target.
+
+Paste a GitHub pull request or GitLab merge request URL to review that request, including requests from forks. Links to tabs or comments select the whole request. The command reads the head and base from `gh` or `glab` and reviews their diff in a temporary checkout. It reuses objects and the remote URL from a matching local repository when possible and otherwise fetches over HTTP(S).
+
+Branch (`tree`) and commit links also use temporary checkouts. A directory link selects the whole branch using the longest matching branch name. An abbreviated commit ID unavailable locally is resolved through `gh` or `glab`. Local edits and branches stay untouched. **Check again** on a request or commit link keeps the selected revision. Run the command again to pick up remote changes.
+
 Without a target, the review is chosen from the state of the repository:
 
 1. Uncommitted changes (staged, unstaged, or untracked): review those changes.
 2. On the default branch, as detected by `git-default` from dev-helpers: review the whole repository.
 3. On any other branch: review the changes against the default branch.
 
-Reviewer progress, commands and timings go to stderr in muted light grey on terminals. Redirected progress stays plain. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed. Afterwards, a menu offers the entries below. The PR/MR entries appear only when `gh` (GitHub) or `glab` (GitLab) finds an open pull or merge request for the current branch, looked up after each review on the branch's upstream remote (else `origin`).
+Reviewer progress, commands and timings go to stderr in muted light grey on terminals. Redirected progress stays plain. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed. Afterwards, a menu offers the entries below. The PR/MR entries apply to the linked open request. Without a request link, `gh` or `glab` looks for an open request on the current branch's upstream remote (else `origin`) after each review.
 
 - **Copy response** copies the latest answer to the clipboard with `clip` and returns to the menu.
 - **Draft PR #N comments** / **Draft MR !N comments** asks only the primary reviewer to draft and revise comments on confirmed findings. The reviewer checks suggested fixes against the current remote diff and skips similar or resolved issues in existing discussions. The preview shows the target, head, new-side ranges and short German prose. **Show suggestions** reveals replacement code. Select a subset, edit prose or request revisions, then check the new preview. Choose **Post as is** to publish the previewed suggestions.
@@ -965,10 +971,12 @@ The startup line begins with `Deep reviewing` when deep mode is on. Press Tab on
 
 Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a second opinion or verification fails, the command warns on stderr and keeps the primary reviewer's report. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If the initial primary review fails, the command exits with status 1.
 
-**Usage:** `code-review [--deep] [--print] [full | base [BRANCH] | uncommitted | commit [SHA]]`
+**Usage:** `code-review [--deep] [--print] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]` or `code-review [--deep] [--print] URL`
 
 | Argument / Flag | Description |
 |---|---|
+| `REPO`, `-R, --repo REPO` | Select a local directory, repository name or repository URL. |
+| `URL` | Review a GitHub PR, GitLab MR, branch or commit link. Request and commit links select their own target. |
 | `full` | Review the whole repository. |
 | `base [BRANCH]` | Review changes against a base branch, local or remote. Without `BRANCH`, or with `default`, the default branch as detected by `git-default`. |
 | `uncommitted` | Review staged, unstaged, and untracked changes. |
@@ -976,11 +984,15 @@ Otherwise, for example in a pipe, or with `--print`, only the response goes to s
 | `--deep` | Select the deep reviewers in the table above. |
 | `-p, --print` | Print only the response, even in a terminal. |
 | `-h, --help` | Show the help message and exit. |
-| `--bash-completion` | Output shell-completion candidates (flags and review targets, `default` and branches after `base`, `HEAD`, local branches and tags after `commit`). |
+| `--bash-completion` | Output flags, local repository names, review targets and refs from the selected checkout. |
 
 **Examples:**
 ```bash
 code-review                  # Review what the repository state suggests
+code-review cli-helpers      # Resolve the name with git-find-repo
+code-review ../project base main
+code-review --deep 'https://github.com/owner/project/pull/42'
+code-review --print 'https://gitlab.example/team/project/-/merge_requests/17/diffs'
 code-review base             # Review changes against the default branch
 code-review base main        # Review changes against main
 code-review commit           # Review the HEAD commit

@@ -27,6 +27,7 @@ log = Path(os.environ["LOG"])
 failures = os.environ.get("FAIL", "").split(",")
 
 def record(name, prompt, args):
+    (log / (name + ".cwd")).write_text(str(Path.cwd()))
     (log / (name + ".prompt")).write_text(prompt)
     (log / (name + ".args")).write_text(json.dumps(args))
     with (log / "calls").open("a") as out:
@@ -176,6 +177,191 @@ def optional_opencode(repo, monkeypatch):
 
 def run(*args, name="code-review"):
     return subprocess.run([ROOT / name, "--print", *args], text=True, capture_output=True, timeout=12)
+
+
+def stub(repo, name, body):
+    command = repo / "bin" / name
+    command.write_text("#!/bin/bash\n" + body + "\n")
+    command.chmod(0o755)
+
+
+@pytest.fixture
+def elsewhere(repo, monkeypatch):
+    stub(repo, "git-find-repo", """
+if [[ "$1" == --list ]]; then
+    printf 'project#team\\t%s\\n' "$LOG"
+    exit
+fi
+echo "$@" >> "$LOG/lookup"
+[[ "${!#}" != missing ]] || exit 1
+echo "$LOG"
+""")
+    monkeypatch.chdir(repo.parent)
+    return repo
+
+
+def test_repository_name_and_directory(elsewhere, monkeypatch):
+    repo = elsewhere
+    result = run("project#team", "--deep", "base", "main")
+    assert result.returncode == 0, result.stderr
+    assert (repo / "lookup").read_text().split()[-1] == "project#team"
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "baseBranch", "branch": "main"}
+    assert json.loads((repo / "codex.args").read_text())[0] == "review-deep"
+    assert (repo / "claude.cwd").read_text() == str(repo)
+    result = run("commit", "--repo", "full", "HEAD")
+    assert result.returncode == 0, result.stderr
+    assert (repo / "lookup").read_text().split()[-1] == "full"
+    monkeypatch.setenv("PATH", str(repo / "bin") + ":/usr/bin:/bin")
+    (repo / "bin/git-find-repo").unlink()
+    result = run(str(repo))
+    assert result.returncode == 0, result.stderr
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "uncommittedChanges"}
+    result = run("project")
+    assert result.returncode == 1 and "git-find-repo" in result.stderr
+
+
+def test_repository_completion_and_failed_lookup(elsewhere, monkeypatch):
+    repo = elsewhere
+
+    def complete(prev, *args):
+        return subprocess.check_output([ROOT / "code-review", "--bash-completion", prev, *args, ""],
+                                       text=True).split()
+
+    assert "project#team" in complete("code-review")
+    assert "main" in complete("base", "project#team", "base")
+    assert not (repo / "lookup").exists()
+    monkeypatch.chdir(repo)
+    for args in [("missing",), ("project", "other"), ("--repo",), ("--repo", "project", "--repo", "other")]:
+        result = run(*args)
+        assert result.returncode == 1 and not result.stdout
+    assert not (repo / "calls").exists()
+
+
+@pytest.fixture
+def linked_repo(elsewhere):
+    repo = elsewhere
+    # Keep the caller on a dirty main. Only the linked head contains linked.txt.
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+    base = git("rev-parse", "HEAD")
+    (repo / "linked.txt").write_text("only on the request\n")
+    git("add", "linked.txt")
+    head = git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+               "commit-tree", git("write-tree"), "-p", base, "-m", "request")
+    git("restore", "--staged", "linked.txt")
+    (repo / "linked.txt").write_text("unrelated local change\n")
+    return repo, base, head
+
+
+@pytest.mark.parametrize("github", [True, False])
+def test_linked_request_reviews_remote_diff(linked_repo, github):
+    repo, base, head = linked_repo
+    if github:
+        root = "github.example/team/repo"
+        url = f"https://{root}/pull/23"
+        metadata = dict(headRefOid=head, baseRefOid=base, baseRefName="release", state="OPEN")
+        command = "gh"
+    else:
+        root = "gitlab.example/team/sub/repo"
+        url = f"https://{root}/-/merge_requests/23"
+        metadata = dict(sha=head, diff_refs=dict(head_sha=head, base_sha=base),
+                        target_branch="release", state="opened")
+        command = "glab"
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", "git@" + root.replace("/", ":", 1) + ".git"],
+                   check=True)
+    stub(repo, command, 'echo "$@" > "$LOG/view"\necho ' + shlex.quote(json.dumps(metadata)))
+    result = run(url + "/files?view=1#note")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "Verified report\n"
+    view = (repo / "view").read_text()
+    assert (f"pr view {url} " if github else f"mr view 23 --repo https://{root} ") in view
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "baseBranch", "branch": base}
+    prompt = (repo / "claude.prompt").read_text()
+    assert "+only on the request" in prompt and "unrelated local change" not in prompt
+    assert not Path((repo / "codex.cwd").read_text()).exists()
+    assert subprocess.check_output(["git", "-C", repo, "branch", "--show-current"], text=True).strip() == "main"
+    assert (repo / "linked.txt").read_text() == "unrelated local change\n"
+
+
+def test_commit_url_and_bad_request_links(linked_repo):
+    repo, _, head = linked_repo
+    root = "https://gitlab.example/team/repo"
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", root], check=True)
+    stub(repo, "glab", "echo '{}'")  # no usable diff
+    for args in [(URL,), (URL + "oops",), (URL, "full")]:
+        result = run(*args)
+        assert result.returncode == 1 and not result.stdout
+    assert not (repo / "calls").exists()
+    result = run(f"{root}/-/commit/{head}#diff")
+    assert result.returncode == 0, result.stderr
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "commit", "sha": head}
+
+
+@pytest.fixture
+def remote_repo(linked_repo, monkeypatch):
+    repo, base, head = linked_repo
+    root = "https://gitlab.example/team/repo"
+    # Serve both the MR ref and the branch via local Git, with no network.
+    for ref, sha in [("merge-requests/1/head", head), ("heads/release", base), ("heads/topic/sub", head)]:
+        subprocess.run(["git", "-C", repo, "update-ref", f"refs/{ref}", sha], check=True)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{repo.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", root + ".git")
+    stub(repo, "git-find-repo", "exit 1")
+    return repo, base, head, root
+
+
+@pytest.mark.parametrize("gitlab", [True, False])
+def test_short_commit_link_without_local_checkout(remote_repo, gitlab):
+    repo, _, head, root = remote_repo
+    short = head[:9]
+    if gitlab:
+        stub(repo, "glab", 'echo "$@" > "$LOG/api"\necho ' + shlex.quote(json.dumps(dict(id=head))))
+        result = run(f"{root}/-/commit/{short}")
+        endpoint = f"projects/team%2Frepo/repository/commits/{short}"
+    else:
+        stub(repo, "gh", 'echo "$@" > "$LOG/api"\necho ' + shlex.quote(json.dumps(dict(sha=head))))
+        result = run(f"{root}/commit/{short}")
+        endpoint = f"repos/team/repo/commits/{short}"
+    assert result.returncode == 0, result.stderr
+    assert endpoint in (repo / "api").read_text()
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "commit", "sha": head}
+
+
+def test_link_without_local_checkout_and_interactive_recheck(remote_repo):
+    repo, base, head, _ = remote_repo
+    stub(repo, "git-default", "echo main")
+    metadata = dict(sha=head, diff_refs=dict(head_sha=head, base_sha=base), state="opened", target_branch="release")
+    stub(repo, "glab", '[[ "$1 $2" == "mr view" ]] || exit 1\necho ' + shlex.quote(json.dumps(metadata)))
+    for name in ("prompt", "prompt-no-yes", "clip"):
+        stub(repo, name, "exit 1")
+    stub(repo, "glow", 'cat "${!#}"')
+    stub(repo, "prompt-select", 'echo "$@" >> "$LOG/menus"; head -1 "$LOG/choices"; sed -i 1d "$LOG/choices"')
+    (repo / "choices").write_text("recheck\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), URL.removeprefix("https://") + "/diffs"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], text=True, capture_output=True, timeout=12)
+    assert result.returncode == 0 and "Updated report" in result.stdout, result.stdout
+    assert (repo / "menus").read_text().count("Approve MR !1") == 2
+    assert f"against {base} from merge base" in (repo / "recheck.prompt").read_text()
+
+
+@pytest.mark.parametrize("path", ["-/tree/topic/sub", "-/tree/topic%2Fsub",
+                                 "-/tree/topic/sub/src/lib", "tree/topic/sub/a%20directory"])
+def test_branch_link(remote_repo, path):
+    repo, _, _, root = remote_repo
+    stub(repo, "git-default", "echo main")
+    result = run(root + "/" + path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((repo / "codex.prompt").read_text()) == {"type": "baseBranch", "branch": "main"}
+    assert "+only on the request" in (repo / "claude.prompt").read_text()
+
+
+def test_missing_branch_link(remote_repo):
+    repo, _, _, root = remote_repo
+    result = run(root + "/tree/no/such/branch")
+    assert result.returncode == 1 and "No branch matches" in result.stderr
+    assert not (repo / "calls").exists()
 
 
 @pytest.mark.parametrize("flags,slow", [([], "claude"), (["--deep"], "codex")])
