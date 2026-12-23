@@ -16,22 +16,29 @@ Only the primary reviewer drafts and revises comments.
 Copy response copies the primary reviewer's latest answer.
 Check again reviews the auto-detected target in the current session.
 Repeat starts a fresh review with the selected target and settings.
+After a clean branch review, both offer to run git pull --ff-only first
+(default yes) if the same branch is clean and has an upstream.
+After posting, Tab on Check again offers to watch the PR/MR in Codex,
+then automatically pull and recheck in the same reviewer sessions.
 
 Without a target, the review is chosen from the repository state:
   - uncommitted changes (staged, unstaged, untracked): those changes
   - on the default branch (as detected by git-default): the whole repository
   - on any other branch: the changes against the default branch
 
-In a terminal, for an open PR/MR, Tab on Draft cycles through Post directly
-and, when eligible, Approve.
+In a terminal with an open PR/MR, choose an action while the review runs.
+Nothing is the default. Draft and Post directly require findings. Automatic
+approval requires a complete review with no findings and matching revisions.
+Afterwards Tab on Draft cycles through Post directly and Approve.
 Enter on Post directly generates and posts suggestions without a preview.
-Approval requires confirmation. After drafting, the row hides until a new
-prompt or review.
+Manual approval requires confirmation.
 Otherwise, or with --print, only the response goes to stdout.
 
 Repositories:
     REPO                Local directory or name resolved by git-find-repo
-                        (from dev-helpers). Defaults to the current directory.
+                        (from dev-helpers). Explicit repositories and URLs
+                        use isolated copies. Omit REPO to review in place,
+                        including any uncommitted changes.
     URL                 Repository, branch, commit, GitHub pull request or
                         GitLab merge request link. Request links review the
                         remote diff in a temporary checkout using gh or glab.
@@ -45,6 +52,8 @@ Targets:
 
 Options:
     -R, --repo REPO     Select a repository, even one named like a target
+    --watch             Start by watching existing PR/MR review threads,
+                        then pull and review (interactive only)
     --deep              Use the deep review models
     -p, --print         Print only the response, even in a terminal
     -h, --help          Display this help
@@ -134,7 +143,7 @@ completion() {
             ;;
     esac
 
-    echo "--deep -p --print -h --help --bash-completion"
+    echo "--deep --watch -p --print -h --help --bash-completion"
     [ -n "${repo}" ] || echo "-R --repo"
     [ -n "${mode}" ] || echo "full base uncommitted commit"
 }
@@ -146,20 +155,52 @@ interrupt_review() {
     fi
 }
 
-# Keep one private Codex thread alive between menu actions. Only requests
-# and exit statuses go through the pipes. Responses still use answer.new.
+ask_after_review() {
+    local choice="${work_dir}/after-review" status
+    prompt-select --prompt "${1}" --default nothing --no-abort-message \
+        --until-readable 3 --progress-fd 4 \
+        "comments=Draft ${pr_ref} comments if there are findings" \
+        "post-direct=Post directly to ${pr_ref} if there are findings (no preview)" \
+        "approve=Approve ${pr_ref} if there are no findings" "nothing=Nothing" \
+        </dev/tty >"${choice}" 3<"/dev/fd/${ready}" 4<&"${review_log}"
+    status=$?
+    if [ "${status}" = 130 ]; then
+        interrupt_review 130
+    elif [ "${status}" = 0 ]; then
+        after_review="$(cat "${choice}")"
+    fi
+}
+
+# Keep the private reviewer sessions alive between menu actions. Route progress
+# through the picker while it owns the terminal, then straight to stderr.
 session_request() {
-    local result
+    local result ready
     if [ -z "${REVIEW_SESSION_PID:-}" ]; then
-        [ "${1}" = review ] || { error "Review session ended. Use Repeat to start a new one."; return 1; }
+        [[ "${1}" = review || "${1}" = watch ]] ||
+            { error "Review session ended. Use Repeat to start a new one."; return 1; }
+        mkfifo "${work_dir}/progress" || return 1
+        exec {review_log}<>"${work_dir}/progress" || return 1
+        unlink "${work_dir}/progress"
         set -m
-        coproc REVIEW_SESSION { exec "${helpers}/review-agents" "${work_dir}" serve; }
+        coproc REVIEW_SESSION { exec "${helpers}/review-agents" "${work_dir}" serve 2>&"${review_log}"; }
         set +m
     fi
     worker_pid="${REVIEW_SESSION_PID}"
     jq -Rsc --args '[., $ARGS.positional]' -- "${@}" >&"${REVIEW_SESSION[1]}" || return 1
-    read -r -u "${REVIEW_SESSION[0]}" result || return 1
-    return "${result}"
+    # Bash closes its coprocess descriptors in children. The picker reopens
+    # the duplicate via /dev/fd to avoid inheriting its close-on-exec flag.
+    exec {ready}<&"${REVIEW_SESSION[0]}" || return 1
+    if [ "${1}" = watch ]; then
+        ask_after_review "After watch and review:"
+    elif [[ "${1}" != followup && -n "${pr_url}" && "${start_watch}" = 0 ]]; then
+        ask_after_review "After review:"
+    fi
+    if [ "${interrupt_status}" = 0 ]; then
+        "${helpers}/review-agents" "${work_dir}" wait <&"${ready}" 3<&"${review_log}"
+        result=$?
+    fi
+    exec {ready}<&-
+    return "${result:-130}"
 }
 
 # Each worker has its own process group so cancellation stops its reviewers.
@@ -170,6 +211,7 @@ run_worker() {
     trap 'interrupt_review 130' INT
     trap 'interrupt_review 143' TERM
     if [[ "${print}" = 0 && ( "${1}" = review || "${1}" = recheck ||
+        ( "${1}" = watch && "${start_watch}" = 1 ) ||
         ( "${1}" = followup && -n "${REVIEW_SESSION_PID:-}" ) ) ]]; then
         session_request "${@}"
         status=$?
@@ -194,7 +236,7 @@ run_worker() {
         status=130
     fi
     trap - INT TERM
-    if [ "${1}" = post ]; then return "${status}"; fi
+    if [[ "${1}" = post || "${1}" = watch ]]; then return "${status}"; fi
     case "${1}:${status}" in
         *:0|review:2|recheck:2) ;;
         *) return "${status}" ;;
@@ -209,19 +251,33 @@ clean_tree() {
     git diff --quiet HEAD -- 2>/dev/null
 }
 
+# A pull also needs a named branch, an upstream and no untracked files.
+clean_tracking_branch() {
+    local branch upstream changes
+    branch="$(git branch --show-current 2>/dev/null)" || return 1
+    [ -n "${branch}" ] || return 1
+    upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)" || return 1
+    changes="$(git status --porcelain --untracked-files=normal 2>/dev/null)" || return 1
+    [ -z "${changes}" ] || return 1
+    printf '%s from %s\n' "${branch}" "${upstream}"
+}
+
 # After a successful review, ${reviewed_head} is the HEAD commit it covered and
 # ${reviewed_base} the commit its diff starts from ("full" for the whole
 # repository); both are empty unless the review covered committed changes (base
 # or full) with no tracked changes in the working tree, before and after, as
 # only then can approval apply. A failed review clears them.
 run_review() {
-    local operation="${1}" deep="${2}" reviewing=Reviewing head="" base="" tier=review status
+    local operation="${1}" deep="${2}" reviewing=Reviewing head="" base="" tier=review status branch=""
     shift 2
     if [ "${deep}" = on ]; then
         reviewing="Deep reviewing"
         tier=review-deep
     fi
     progress "${reviewing} ${description} (${selection})"
+    if [[ "${print}" = 0 && ( "${mode}" = base || "${mode}" = full ) ]]; then
+        branch="$(clean_tracking_branch)"
+    fi
     if clean_tree; then
         case "${mode}" in
             full)
@@ -236,12 +292,24 @@ run_review() {
     fi
     reviewed_head=""
     reviewed_base=""
+    if [[ "${print}" = 0 && "${start_watch}" = 0 ]]; then
+        after_review=nothing
+        find_pull_request
+    fi
     run_worker "${operation}" "${tier}" "${standard_profile}" "${@}" </dev/null
     status=$?
     if [ "${status}" -eq 0 ] || [ "${status}" -eq 2 ]; then
         active_deep="${deep}"
+        reviewed_branch="${branch}"
+        rm -f "${work_dir}/posted.jsonl"
+        if [ "${print}" = 0 ]; then
+            outcome="$(jq -r '.outcome' "${work_dir}/context.json")"
+        fi
     fi
-    [ "${status}" -eq 0 ] || return "${status}"
+    if [ "${status}" -ne 0 ]; then
+        after_review=nothing
+        return "${status}"
+    fi
     if [ -n "${head}" ] && [ -n "${base}" ] && clean_tree &&
         [ "$(git rev-parse --verify --quiet HEAD)" = "${head}" ]; then
         reviewed_head="${head}"
@@ -290,18 +358,25 @@ ask_repeat() {
 
 ask_next() {
     local actions="comments|post-direct"
-    local -a cycles=() choices=("copy=Copy response")
-    if [ -n "${pr_url}" ] && [ "${comments_available}" -eq 1 ]; then
+    local -a cycles=() choices=()
+    [ "${copy_available}" = 0 ] || choices+=("copy=Copy response")
+    if [[ -n "${pr_url}" && "${comments_available}" = 1 && "${outcome}" = findings ]]; then
         choices+=("comments=Draft ${pr_ref} comments"
                   "post-direct=Post directly to ${pr_ref} with suggestions (no preview)")
-        if [ -n "${reviewed_head}" ] && [ "${pr_approved}" -eq 0 ]; then
+        if [ "${pr_approved}" -eq 0 ]; then
             actions+="|approve"
             choices+=("approve=Approve ${pr_ref}")
         fi
         cycles+=(--cycle "${actions}")
+    elif [[ -n "${pr_url}" && "${pr_approved}" = 0 ]]; then
+        choices+=("approve=Approve ${pr_ref}")
     fi
     if [ -n "${REVIEW_SESSION_PID:-}" ]; then
         choices+=("recheck=Check again")
+        if [ -n "${pr_url}" ] && [ -s "${work_dir}/posted.jsonl" ]; then
+            cycles+=(--cycle "recheck|watch")
+            choices+=("watch=Watch ${pr_ref}, pull and check again")
+        fi
     fi
     choices+=("review=Repeat" "followup=Prompt" "quit=Quit")
     prompt-select --prompt "Next:" --no-abort-message "${cycles[@]}" "${choices[@]}" </dev/tty
@@ -322,25 +397,29 @@ remote_path() {
     sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#^[^:/]*(:[0-9]+/|[:/])##; s#\.git/?$##; s#/$##' <<< "${1}"
 }
 
+request_head_ref() {
+    if [ "${pr_provider}" = github ]; then
+        echo "refs/pull/${pr_number}/head"
+    else
+        echo "refs/merge-requests/${pr_number}/head"
+    fi
+}
+
 # A request may come from a fork, target a release branch, or have a dirty
 # checkout. Never use the local branch name to infer either end of its diff.
 request_checkout() {
-    local head base state head_ref base_ref
-    if [ "${pr_provider}" = github ]; then
-        head_ref="refs/pull/${pr_number}/head"
-    else
-        head_ref="refs/merge-requests/${pr_number}/head"
-    fi
+    local head base state base_ref
     read -r head base state base_ref < <(pull_request_refs) ||
         fail "Could not determine the diff of ${pr_url}"
     if ! git cat-file -e "${head}^{commit}" 2>/dev/null || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
         git check-ref-format "refs/heads/${base_ref}" || fail "Invalid target branch"
-        git fetch -q --no-tags origin "${head_ref}" "refs/heads/${base_ref}" || fail "Could not fetch ${pr_url}"
+        git fetch -q --no-tags origin "$(request_head_ref)" "refs/heads/${base_ref}" || fail "Could not fetch ${pr_url}"
     fi
     git checkout -q --detach "${head}" || fail "Could not check out ${pr_url}"
     git merge-base "${base}" HEAD >/dev/null || fail "Could not find the base of ${pr_url}"
     linked_mode=base
     linked_target="${base}"
+    pr_remote_url="$(git remote get-url origin)" || fail "Missing request remote"
     [[ "${state}" = OPEN || "${state}" = opened ]] || pr_url=""
 }
 
@@ -373,8 +452,93 @@ commit_checkout() {
     linked_target="${sha}"
 }
 
-# Reuse the local object store and the configured transport (often SSH).
-# All fetches and checkouts for a linked revision stay in the temporary repo.
+# Each invocation gets its own isolate. Never reuse a previous review's files
+# or pull into the caller's checkout.
+isolate_repository() {
+    local source branch head main checkout remote merge url default candidate upstream
+    local -a fetch_options=()
+    local -a refs=('refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+                   'refs/remotes/*:refs/remotes/*' '^refs/remotes/origin/HEAD')
+    source="$(git -C "${1}" rev-parse --show-toplevel)" || fail "Not in a Git repository: ${1}"
+    head="$(git -C "${source}" rev-parse --verify HEAD)" || fail "No committed HEAD in ${source}"
+    branch="$(git -C "${source}" branch --show-current)" || fail "Could not read the current branch"
+    if [ -n "${branch}" ] && command -v git-worktree >/dev/null 2>&1; then
+        main="$(git -C "${source}" worktree list --porcelain | sed -n '1s/^worktree //p')"
+        checkout="$(WORKSPACE="${main}" WORKSPACE_WORKTREE="${work_dir}/worktrees" \
+            git-worktree add --isolate -w "${source}" -b "${branch}")" || fail "Could not isolate ${branch}"
+        checkout="$(realpath -e -- "${checkout}")" || fail "Could not locate isolated checkout"
+        [[ "${checkout}" = "${work_dir}/worktrees/"* && -d "${checkout}/.git" && ! -L "${checkout}/.git" ]] ||
+            fail "Expected a private checkout from git-worktree"
+        refs+=("^refs/heads/${branch}")
+    else
+        # Detached HEADs and installations without dev-helpers need the same
+        # isolation. Fetch locally into an empty repository with its own refs.
+        checkout="${work_dir}/checkout"
+        git init -q --template= --object-format="$(git -C "${source}" rev-parse --show-object-format)" \
+            "${checkout}" || fail "Could not prepare checkout"
+        refs+=("${head}")
+        if [ -n "${branch}" ]; then
+            remote="$(git -C "${source}" config --get "branch.${branch}.remote")"
+            merge="$(git -C "${source}" config --get "branch.${branch}.merge")"
+            url="${source}"
+            if [[ -n "${remote}" && "${remote}" != . && "${merge}" = refs/heads/* ]]; then
+                url="$(git -C "${source}" remote get-url "${remote}")" || fail "Unknown remote: ${remote}"
+                [[ "${url}" = /* || "${url}" = *:* ]] || url="${source}/${url}"
+                upstream="$(git -C "${source}" for-each-ref --format='%(upstream)' "refs/heads/${branch}")"
+            else
+                [[ "${remote}" = . && "${merge}" = refs/heads/* ]] || merge="refs/heads/${branch}"
+                upstream="${merge}"
+            fi
+            git -C "${checkout}" remote add -t "${merge#refs/heads/}" origin "${url}" || fail "Could not set origin"
+            git -C "${checkout}" config "branch.${branch}.remote" origin || fail "Could not set upstream"
+            git -C "${checkout}" config "branch.${branch}.merge" "${merge}" || fail "Could not set upstream branch"
+        fi
+        # HEAD is unborn in this private repo. Fill its index and files below.
+        fetch_options+=(--update-head-ok)
+    fi
+    cd -- "${checkout}" || fail "Could not enter checkout"
+    # A branch without a remote upstream pulls from the original local
+    # repository. Keep its hosting remote separate for PR/MR discovery.
+    if [ "$(git remote get-url origin 2>/dev/null)" = "${main:-${source}}" ] &&
+        url="$(git -C "${source}" remote get-url origin 2>/dev/null)"; then
+        git remote rename origin review-local || fail "Could not separate the local upstream"
+        git remote set-url --push review-local file:///dev/null || fail "Could not disable local pushes"
+        git remote add origin "${url}" || fail "Could not preserve origin"
+        local_upstream=review-local
+    fi
+    # git-worktree seeds only the selected branch and its upstream. Preserve
+    # the source's other review bases, tags and remote-tracking refs too.
+    git fetch -q --no-write-fetch-head --update-shallow --no-tags --no-recurse-submodules \
+        "${fetch_options[@]}" "${source}" "${refs[@]}" || fail "Could not copy review refs"
+    if [ -z "${branch}" ]; then
+        git checkout -q --detach "${head}" || fail "Could not check out ${head}"
+    elif [ "${checkout}" = "${work_dir}/checkout" ]; then
+        git checkout -q -B "${branch}" "${head}" || fail "Could not check out ${branch}"
+        if [ -n "${upstream}" ] && git show-ref --verify --quiet "${upstream}"; then
+            git update-ref "refs/remotes/${local_upstream:-origin}/${merge#refs/heads/}" "${upstream}" ||
+                fail "Could not copy upstream"
+        fi
+    fi
+    [ "$(git rev-parse HEAD)" = "${head}" ] || fail "Branch moved during isolation. Please retry."
+    # When origin points back to the local repository its HEAD can be a
+    # feature branch. Retain the source's default for auto and base reviews.
+    default="$(git -C "${source}" symbolic-ref -q refs/remotes/origin/HEAD)"
+    if [ -n "${default}" ]; then
+        git symbolic-ref refs/remotes/origin/HEAD "${default}" || fail "Could not copy the default branch"
+        isolated_default="${default#refs/remotes/origin/}"
+    elif [ "$(git remote get-url origin 2>/dev/null)" = "${main:-${source}}" ] || ! command -v git-default >/dev/null; then
+        for candidate in main master; do
+            if git show-ref --verify --quiet "refs/heads/${candidate}" ||
+                git show-ref --verify --quiet "refs/remotes/origin/${candidate}"; then
+                isolated_default="${candidate}"
+                break
+            fi
+        done
+    fi
+}
+
+# Reuse the configured transport (often SSH), but keep even the Git objects
+# of a linked revision independent of the original checkout.
 link_checkout() {
     local root="${1}" branch="${2}" remote url dir="" source="${1}.git"
     local checkout="${work_dir}/checkout"
@@ -385,7 +549,7 @@ link_checkout() {
         url="$(git -C "${dir}" remote get-url "${remote}")" || continue
         if [ "$(remote_host "${url}")" = "${pr_host}" ] && [ "$(remote_path "${url}")" = "${pr_path}" ]; then
             source="${url}"
-            reference=(--reference-if-able "${dir}")
+            reference=(--reference-if-able "${dir}" --dissociate)
             break
         fi
     done < <(git -C "${dir}" remote 2>/dev/null)
@@ -401,7 +565,8 @@ link_checkout() {
         git check-ref-format --branch "${branch}" >/dev/null || fail "Invalid branch URL"
         git -C "${checkout}" switch -q -- "${branch}" || fail "Could not check out branch ${branch}"
     elif [ "${#reference[@]}" -gt 0 ]; then
-        git clone -q -o origin --shared --no-checkout -- "${dir}" "${checkout}" || fail "Could not prepare checkout"
+        git clone -q -o origin --no-hardlinks --dissociate --no-checkout -- "${dir}" "${checkout}" ||
+            fail "Could not prepare checkout"
         git -C "${checkout}" remote set-url origin "${source}" || fail "Could not set origin"
     else
         git init -q "${checkout}" || fail "Could not prepare checkout"
@@ -413,7 +578,7 @@ link_checkout() {
 select_repository() {
     local repo="${1}" dir url root ref
     if [[ -e "${repo}/.git" || "${repo}" = /* || "${repo}" = . || "${repo}" = .. || "${repo}" = ./* || "${repo}" = ../* ]]; then
-        cd -- "${repo}" || fail "Could not enter ${repo}"
+        isolate_repository "${repo}"
         return
     fi
 
@@ -473,7 +638,7 @@ print(branch)' "${ref#tree/}")" || fail "Invalid branch URL"
     command -v git-find-repo >/dev/null || fail "git-find-repo not found (from dev-helpers). Pass a local directory instead."
     dir="$(git-find-repo --no-history --no-checkout "${repo}")" || fail "Could not find repository: ${repo}"
     [ -n "${dir}" ] || fail "Empty path from git-find-repo"
-    cd -- "${dir}" || fail "Could not enter repository: ${repo}"
+    isolate_repository "${dir}"
 }
 
 # Looks up the open PR/MR whose source is the current branch, pushed to the
@@ -487,19 +652,22 @@ find_pull_request() {
     [ "${linked_mode}" != base ] || return 0
     pr_provider="" pr_host="" pr_path="" pr_number="" pr_url="" pr_repo="" pr_ref="" pr_approved=0
     branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || return 0
+    pr_branch="${branch}"
     remote="$(git config --get "branch.${branch}.remote")"
-    if [ -z "${remote}" ] || [ "${remote}" = . ]; then
+    if [[ -z "${remote}" || "${remote}" = . || "${remote}" = "${local_upstream}" ]]; then
         remote=origin
     fi
     # The upstream branch names the PR/MR source, unless it is the default
     # branch, which a feature branch may track as its base.
     upstream="$(git config --get "branch.${branch}.merge")"
     upstream="${upstream#refs/heads/}"
-    default="$(git-default 2>/dev/null)"
+    default="$(default_branch 2>/dev/null)"
     if [ -n "${upstream}" ] && [ "${upstream}" != "${default}" ]; then
         branch="${upstream}"
     fi
     url="$(git remote get-url "${remote}" 2>/dev/null)" || return 0
+    pr_remote="${remote}"
+    pr_remote_url="${url}"
     host="$(remote_host "${url}")"
     path="$(remote_path "${url}")"
     [ -n "${host}" ] && [ -n "${path}" ] || return 0
@@ -616,9 +784,10 @@ approve_github() {
 
 # Reads the PR/MR refs and checks that the last review covered its diff.
 check_coverage() {
-    local head base
-    if ! read -r head base _ < <(pull_request_refs); then
-        error "Could not read the head commit of ${pr_ref}"
+    local head base state _
+    if ! read -r head base state _ < <(pull_request_refs) ||
+        [[ "${state}" != OPEN && "${state}" != opened ]]; then
+        error "Could not verify an open ${pr_ref}"
         return 1
     fi
     review_covers "${head}" "${base}"
@@ -630,9 +799,12 @@ check_coverage() {
 approve_pull_request() {
     local head="${reviewed_head}" out
 
+    [ -n "${head}" ] || { error "Approval requires a successful clean base or full review."; return 1; }
     check_coverage || return 1
-    prompt-no-yes "Approve ${pr_ref} at ${head:0:12} (${pr_url})?" </dev/tty || return 0
-    check_coverage || return 1
+    if [ "${1}" != automatic ]; then
+        prompt-no-yes "Approve ${pr_ref} at ${head:0:12} (${pr_url})?" </dev/tty || return 0
+        check_coverage || return 1
+    fi
     if [ "${pr_provider}" = github ]; then
         approve_github "${head}" || { error "Could not approve ${pr_ref}"; return 1; }
     elif ! out="$(glab mr approve "${pr_number}" --repo "${pr_repo}" --sha "${head}" 2>&1)"; then
@@ -868,6 +1040,66 @@ draft_comments() {
     done
 }
 
+offer_pull() {
+    [ -n "${reviewed_branch}" ] && [ "$(clean_tracking_branch)" = "${reviewed_branch}" ] || return 0
+    command -v prompt-yes-no >/dev/null 2>&1 || { error "prompt-yes-no not found. Skipping pull."; return 0; }
+    prompt-yes-no "Run git pull --ff-only on ${reviewed_branch} first?" </dev/tty
+    case $? in
+        0) ;;
+        1) return 0 ;;
+        *) return 1 ;;
+    esac
+    # The prompt can be left open while work continues in another terminal.
+    if [ "$(clean_tracking_branch)" != "${reviewed_branch}" ]; then
+        error "Checkout changed while waiting for confirmation. Skipping pull and review."
+        return 1
+    fi
+    git pull --ff-only >&2 || { error "Pull failed. Review skipped."; return 1; }
+}
+
+watch_checkout() {
+    local changes branch url
+    changes="$(git status --porcelain --untracked-files=normal)" || return 1
+    branch="$(git branch --show-current)" || return 1
+    url="$(git remote get-url "${pr_remote}")" || return 1
+    [[ -z "${changes}" && "${branch}" = "${pr_branch}" && "${url}" = "${pr_remote_url}" ]]
+}
+
+watch_and_pull() {
+    local before head base state base_ref tier=review
+    before="$(git rev-parse --verify HEAD)" || return 1
+    watch_checkout || { error "Watch requires the original clean checkout and remote."; return 1; }
+    progress "Watching ${pr_ref} in Codex every 5 minutes. Ctrl-C cancels."
+    [ "${initial_deep}" = off ] || tier=review-deep
+    run_worker watch "${pr_provider}" "${pr_url}" "${tier}" "${standard_profile}" </dev/null || return 1
+    if ! read -r head base state base_ref < <(pull_request_refs) ||
+        [[ "${state}" != OPEN && "${state}" != opened ]]; then
+        error "Could not verify an open ${pr_ref}. Skipping pull and review."
+        return 1
+    fi
+    if ! watch_checkout || [ "$(git rev-parse --verify HEAD)" != "${before}" ]; then
+        error "Checkout changed during watch. Skipping pull and review."
+        return 1
+    fi
+    # Pull the request itself, including on a detached link or a branch
+    # tracking the default branch instead of the PR/MR source.
+    git pull --ff-only --no-tags "${pr_remote}" "$(request_head_ref)" >&2 ||
+        { error "Pull failed. Review skipped."; return 1; }
+    if [ "$(git rev-parse --verify HEAD)" != "${head}" ] || ! watch_checkout; then
+        error "Checkout does not match ${pr_ref} after pull. Review skipped."
+        return 1
+    fi
+    if [ "${linked_mode}" = base ]; then
+        if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            git check-ref-format "refs/heads/${base_ref}" &&
+                git fetch -q --no-tags origin "refs/heads/${base_ref}" || return 1
+        fi
+        git merge-base "${base}" HEAD >/dev/null || return 1
+        linked_target="${base}"
+        detect_mode && resolve_review || return 1
+    fi
+}
+
 review_again() {
     local operation="${1}"
     local initial_mode="${mode}" initial_description="${description}"
@@ -889,6 +1121,7 @@ review_again() {
                  "base=Review changes against a branch" \
                  "uncommitted=Review uncommitted changes" \
                  "commit=Review a commit"; do
+        [[ -n "${repository}" && "${entry}" = uncommitted=* ]] && continue
         if [ "${entry%%=*}" != "${mode}" ] && [ "${entry%%=*}" != "${initial_mode}" ]; then
             entries+=("${entry}")
         fi
@@ -925,10 +1158,27 @@ review_again() {
     run_review review "${deep}" "${review_args[@]}"
 }
 
+review_finished() {
+    show_answer
+    comments_available=1
+    copy_available=1
+    case "${after_review}:${outcome}" in
+        comments:findings|post-direct:findings)
+            draft_comments "${after_review}"
+            copy_available=0
+            ;;
+        approve:clean)
+            approve_pull_request automatic
+            copy_available=0
+            ;;
+    esac
+}
+
 interactive_loop() {
-    local action comments_available=1
+    local action comments_available copy_available
     local text
 
+    review_finished
     while true; do
         echo 1>&2
         action="$(ask_next)" || return 0
@@ -941,21 +1191,34 @@ interactive_loop() {
                 [ -n "${text//[[:space:]]/}" ] || continue
                 run_followup "${text}"
                 case $? in
-                    0) comments_available=1; show_answer ;;
+                    0)
+                        outcome="$(jq -r '.outcome' "${work_dir}/context.json")"
+                        comments_available=1
+                        copy_available=1
+                        show_answer
+                        ;;
                     130) ;;
                     *) error "Follow-up failed" ;;
                 esac
                 ;;
             comments|post-direct)
                 draft_comments "${action}"
+                copy_available=0
                 ;;
             approve)
                 approve_pull_request
+                copy_available=0
                 ;;
-            review|recheck)
+            review|recheck|watch)
+                if [ "${action}" = watch ]; then
+                    watch_and_pull || continue
+                    action=recheck
+                else
+                    offer_pull || continue
+                fi
                 review_again "${action}"
                 case $? in
-                    0|2) comments_available=1; show_answer; find_pull_request ;;
+                    0|2) review_finished ;;
                     130) ;;
                     *) error "Review failed" ;;
                 esac
@@ -969,6 +1232,10 @@ interactive_loop() {
 
 # The default branch, as detected by git-default (which reports its own error).
 default_branch() {
+    if [ -n "${isolated_default}" ]; then
+        echo "${isolated_default}"
+        return
+    fi
     command -v git-default >/dev/null 2>&1 || { error "git-default not found (from dev-helpers)"; return 1; }
     git-default
 }
@@ -1015,8 +1282,12 @@ resolve_review() {
                 target="$(default_branch)" || return 1
             fi
             if ! git rev-parse --verify --quiet "${target}^{commit}" >/dev/null; then
-                error "Unknown branch: ${target}"
-                return 1
+                if git show-ref --verify --quiet "refs/remotes/origin/${target}"; then
+                    target="origin/${target}"
+                else
+                    error "Unknown branch: ${target}"
+                    return 1
+                fi
             fi
             review_args=(--base "${target}")
             description="changes against ${target}"
@@ -1039,9 +1310,13 @@ resolve_review() {
 mode=""
 target=""
 repository=""
+isolated_default=""
+local_upstream=""
 linked_mode=""
 linked_target=""
 print=0
+start_watch=0
+after_review=nothing
 standard_profile="${CODE_REVIEW_PROFILE:-${CODEX_REVIEW_PROFILE:-}}"
 initial_deep=off
 if [ "${standard_profile}" = review-deep ]; then
@@ -1058,6 +1333,7 @@ while [ "${#}" -gt 0 ]; do
             ;;
         -h|--help) usage ;;
         --deep) initial_deep=on ;;
+        --watch) start_watch=1 ;;
         -p|--print) print=1 ;;
         -R|--repo)
             [ -z "${repository}" ] || fail "Choose one repository"
@@ -1096,6 +1372,10 @@ command -v jq >/dev/null 2>&1 || fail "jq not found"
 if [ "${print}" -eq 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
     print=1
 fi
+if [ "${start_watch}" = 1 ]; then
+    [ "${print}" = 0 ] || fail "--watch requires an interactive terminal"
+    [[ "${mode}" != uncommitted && "${mode}" != commit ]] || fail "--watch requires a branch or request"
+fi
 if [ "${print}" -eq 0 ]; then
     command -v prompt-select >/dev/null 2>&1 || fail "prompt-select not found"
     command -v prompt >/dev/null 2>&1 || fail "prompt not found"
@@ -1104,7 +1384,7 @@ if [ "${print}" -eq 0 ]; then
 fi
 
 work_dir="$(mktemp -d)" || fail "Could not create temporary directory"
-[[ "${work_dir}" = /* ]] || work_dir="${PWD}/${work_dir}"
+work_dir="$(realpath -e -- "${work_dir}")" || fail "Could not locate temporary directory"
 cleanup() {
     if [ -n "${REVIEW_SESSION_PID:-}" ]; then
         local pid="${REVIEW_SESSION_PID}" input="${REVIEW_SESSION[1]}"
@@ -1117,6 +1397,7 @@ trap cleanup EXIT
 answer_file="${work_dir}/answer.md"
 reviewed_head=""
 reviewed_base=""
+reviewed_branch=""
 pr_provider=""
 pr_host=""
 pr_path=""
@@ -1125,14 +1406,24 @@ pr_url=""
 pr_repo=""
 pr_ref=""
 pr_approved=0
+pr_remote=origin
+pr_remote_url=""
+pr_branch=""
 
 if [ -n "${repository}" ]; then
+    [ "${mode}" != uncommitted ] || fail "Run code-review uncommitted directly in the checkout to review local edits"
     # A caller such as a Git hook can pin Git to a different work tree even after cd.
     unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
     select_repository "${repository}" >&2
+    git config remote.origin.pushurl file:///dev/null || fail "Could not disable pushes from the review checkout"
 fi
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"
 
+if [ "${start_watch}" = 1 ]; then
+    find_pull_request
+    [ -n "${pr_url}" ] || fail "--watch requires an open PR or MR"
+    watch_and_pull || exit 1
+fi
 if [ -n "${mode}" ]; then
     selection="--${mode}${target:+ ${target}}"
 else
@@ -1142,6 +1433,7 @@ resolve_review || exit 1
 
 run_review review "${initial_deep}" "${review_args[@]}"
 status=$?
+start_watch=0
 case "${status}" in
     0|2) ;;
     *) exit "${status}" ;;
@@ -1152,6 +1444,4 @@ if [ "${print}" -eq 1 ]; then
     exit "${status}"
 fi
 
-show_answer
-find_pull_request
 interactive_loop

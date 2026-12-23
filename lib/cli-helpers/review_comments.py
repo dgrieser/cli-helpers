@@ -124,7 +124,7 @@ class PullRequest:
                     raise ValueError(f"Comment already exists at line {line}")
         return result
 
-    def publish(self, snapshot, draft):
+    def publish(self, snapshot, draft, posted=None):
         if snapshot["target"] != draft["target"] or self.snapshot() != snapshot:
             raise ValueError("PR/MR, diff or comments changed. Draft again before posting.")
         # Validate every range before the first write. Do not retry a failed
@@ -137,6 +137,8 @@ class PullRequest:
                 else:
                     note = self.api(self.endpoint + "/discussions", body=payload)["notes"][0]
                     link = f"{self.url}#note_{note['id']}"
+                if posted:
+                    posted(link, draft["comments"][i - 1])
                 print(f"Posted {i}. {link}", flush=True)
             except (subprocess.CalledProcessError, OSError, ValueError, KeyError, IndexError) as exc:
                 raise RuntimeError(f"Check comment {i} on {self.url} before retrying. "

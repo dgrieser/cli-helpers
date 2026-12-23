@@ -185,10 +185,6 @@ def visible_length(text):
     return len(strip_ansi(text))
 
 
-def pad(text, width):
-    return text + ' ' * max(0, width - visible_length(text))
-
-
 def truncate(text, width):
     if width <= 0:
         return ''
@@ -266,6 +262,10 @@ class Theme:
         code = ansi(self.roles.get(role, ''))
         if not code:
             return text
+        if role == 'selected':
+            # Fill the background before writing the row. Padding spaces would
+            # reflow on resize, and erasing afterwards can clear the last cell.
+            text = '\033[K' + text
         return code + text + RESET
 
 
@@ -730,7 +730,7 @@ def render_select(theme, width, prompt, header, items, pointer, index, offset, v
         text = truncate(title, available - len(suffix))
         if selected:
             row = marker + number + '  ' + box + text + suffix
-            lines.append(theme.paint('selected', pad(row, width)))
+            lines.append(theme.paint('selected', row))
         else:
             box = theme.paint('result' if position in checked else 'hint', box) if checked is not None else ''
             row = marker + theme.paint('number', number) + '  ' + box + theme.paint('item', text)
@@ -780,7 +780,7 @@ def matching_variants(items, row, query):
 # The cursor then walks the rows that match; what is returned is always the
 # position of the row in the whole list.
 def run_select(term, theme, prompt, header, items, rows, selection, pointer, index, show_keys, max_height,
-               filtering=False, checked=None):
+               filtering=False, checked=None, until_readable=None, progress_fd=None):
     renderer = Renderer(term)
     total = len(rows)
     cycling = any(len(row) > 1 for row in rows)
@@ -798,8 +798,29 @@ def run_select(term, theme, prompt, header, items, rows, selection, pointer, ind
             view = max(1, min(view, max(count, 1)))
             offset = visible_window(index, count, view)
             shown = [items[rows[position][selection[position]]] for position in visible]
-            renderer.draw(render_select(theme, width, prompt, header, shown, pointer, index, offset, view, show_keys,
-                                        cycling, numbers=visible, total=total, query=query, checked=checked))
+            frame = render_select(theme, width, prompt, header, shown, pointer, index, offset, view, show_keys,
+                                  cycling, numbers=visible, total=total, query=query, checked=checked)
+            # Keep the hidden cursor at the start so resizing can reflow the
+            # items and hints without moving the next redraw below the prompt.
+            renderer.draw(frame, cursor_line=0)
+            if until_readable is not None and not term.reader.buffer:
+                inputs = [term.in_fd, until_readable]
+                if progress_fd is not None:
+                    inputs.append(progress_fd)
+                ready, _, _ = select_syscall.select(inputs, [], [])
+                if progress_fd in ready:
+                    data = os.read(progress_fd, 65536)
+                    if data:
+                        renderer.clear()
+                        term.write(data.decode(errors='replace').replace('\n', '\r\n'))
+                        term.flush()
+                    else:
+                        progress_fd = None
+                if until_readable in ready:
+                    renderer.clear()
+                    return None
+                if term.in_fd not in ready:
+                    continue
             key, char = term.read_key()
             if key == 'ctrl-c':
                 renderer.clear()
@@ -1013,7 +1034,7 @@ def render_complete(theme, width, head, head_width, text, cursor, ghost, menu_la
             marker = (POINTER + ' ') if selected else ' ' * marker_width
             candidate = truncate(menu_labels[position], width - marker_width)
             if selected:
-                lines.append(theme.paint('selected', pad(marker + candidate, width)))
+                lines.append(theme.paint('selected', marker + candidate))
             else:
                 lines.append(marker + theme.paint('item', candidate))
         hint = SEPARATOR.join(['↑/↓ choose', 'tab next', 'enter accept', 'esc close'])
@@ -1417,7 +1438,7 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
     try:
         if select_mode:
             choice = run_select(term, theme, prompt, header, items, rows, selection, prompt_char, index, args.show_keys, height,
-                                args.filter, checked)
+                                args.filter, checked, args.until_readable, args.progress_fd)
             if choice is None:
                 if not args.no_abort_message:
                     term.write(theme.paint('hint', 'Abort.') + '\r\n')
@@ -1519,6 +1540,8 @@ def main():
     parser.add_argument('--prefill', type=str, default='', help='Pre-filled editable text for completion mode and multiple line mode (defaults to the current directory in the --files and --dirs modes)')
     parser.add_argument('--height', type=int, help='Maximum number of list rows shown at once (default: fit the terminal)')
     parser.add_argument('--no-color', action='store_true', help='Disable colored output')
+    parser.add_argument('--until-readable', type=int, metavar='FD', help='Close the picker without selecting when FD becomes readable')
+    parser.add_argument('--progress-fd', type=int, metavar='FD', help='Display progress from FD above the picker while waiting for --until-readable')
     parser.add_argument('--timeout', type=int, help='Single-line mode only: accept the input (or the default) after this many seconds without a key press, with a countdown next to the input; the first key stops the countdown')
     parser.add_argument('--no-abort-message', dest='no_abort_message', action='store_true', help='Leave the terminal as it was when the prompt is aborted, instead of noting the abort on a line of its own; for a caller that asks the next question in its place')
     parser.add_argument('prompt_fallback', nargs='*', type=str, help=argparse.SUPPRESS)
@@ -1621,6 +1644,10 @@ def main():
     if prompt_select and prompt_complete:
         print('ERROR: --select and --complete are mutually exclusive.', file=sys.stderr)
         sys.exit(1)
+    if args.until_readable is not None and not prompt_select:
+        parser.error('--until-readable requires select mode')
+    if args.progress_fd is not None and args.until_readable is None:
+        parser.error('--progress-fd requires --until-readable')
     if (prompt_select or prompt_complete) and (prompt_protected or args.single_line):
         print('ERROR: --select and --complete cannot be combined with --protected or --single-line.', file=sys.stderr)
         sys.exit(1)

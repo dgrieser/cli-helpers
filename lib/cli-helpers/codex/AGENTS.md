@@ -42,10 +42,13 @@ Run these commands from any worktree of the repository or pass `-w <dir>`. Alway
 
 - `git-worktree add -b <branch>` adds a worktree and prints its path. It refuses a branch already checked out elsewhere.
 - `git-worktree add -b <branch> -c [-B origin/<base>] [--no-fetch]` creates a missing branch without prompting. `-c` (`--create`) uses the specified base or the default remote branch and fetches the base first unless given `--no-fetch`.
-- `git-worktree list` shows all worktrees, main tree first, and marks prunable and unregistered entries.
+- `git-worktree add --isolate -b <branch>` creates a separate, writable clone at the tip of an existing local branch, even when checked out elsewhere. It prints the clone's path, excludes uncommitted changes and reuses the clone on repeat calls.
+- Run `git pull` inside the clone to update it from the branch's configured upstream, or from the original local branch if it has no upstream. The clone's `origin` has pushes disabled.
+- `git-worktree list` shows all worktrees, main tree first, and marks isolated, prunable and unregistered entries. Use `list --isolate` for isolated worktrees only.
+- Use `git-worktree go --isolate -b <branch>` and `git-worktree delete --isolate -b <branch>` for isolated worktrees. Without `--isolate`, branch lookups select the regular worktree. Deletion also protects local commits and refs in the clone.
 - `git-worktree go -b <branch>` prints an existing worktree's path. Change into the printed directory or use absolute paths. The tool cannot change the calling shell's directory.
-- `git-worktree delete -b <branch>` removes the worktree and prints the main tree path. Omitting `-b` removes the current linked worktree. Never delete a worktree with uncommitted changes without asking me.
-- `git-worktree move-to-main` moves staged, unstaged, and untracked changes from the current linked worktree to the main tree. The main tree must be clean.
+- `git-worktree delete -b <branch>` removes the worktree and prints the main tree path. Omitting `-b` removes the current linked or isolated worktree. Never delete a worktree with uncommitted changes without asking me.
+- `git-worktree move-to-main` moves staged, unstaged, and untracked changes from the current linked or isolated worktree to the main tree. The main tree must be clean.
 
 After a merge from a linked worktree, `git-mr` or `git-pr` removes that worktree unless it has uncommitted changes and checks out the target branch in the main tree. The hook in `shell/dev-helpers.bash` moves shells left in a removed worktree back to the main tree at the next prompt.
 

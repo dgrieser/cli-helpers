@@ -943,11 +943,13 @@ Requires Python 3.11 or newer, `jq` and authenticated CLIs for the enabled revie
 
 The primary reviewer loads `<profile>.config.toml` from its home directory for each temporary thread. Setup uses the selected profiles for TUI presets 1 and 2. `CODE_REVIEW_PROFILE` overrides the standard profile for the review and follow-ups. Setting it to `review-deep` enables deep mode for all reviewers. The `--deep` flag takes precedence over a custom profile.
 
-Run `code-review` in a checkout, or pass a repository before the review target. Local directories work directly. Names, qualified names such as `repo#team` and repository URLs use [git-find-repo](https://github.com/dgrieser/dev-helpers#git-find-repo) when installed. Its normal lookup can offer to clone a missing repository. Use `--repo` for names that match a review target.
+Run `code-review` without a repository argument to review the current checkout in place, including local edits. To review another repository, pass a directory, name, qualified name such as `repo#team`, or URL before the review target. Names and repository URLs use [git-find-repo](https://github.com/dgrieser/dev-helpers#git-find-repo) when installed. Its normal lookup can offer to clone a missing repository. Use `--repo` for names that match a review target.
+
+Every explicit repository or URL uses a fresh temporary copy with pushes disabled. Local branches start at their committed tip using `git-worktree add --isolate` when available. Other targets use an independent Git checkout. Pulls affect only the copy, which is removed on exit. To review uncommitted changes, run `code-review uncommitted` in the original checkout.
 
 Paste a GitHub pull request or GitLab merge request URL to review that request, including requests from forks. Links to tabs or comments select the whole request. The command reads the head and base from `gh` or `glab` and reviews their diff in a temporary checkout. It reuses objects and the remote URL from a matching local repository when possible and otherwise fetches over HTTP(S).
 
-Branch (`tree`) and commit links also use temporary checkouts. A directory link selects the whole branch using the longest matching branch name. An abbreviated commit ID unavailable locally is resolved through `gh` or `glab`. Local edits and branches stay untouched. **Check again** on a request or commit link keeps the selected revision. Run the command again to pick up remote changes.
+Branch (`tree`) and commit links also use temporary checkouts. A directory link selects the whole branch using the longest matching branch name. An abbreviated commit ID unavailable locally is resolved through `gh` or `glab`. Ordinary **Check again** on a request or commit link keeps the selected revision. Watching a request refreshes its head and base.
 
 Without a target, the review is chosen from the state of the repository:
 
@@ -955,23 +957,33 @@ Without a target, the review is chosen from the state of the repository:
 2. On the default branch, as detected by `git-default` from dev-helpers: review the whole repository.
 3. On any other branch: review the changes against the default branch.
 
-Reviewer progress, commands and timings go to stderr in muted light grey on terminals. Redirected progress stays plain. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed. Afterwards, a menu offers the entries below. The PR/MR entries apply to the linked open request. Without a request link, `gh` or `glab` looks for an open request on the current branch's upstream remote (else `origin`) after each review.
+Reviewer progress, commands and timings go to stderr in muted light grey on terminals. Redirected progress stays plain. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed.
+
+For an open PR/MR, the **After review** picker appears while reviewers work. Without a request link, `gh` or `glab` looks for the request on the current branch's upstream remote (else `origin`). Press Enter to select an action. Esc or leaving the picker open until the review finishes defaults to **Nothing**. **Draft** and **Post directly** run only for confirmed findings. **Approve** authorizes approval without a second prompt only for a complete review with no findings, subject to the same revision checks as manual approval. If the result does not match your selection, the regular menu appears.
+
+Use `code-review --watch` on a clean branch or `code-review --watch URL` with an open PR/MR to start in watch mode. Codex checks existing review threads every five minutes. Once each thread has a reply, is resolved, or has a commit addressing it, the command pulls and runs the first review. The action picker appears during the wait and applies to that review. Keep the terminal open. Ctrl-C cancels the watch.
+
+The regular menu offers these actions.
 
 - **Copy response** copies the latest answer to the clipboard with `clip` and returns to the menu.
 - **Draft PR #N comments** / **Draft MR !N comments** asks only the primary reviewer to draft and revise comments on confirmed findings. The reviewer checks suggested fixes against the current remote diff and skips similar or resolved issues in existing discussions. The preview shows the target, head, new-side ranges and short German prose. **Show suggestions** reveals replacement code. Select a subset, edit prose or request revisions, then check the new preview. Choose **Post as is** to publish the previewed suggestions.
-  - Press **Tab** on the draft row to cycle through **Post directly** and, when eligible, **Approve**. Press **Enter** in that mode to generate inline comments with suggestions and publish them immediately without a preview. Both modes check the remote diff and discussions again before posting via `gh` or `glab`. If anything changed, posting stops.
-  - Once the primary reviewer returns a draft, the entire row, including approval, stays hidden after **Back** or posting, even when there were no suggestions. A new answer from **Prompt**, **Check again** or **Repeat** brings it back in preview mode.
-  - **Approve PR #N** / **Approve MR !N** approves the open pull or merge request after a confirmation (GitHub API through `gh api`, `glab mr approve --sha`). It appears only after a successful `base` or `full` review of a working tree without tracked changes, and refuses unless the request's head is the reviewed `HEAD` and, for `base`, the reviewed diff starts at the request's merge base. The approval is bound to the reviewed commit; on GitHub, an approval that races a push is dismissed again.
-- **Check again** detects the current review target using the rules above and keeps the primary reviewer's thread and model settings. Reviewers revisit earlier findings and look for new issues in parallel. The primary reviewer verifies additional findings and updates the report. A change in the working tree can switch the target from a branch review to uncommitted changes.
+  - With confirmed findings, press **Tab** on the draft row to cycle through **Post directly** and **Approve**. Press **Enter** on Post directly to generate and publish suggestions without a preview. Both posting modes check the remote diff and discussions again before posting via `gh` or `glab`. If anything changed, posting stops.
+  - After drafting, the draft and post options stay hidden until a new prompt or review. Drafting, posting or selecting approval hides **Copy response** until the next answer.
+- **Approve PR #N** / **Approve MR !N** is available even with findings. It has its own row when Draft is hidden. Manual approval requires confirmation. Approval requires a successful `base` or `full` review without tracked changes, with the reviewed `HEAD` matching the request and, for `base`, the diff starting at its merge base. The approval is bound to the reviewed revision. On GitHub an approval that races a push is dismissed again.
+- **Check again** detects the current review target using the rules above and keeps both the Codex and Claude sessions and model settings. Reviewers revisit earlier findings and look for new issues in parallel. The primary reviewer verifies additional findings and updates the report. A change in the working tree can switch the target from a branch review to uncommitted changes.
+  - After posting comments, press **Tab** on **Check again** to select **Watch, pull and check again**. Codex checks the posted threads now and every five minutes until each has a reply, is resolved, or has a later commit addressing it. Keep the terminal open. Ctrl-C cancels the watch.
+  - Choosing Watch authorizes an automatic `git pull --ff-only` of the request head and a recheck in the same reviewer sessions. This requires a clean checkout. If the checkout changes during the wait, the watch stops without pulling. A failed pull skips the recheck.
 - **Repeat** opens a menu with the review detected from the current repository state, the initial review target, and the remaining modes. Reviewers start fresh with the selected target and settings, then the primary reviewer verifies additional findings again.
-- **Prompt** sends a follow-up to the primary reviewer and requests a second opinion in parallel. The primary reviewer stays on the active thread and waits for the second opinion, checks it and answers. The other reviewer reads the review history from a private temporary directory removed on exit.
+- **Prompt** sends a follow-up to the primary reviewer and requests a second opinion in parallel. The primary reviewer stays on the active thread and waits for the second opinion, checks it and answers.
 - **Quit** (or Esc).
+
+After a `base` or `full` review on a clean tracking branch, **Check again** and **Repeat** offer to run `git pull --ff-only` before choosing the next review target. Press Enter to pull or type `n` to review the local checkout. The prompt appears only if the same branch and upstream are still selected and there are no staged, unstaged or untracked changes. A failed pull returns to the menu.
 
 The startup line begins with `Deep reviewing` when deep mode is on. Press Tab on any option in **Repeat** to switch deep mode for that run. Each option defaults to the initial run's setting.
 
 Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a second opinion or verification fails, the command warns on stderr and keeps the primary reviewer's report. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If the initial primary review fails, the command exits with status 1.
 
-**Usage:** `code-review [--deep] [--print] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]` or `code-review [--deep] [--print] URL`
+**Usage:** `code-review [--deep] [--print | --watch] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]` or `code-review [--deep] [--print | --watch] URL`
 
 | Argument / Flag | Description |
 |---|---|
@@ -982,6 +994,7 @@ Otherwise, for example in a pipe, or with `--print`, only the response goes to s
 | `uncommitted` | Review staged, unstaged, and untracked changes. |
 | `commit [SHA]` | Review the changes of one commit; `SHA` can be any commit ref (default: `HEAD`). |
 | `--deep` | Select the deep reviewers in the table above. |
+| `--watch` | Start by watching an open PR/MR before pulling and reviewing. Interactive only. |
 | `-p, --print` | Print only the response, even in a terminal. |
 | `-h, --help` | Show the help message and exit. |
 | `--bash-completion` | Output flags, local repository names, review targets and refs from the selected checkout. |

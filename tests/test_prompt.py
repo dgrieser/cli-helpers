@@ -1,0 +1,48 @@
+"""Check what interactive prompts write before and after a terminal resize."""
+import os
+from pathlib import Path
+
+import pytest
+
+pexpect = pytest.importorskip("pexpect")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("color", [True, False])
+def test_select_anchors_each_frame_before_waiting_for_input(color):
+    env = dict(os.environ, TERM="xterm-256color")
+    env.pop("NO_COLOR", None)
+    if not color:
+        env["NO_COLOR"] = "1"
+    args = ["-p", "Next:", "copy=Copy response", "recheck=Check again", "Repeat", "Prompt", "Quit"]
+    with pexpect.spawn(str(ROOT / "prompt-select"), args, env=env, encoding="utf-8",
+                       timeout=3, dimensions=(20, 168)) as child:
+        # Return from the hint to the heading before a resize can reflow either
+        # the highlight or the hint. The next clear must start right there.
+        child.expect_exact("\033[6A\r")
+        assert "Copy response" + ("\033[0m" if color else "\r\n") in child.before
+        child.setwinsize(20, 35)
+        child.send("\033[B")
+        child.expect_exact("\033[6A\r")
+        assert child.before.startswith("\r\033[J")
+        assert "❯ 2  Check again" in child.before
+        child.send("\r")
+        child.expect(pexpect.EOF)
+        assert child.before.startswith("\r\033[J")
+        assert child.before.endswith("recheck")
+
+
+def test_full_width_completion_highlight_preserves_last_cell():
+    env = dict(os.environ, TERM="xterm-256color")
+    env.pop("NO_COLOR", None)
+    candidate = "a" * 24
+    with pexpect.spawn(str(ROOT / "prompt-complete"), ["-p", "Choose:", candidate, "second"],
+                       env=env, encoding="utf-8", timeout=3, dimensions=(20, 20)) as child:
+        child.expect_exact("Choose")
+        child.send("\t")
+        # Erase before the text. An erase after the ellipsis would remove it
+        # because the cursor stays in the last column until the next character.
+        child.expect_exact("\033[K❯ " + "a" * 17 + "…\033[0m")
+        child.send("\r")
+        child.expect(pexpect.EOF)
+        assert child.before.endswith(candidate)
