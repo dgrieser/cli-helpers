@@ -1608,6 +1608,96 @@ def test_resume_attaches_known_jobs_and_never_copies_an_open_session(tmp_path):
         ['--resume', OLD], ['claude', 'attach', 'started']]
 
 
+def test_codex_fork_uses_the_recorded_path_even_through_a_symlink(tmp_path):
+    original = tmp_path / 'original'
+    meta = session_meta('cli')
+    meta['payload']['cwd'] = str(original)
+    settings = codex_sessions(tmp_path, {'one': ([meta, user_message('hi')], 1)})
+    key = str(tmp_path / 'codex/sessions/rollout-one.jsonl')
+    calls = []
+    settings.update({'require': lambda name: name,
+                     'launch': lambda *args: calls.append(args),
+                     'continue_with_context': lambda *args: calls.append(args)})
+    with patch.dict(NAMESPACE, settings), patch.object(subprocess, 'run') as run:
+        original.mkdir()
+        alias = tmp_path / 'alias'
+        alias.symlink_to(original)
+        for folder in (original, alias):
+            NAMESPACE['fork_session']('codex', key, 'codex', str(folder))
+            assert calls == [('codex', ['codex', 'fork', '-C', str(original), 'one'],
+                              str(folder), False)]
+            calls.clear()
+        run.assert_not_called()
+
+
+def test_codex_fork_into_another_folder_resumes_only_the_child(tmp_path):
+    original = tmp_path / 'removed'
+    meta = session_meta('cli')
+    meta['payload']['cwd'] = str(original)
+    settings = codex_sessions(tmp_path, {OLD: ([meta, user_message('hi')], 1)})
+    key = str(tmp_path / f'codex/sessions/rollout-{OLD}.jsonl')
+    calls = []
+    settings.update({'require': lambda name: name,
+                     'launch': lambda *args: calls.append(args),
+                     'continue_with_context': lambda *args: calls.append('context')})
+    workspace = tmp_path / 'workspace'
+    mirror = tmp_path / 'workspace.worktree'
+    settings.update(WORKSPACE=str(workspace), WORKSPACE_WORKTREE=str(mirror))
+    project = workspace / 'my project'
+    (project / '.git').mkdir(parents=True)
+    (project / '.git' / 'HEAD').touch()
+    recreated = mirror / 'my project' / 'old'
+    recreated.mkdir(parents=True)
+    started = json.dumps({'type': 'thread.started', 'thread_id': NEW})
+    with patch.dict(NAMESPACE, settings), patch.object(subprocess, 'run') as run:
+        run.return_value = subprocess.CompletedProcess([], 0, '{"type":"notice"}\n' + started + '\n')
+        # The picker still groups a removed worktree with its project, but
+        # recreating the folder does not make it a Git checkout.
+        assert NAMESPACE['git_location'](str(recreated)).repository == str(project / '.git')
+        for folder, tmux, options in [(str(project), False, []),
+                                      (str(recreated), True, ['--skip-git-repo-check'])]:
+            NAMESPACE['fork_session']('codex', key, 'codex', folder, tmux)
+            run.assert_called_once()
+            assert run.call_args.args[0] == [
+                'codex', 'exec', '--json', '-C', folder, *options, 'fork', OLD]
+            assert run.call_args.kwargs['stdin'] == subprocess.DEVNULL
+            assert run.call_args.kwargs['cwd'] == folder
+            assert calls == [('codex', ['codex', 'resume', '--no-daemon', '-C', folder, NEW],
+                              folder, tmux)]
+            assert not original.exists()
+            calls.clear()
+            run.reset_mock()
+
+
+def test_codex_fork_does_not_retry_or_guess_the_child(tmp_path, capsys):
+    import pytest
+    view = {'id': OLD, 'cwd': '/old'}
+    calls = []
+    settings = {'require': lambda name: name, 'ensured_session': lambda *args: (None, None, view),
+                'launch': lambda *args: calls.append(args),
+                'continue_with_context': lambda *args: calls.append('context')}
+    started = json.dumps({'type': 'thread.started', 'thread_id': NEW}) + '\n'
+    with patch.dict(NAMESPACE, settings), patch.object(subprocess, 'run') as run:
+        for output in ('', 'invalid', '{}', started.replace(NEW, OLD),
+                       started.replace(NEW, '--last'), started + started):
+            run.return_value = subprocess.CompletedProcess([], 0, output)
+            with pytest.raises(SystemExit):
+                NAMESPACE['fork_session']('codex', 'key', 'codex', str(tmp_path))
+            run.assert_called_once()
+            run.reset_mock()
+        run.return_value = subprocess.CompletedProcess([], 1, started, 'fork failed')
+        with pytest.raises(SystemExit):
+            NAMESPACE['fork_session']('codex', 'key', 'codex', str(tmp_path))
+        assert 'fork failed' in capsys.readouterr().err
+        run.assert_called_once()
+        run.reset_mock()
+        run.side_effect = subprocess.TimeoutExpired(['codex'], 60)
+        with pytest.raises(SystemExit):
+            NAMESPACE['fork_session']('codex', 'key', 'codex', str(tmp_path))
+        run.assert_called_once()
+        assert not calls
+
+
 def test_claude_forks_into_another_folder_unless_the_session_is_ambiguous(tmp_path):
     settings = claude_home(tmp_path, {OLD: ('work', [said('user', 'hi')])})
     calls = []

@@ -353,7 +353,8 @@ the first one into the picker again:
                         If the inbox fails, claude --model {SEND_FALLBACK_MODEL} delivers it
                         with SendMessage. The picker stays open
     Fork                Continue it, asking for the folder and the agent, and
-                        to create the folder when it is missing
+                        to create the folder when it is missing. Codex keeps
+                        the conversation history across folders
     Take over           Stop the session and resume here. If a standalone
                         process still runs {TERMINATE_WAIT_SECONDS}s after SIGTERM, ask about SIGKILL
     Terminate           Stop the session and keep the picker open. On shared
@@ -605,7 +606,7 @@ def mirrored_main_tree(path):
     return None
 
 
-def find_git_location(cwd):
+def find_git_location(cwd, *, include_removed=True):
     # git works where the directory really is, whatever link led there
     folder = os.path.realpath(cwd)
     while True:
@@ -617,7 +618,7 @@ def find_git_location(cwd):
             break
         parent = os.path.dirname(folder)
         if parent == folder:
-            return mirrored_location(cwd)
+            return mirrored_location(cwd) if include_removed else GitLocation()
         folder = parent
     # a linked worktree or a submodule: the file names the git dir, which
     # names the common one where it is not the common one itself
@@ -637,7 +638,7 @@ def find_git_location(cwd):
         pass
     if not os.path.isfile(os.path.join(git_dir, 'HEAD')):
         # the worktree was removed and its folder left behind
-        return mirrored_location(cwd)
+        return mirrored_location(cwd) if include_removed else GitLocation()
     repository = os.path.realpath(common_dir)
     if os.path.basename(common_dir) != '.git':
         # a submodule, a repository with its git dir elsewhere, a worktree of
@@ -3043,12 +3044,38 @@ def continue_with_context(agent, target_agent, key, directory, tmux=False):
             os.unlink(handle.name)
 
 
+def fork_codex_in_directory(session_id, directory):
+    """Create a native fork without starting a turn. Interactive codex fork
+    checks saved permissions against the original directory. codex exec fork
+    can create the child in another directory and reports its ID as JSONL."""
+    command = ['codex', 'exec', '--json', '-C', directory]
+    if not find_git_location(directory, include_removed=False).repository:
+        command.append('--skip-git-repo-check')
+    command += ['fork', session_id]
+    shown_command(command, directory)
+    try:
+        result = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        fail('Codex fork timed out. Check for a new session before retrying')
+    except OSError as exception:
+        fail(f'Cannot run codex exec fork: {exception}')
+    if result.returncode:
+        fail(result.stderr.strip() or f'codex exec fork exited with {result.returncode}')
+    try:
+        events = (json.loads(line) for line in result.stdout.splitlines() if line.strip())
+        children = [str(uuid.UUID(event['thread_id'])) for event in events
+                    if event.get('type') == 'thread.started']
+    except (AttributeError, KeyError, TypeError, ValueError):
+        fail('Invalid response from codex exec fork. Check for a new session before retrying')
+    if len(children) != 1 or children[0] == session_id.lower():
+        fail('Cannot identify the Codex fork. Check for a new session before retrying')
+    return children[0]
+
+
 def fork_session(agent, key, target_agent, directory, tmux=False):
-    """Continues the session in the chosen folder the shortest way the CLIs
-    allow: codex takes the working root as an argument, claude finds a session
-    from any folder as long as only one has it, and opencode forks natively
-    only in the folder of the session. Everything else starts fresh with the
-    conversation as context."""
+    """Use a native fork where possible, otherwise pass the conversation
+    to a fresh session as context."""
     require(target_agent)
     if not directory:
         fail('Directory not found')
@@ -3058,7 +3085,14 @@ def fork_session(agent, key, target_agent, directory, tmux=False):
     if target_agent == agent:
         same_folder = view['cwd'] and resolve_directory(view['cwd']) == resolve_directory(directory)
         if agent == 'codex':
-            launch(agent, ['codex', 'fork', '-C', directory, view['id']], directory, tmux)
+            if same_folder:
+                # Codex checks the exact path, even for symlinks.
+                command = ['codex', 'fork', '-C', view['cwd'], view['id']]
+            else:
+                child = fork_codex_in_directory(view['id'], directory)
+                command = ['codex', 'resume', '--no-daemon', '-C', directory, child]
+            launch(agent, command, directory, tmux)
+            return
         if agent == 'claude':
             session_id = claude_conversation_id(view)
             if session_id and (same_folder or len(claude_session_files(session_id)) == 1):
