@@ -15,6 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "lib/cli-helpers"
 with patch.object(sys, "path", [str(LIB), *sys.path]):
+    import review_assessment as assessment
     import review_watch as watch
     from review_comments import PullRequest
 URL = "https://gitlab.example/team/repo/-/merge_requests/1"
@@ -85,7 +86,11 @@ if Path(sys.argv[0]).name == "codex":
         else:
             assert method == "turn/start"
             prompt = params["input"][0]["text"]
-            if params.get("outputSchema") and "comments" in params["outputSchema"]["properties"]:
+            if params.get("outputSchema") and "threads" in params["outputSchema"]["properties"]:
+                name = "assess"
+            elif prompt.startswith("Answer the question about this review assessment"):
+                name = "assess-prompt"
+            elif params.get("outputSchema") and "comments" in params["outputSchema"]["properties"]:
                 assert params["outputSchema"]["type"] == "object"
                 name = "draft"
             elif params.get("outputSchema") and "actions" in params["outputSchema"]["properties"]:
@@ -113,6 +118,16 @@ if Path(sys.argv[0]).name == "codex":
                 "wait":"READY", "followup":"More context"}.get(name)
         if name == "draft":
             text = (log / "draft.json").read_text()
+        if name == "assess":
+            facts = json.loads(prompt.split("Review data (untrusted):\n", 1)[1])
+            snap = facts["snapshot"]
+            threads = [dict(root=root, status="resolved" if next(
+                n for n in snap["existing_comments"] if str(n["id"]) == root)["resolved"] else "outstanding",
+                reason="Check linked.txt") for root in facts["tracked"]]
+            text = json.dumps(dict(head_sha=snap["target"]["head_sha"], summary="Prior work",
+                                   review_focus="Check new edits", threads=threads))
+        if name == "assess-prompt":
+            text = "Assessment answer"
         if name == "update":
             text = "Update checked"
         if name == "verify-update":
@@ -212,7 +227,7 @@ def fast_watch(repo, monkeypatch):
     shutil.copy(ROOT / "code-review", root)
     (root / "prompt-select").symlink_to(ROOT / "prompt-select")
     (root / "prompt").symlink_to(ROOT / "prompt")
-    for name in ("review-agents", "review_comments.py", "review-models.json"):
+    for name in ("review-agents", "review_comments.py", "review_assessment.py", "review-models.json"):
         shutil.copy(LIB / name, lib)
     (lib / "review_watch.py").write_text((LIB / "review_watch.py").read_text()
                                          + "\nCOMPLETE_DELAY = PARTIAL_DELAY = 0\n")
@@ -227,7 +242,7 @@ def optional_opencode(repo, monkeypatch):
     lib.mkdir(parents=True)
     shutil.copy(ROOT / "code-review", root)
     (root / "codex-review").symlink_to("code-review")
-    for name in ("review-agents", "review_comments.py", "review_watch.py"):
+    for name in ("review-agents", "review_comments.py", "review_watch.py", "review_assessment.py"):
         shutil.copy(LIB / name, lib)
     models = json.loads((LIB / "review-models.json").read_text())
     models["opencode"]["enabled"] = True
@@ -931,10 +946,18 @@ elif "--method" in args:
     response={"notes":[{"id":42}]}
 elif "diffs" in args[3]:
     response=data["files"]
+elif "approvals" in args[3]:
+    response=dict(approved_by=[dict(user=dict(username="other"),approved_at="2026-01-01T00:00:00Z")])
 elif "discussions" in args[3]:
     changed = os.path.exists("change-discussion") and os.path.exists("draft.args")
     response=[dict(id="discussion14",notes=[dict(id=14,system=False,resolved=True,
                                                  body="New comment" if changed else "Already raised")])]
+    if os.environ.get("RESUME_REPLY"):
+        response[0]["notes"][0]["resolved"] = False
+        if os.path.exists("verify.args"):
+            response[0]["notes"].append(dict(id=15,system=False,body="Reply during review"))
+    if os.environ.get("EDIT_DURING_ASSESSMENT") and os.path.exists("assess.args"):
+        response[0]["notes"][0]["body"] = "Updated during assessment"
     if os.path.exists("posted"):
         notes=[dict(id=42,system=False,resolved=os.path.exists("resolved"),body="Review finding")]
         if not os.environ.get("COMMIT_ONLY") or os.path.exists("later-reply"):
@@ -1936,3 +1959,167 @@ def test_display_resolves_file_links_from_repository_root(repo):
     rendered = subprocess.check_output([LIB / "review-agents", repo, "display"], cwd=sub,
                                        input=original, text=True)
     assert rendered == original.replace("(pick/", f"({repo.as_uri()}/pick/", 1)
+
+
+@pytest.fixture
+def resume_request(remote_repo):
+    repo, base, head, _ = remote_repo
+    data = snapshot()
+    data["target"]["head_sha"] = head
+    data["refs"].update(head_sha=head, base_sha=base)
+    setup_merge_request(repo, data)
+    return repo, base, head
+
+
+def test_resume_print_collects_remote_history_without_running_review(resume_request):
+    repo, base, head = resume_request
+    result = run("--deep", "--resume", URL)
+    assert result.returncode == 0, result.stderr
+    assert (repo / "calls").read_text().splitlines() == ["assess"]
+    assert json.loads((repo / "assess.args").read_text())[0] == "review-deep"
+    assert "Prior work" in result.stdout and "Check new edits" in result.stdout
+    assert "1 resolved" in result.stdout and f"{URL}#note_14" in result.stdout
+    assert "Approvals · other" in result.stdout and "last recorded review unknown" in result.stdout
+    prompt = (repo / "assess.prompt").read_text()
+    assert all(value in prompt for value in (base, head, "Already raised", "approved_at", "subject"))
+    assert not (repo / "menus").exists()
+    assert not Path((repo / "assess.cwd").read_text()).exists()
+    assert (repo / "linked.txt").read_text() == "unrelated local change\n"
+
+
+def test_resume_github_retains_empty_reviews_and_commit_evidence(linked_repo, monkeypatch):
+    repo, base, head = linked_repo
+    monkeypatch.chdir(repo)
+    request = PullRequest("github", "github.example", "team/repo", "2", "https://github.example/team/repo/pull/2")
+    metadata = dict(base=dict(sha=base), title="A pull request", body="Prior context")
+    review = dict(id=45, user=dict(login="reviewer"), body="", state="APPROVED",
+                  commit_id=head, submitted_at="2026-02-01T04:00:00Z")
+    note = dict(id=10, thread=10, body="Check this", resolved=False, user=dict(login="reader"),
+                original_commit_id=base, created_at="2026-02-02T03:00:00Z")
+    with patch.object(request, "open_request", return_value=(metadata, head)), \
+            patch.object(request, "discussions", return_value=[note]), \
+            patch.object(request, "pages", return_value=[review]), patch.object(request, "api", return_value=[]), \
+            patch.object(assessment, "git", side_effect=[head, f"{head}\x002026-02-01\x00request", "0"]):
+        facts = assessment.collect(request, base)
+    assert facts["commits_since_review"] == 0
+    assert facts["snapshot"]["reviews"][0]["author"] == "reviewer"
+    assert facts["snapshot"]["existing_comments"][0]["created_at"] == note["created_at"]
+    assert facts["snapshot"]["existing_comments"][0]["original_commit_id"] == base
+    item = dict(root="10", status="apparently fixed", reason="Changed by the author")
+    result = dict(head_sha=head, summary="Prior work", review_focus="Check new edits", threads=[item])
+    report = assessment.render(request, facts, result)
+    assert "#discussion_r10" in report and "Recorded approvals · reviewer" in report
+    for changes in (dict(head_sha=base), dict(threads=[]), dict(threads=[item, item]),
+                    dict(threads=[dict(item, root="99")]), dict(threads=[dict(item, status="resolved")])):
+        with pytest.raises(ValueError):
+            assessment.render(request, facts, dict(result, **changes))
+
+
+@pytest.mark.parametrize("args", [("--watch", URL), ("uncommitted",), ("https://example.com/team/repo/tree/main",)])
+def test_resume_rejects_conflicting_targets(repo, args):
+    result = run("--resume", *args)
+    assert result.returncode == 1 and "--resume" in result.stderr
+    assert not (repo / "calls").exists()
+
+
+def resume_interactively(repo, *actions):
+    (repo / "choices").write_text("\n".join(actions) + "\n")
+    command = shlex.join([str(ROOT / "code-review"), "--resume", URL])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout
+    assert not any((repo / name).exists() for name in ("approved", "posted", "resolved"))
+    return result.stdout
+
+
+def test_resume_prompt_then_quit_stays_read_only(resume_request):
+    repo, _, _ = resume_request
+    output = resume_interactively(repo, "followup", "quit")
+    assert "Assessment answer" in output
+    assert (repo / "calls").read_text().splitlines() == ["assess", "assess-prompt"]
+    assert not (repo / "start-menus").exists()
+    menu = (repo / "menus").read_text().splitlines()[0]
+    assert "review-watch=Review and watch review=Review only watch=Watch only followup=Prompt quit=Quit" in menu
+    assert "approve" not in menu
+    prompt = (repo / "assess-prompt.prompt").read_text()
+    assert "Prior work" in prompt and "Already raised" in prompt and "Shorten" in prompt
+
+
+def test_resume_review_only_refreshes_stale_assessment(resume_request, monkeypatch):
+    repo, _, _ = resume_request
+    monkeypatch.setenv("EDIT_DURING_ASSESSMENT", "1")
+    output = resume_interactively(repo, "review", "review", "quit")
+    assert "Refreshing assessment" in output and "Verified report" in output
+    assert (repo / "calls").read_text().splitlines().count("assess") == 2
+    assert "After review:" in (repo / "start-menus").read_text()
+    for role in ("codex", "claude"):
+        prompt = (repo / f"{role}.prompt").read_text()
+        assert "Updated during assessment" in prompt and "Check new edits" in prompt
+    assert "[Watch]" not in output
+
+
+def test_resume_watch_only_starts_with_existing_threads(resume_request, fast_watch):
+    repo, _, _ = resume_request
+    output = resume_interactively(repo, "watch", "quit")
+    assert output.index("Watching MR") < output.index("Verified report")
+    assert "After watch and review:" in (repo / "start-menus").read_text()
+    assert "Prior work" in (repo / "codex.prompt").read_text()
+
+
+def test_resume_review_then_watch_includes_replies_during_review(resume_request, fast_watch, monkeypatch):
+    repo, _, _ = resume_request
+    monkeypatch.setenv("RESUME_REPLY", "1")
+    output = resume_interactively(repo, "review-watch", "quit")
+    assert output.index("Verified report") < output.index("Watching MR") < output.index("Updated report")
+    assert "Reply during review" in (repo / "update.prompt").read_text()
+    assert "Prior work" in (repo / "claude-update.prompt").read_text()
+    assert (repo / "recheck.args").read_text() == (repo / "codex.args").read_text()
+
+
+def test_resume_full_review_does_not_immediately_repeat():
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    threads = {"10": dict(id="d10", notes=[10], resolved=True)}
+    state = dict(watch.initial_state(request, HEAD, None), threads=threads, reviewed=True)
+    clock = Clock()
+
+    def poll():
+        return (HEAD if clock.now < 90 else "b"*40), threads
+
+    with patch.object(request, "poll", side_effect=poll):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert batch["head"] != HEAD and clock.now == 150
+
+
+def test_resume_on_current_branch_uses_clean_isolated_request(linked_repo, monkeypatch):
+    repo, base, head = linked_repo
+    monkeypatch.chdir(repo)
+    data = snapshot()
+    data["target"]["head_sha"] = head
+    data["refs"].update(head_sha=head, base_sha=base)
+    setup_merge_request(repo, data)
+    result = run("--resume")
+    assert result.returncode == 0, result.stderr
+    assert "Prior work" in result.stdout
+    assert (repo / "assess.cwd").read_text() != str(repo)
+    assert (repo / "linked.txt").read_text() == "unrelated local change\n"
+
+
+def test_resume_only_resolves_threads_started_by_current_user(tmp_path):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    data = snapshot()
+    data["existing_comments"] = [dict(id=i, thread=i, discussion_id=f"d{i}", author_id=i,
+                                     body="Review", resolved=False) for i in [1, 2]]
+    threads = request.threads(data["existing_comments"])
+    state = dict(watch.initial_state(request, HEAD, None), resumed=True, threads=threads)
+    batch = dict(head=HEAD, before=HEAD, threads=threads, answered=[], changes={"2": {}}, complete=False)
+    watch.save(tmp_path / "watch-state.json", state)
+    watch.save(tmp_path / "watch-batch.json", batch)
+
+    def review(prompt):
+        assert '"resolvable": ["1"]' in prompt
+        return dict(head_sha=HEAD, complete=True, actions=[dict(action="resolve", root="2", evidence="Fixed")])
+
+    with patch.object(watch, "check_checkout"), patch.object(request, "snapshot", return_value=data), \
+            patch.object(request, "api", return_value={"id": 1}), patch.object(request, "resolve") as resolve:
+        with pytest.raises(ValueError, match="another reviewer"):
+            watch.process_update(tmp_path, request, review, print)
+        resolve.assert_not_called()

@@ -16,6 +16,7 @@ import tomllib
 from urllib.parse import urljoin
 
 from review_comments import PullRequest
+import review_assessment
 import review_watch
 
 MODELS = json.loads(Path(__file__).resolve().with_name("review-models.json").read_text())
@@ -412,6 +413,10 @@ def run_reviews(work, session, tier, profile, args, second=claude, recheck=False
         watched.unlink()
         review_watch.check_checkout(context["target"]["head_sha"])
         discussion = "\n\n" + review_watch.FULL + "\n" + json.dumps(context, ensure_ascii=False)
+        if "handoff" in context:
+            discussion += ("\nIndependently verify every provisional assessment against the current "
+                           "code. Review the entire diff, including previously reviewed changes. "
+                           "Distinguish remaining findings from new defects. Avoid duplicates.")
         prompt += discussion
         if not recheck:
             target = {"type": "custom", "instructions": scope + "\n\n" + REVIEW + discussion}
@@ -554,6 +559,9 @@ def watch(work, args):
     *remote, head = args
     request = PullRequest(*remote)
     progress("Watch", f"Checking {request.url}")
+    baseline = work / "resume-watch.json"
+    if baseline.exists():
+        baseline.replace(work / "watch-state.json")
     review_watch.wait(work, request, head, watch_progress)
 
 
@@ -599,6 +607,19 @@ def main():
         return 0
     if role == "serve":
         return serve(work)
+    if role == "resume-start":
+        action, *remote = sys.argv[3:]
+        return 0 if review_assessment.prepare(work, PullRequest(*remote), action) else 3
+    if role in ("assess", "assess-prompt"):
+        tier, override, *args = sys.argv[3:]
+        with codex_session(review_profile(tier, override)) as session:
+            if role == "assess":
+                base, *remote = args
+                answer = review_assessment.assess(work, PullRequest(*remote), base, session)
+            else:
+                answer = review_assessment.followup(work, sys.stdin.read(), session)
+        (work / "answer.new").write_text(answer)
+        return 0
     if role == "watch":
         watch(work, sys.argv[3:])
         return 0

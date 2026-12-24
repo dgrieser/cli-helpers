@@ -114,18 +114,47 @@ class PullRequest:
         request, head = self.open_request()
         return head, self.threads(self.discussions(request))
 
-    def snapshot(self):
+    def own_threads(self, notes):
+        user = self.api("user").get("id")
+        return [str(n["id"]) for n in notes if user and n.get("author_id") == user
+                and n.get("thread") == n["id"]]
+
+    def snapshot(self, *, assessment=False):
         request, head = self.open_request()
         notes = self.discussions(request)
+        metadata = {}
         if self.github:
             refs = {"head_sha": head, "base_sha": request["base"]["sha"]}
-            files = [{"new_path": f["filename"], "diff": f.get("patch", "")} for f in self.pages("/files")]
-            notes += self.pages("/reviews") + self.api(self.issue + "/comments?per_page=100", pages=True)
+            reviews = self.pages("/reviews")
+            notes += reviews + self.api(self.issue + "/comments?per_page=100", pages=True)
+            if assessment:
+                # Empty-body reviews still record an approval or a reviewed commit.
+                metadata["reviews"] = [
+                    dict(author=(r.get("user") or {}).get("login"), state=r["state"],
+                         submitted_at=r.get("submitted_at"), commit_id=r.get("commit_id"))
+                    for r in reviews if r["state"] != "PENDING"
+                ]
+            else:
+                metadata["files"] = [{"new_path": f["filename"], "diff": f.get("patch", "")}
+                                     for f in self.pages("/files")]
         else:
             refs = {key: request["diff_refs"][key] for key in ("base_sha", "start_sha", "head_sha")}
             if refs["head_sha"] != head:
                 raise ValueError("MR diff is still updating")
-            files = [{key: f[key] for key in ("old_path", "new_path", "diff")} for f in self.pages("/diffs")]
+            if assessment:
+                try:
+                    approvals = self.api(self.endpoint + "/approvals")
+                    metadata["approvals"] = [
+                        dict(author=a["user"]["username"], approved_at=a.get("approved_at"))
+                        for a in approvals["approved_by"]
+                    ]
+                except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError):
+                    metadata["approvals"] = None
+            else:
+                metadata["files"] = [{key: f[key] for key in ("old_path", "new_path", "diff")}
+                                     for f in self.pages("/diffs")]
+        if assessment:
+            metadata["title"] = request.get("title")
         comments = []
         for note in notes:
             if not note.get("body") and not note.get("thread"):
@@ -134,10 +163,15 @@ class PullRequest:
                                             "thread", "discussion_id") if k in note}
             author = (note.get("user") or note.get("author") or {})
             comment["author"] = author.get("login") or author.get("username")
+            comment["author_id"] = author.get("id")
+            if assessment:
+                comment.update({k: note[k] for k in ("created_at", "updated_at", "submitted_at",
+                                                     "commit_id", "original_commit_id", "original_line",
+                                                     "state", "resolved_at") if k in note})
             comments.append(comment)
         return {"target": {"url": self.url, "head_sha": head}, "refs": refs,
                 "description": request.get("body" if self.github else "description"),
-                "files": files, "existing_comments": comments}
+                "existing_comments": comments, **metadata}
 
     def reply(self, root, thread, prose):
         if self.github:

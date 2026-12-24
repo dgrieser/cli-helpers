@@ -973,6 +973,17 @@ For an open PR/MR, the **After review** picker appears while reviewers work. Wit
 
 **Draft** prepares comments for confirmed findings. **Post** publishes them immediately. **Approve/Post** publishes comments when there are findings or approves a clean review without a second prompt, subject to the same revision checks as manual approval. Incomplete reviews and results that don't match the selection return to the regular menu.
 
+Use `code-review --resume URL` to take over an open review. Omit the URL to find the current branch's open PR/MR. Resume uses an isolated checkout and needs no previous local session. The initial assessment is read-only. It uses the description, commits, approvals and discussions to classify each thread and suggest what needs fresh review. The report marks unknown review coverage explicitly. Use `--print --resume URL` to stop after the report.
+
+After assessment, choose the next step.
+
+- **Review and watch** runs a full independent review with the normal **After review** picker, then starts Watch unless the review was incomplete or the request was approved. Activity during the review is included. An unchanged request does not trigger a second review.
+- **Review only** runs the same full review and returns to the regular menu.
+- **Watch only** starts Watch from the assessed revision without an initial full review.
+- **Prompt** asks a read-only follow-up about the assessment. **Quit** exits.
+
+Both review options refresh the assessment if the request changed before selection. Both Watch options track all review threads, can publish verified comments and replies, and only resolve threads started by the authenticated user.
+
 Use `code-review --watch` on a clean branch or `code-review --watch URL` with an open PR/MR to track all review threads and new commits. Choosing **Watch** after posting tracks the threads posted during that review and new commits. Both modes **automatically publish verified comments, replies and resolutions**. The **After watch and review** picker controls only the final full review. If the picker closes without a selection, it returns during that review. Keep the terminal open. Ctrl-C cancels the watch.
 
 Watch polls every 15 seconds using `gh` or `glab`. Each update, including an edit to a tracked comment, restarts the quiet period. The terminal shows the remaining time.
@@ -1003,7 +1014,7 @@ The startup line begins with `Deep reviewing` when deep mode is on. Press Tab on
 
 Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a second opinion or verification fails, the command warns on stderr and keeps the primary reviewer's report. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If the initial primary review fails, the command exits with status 1.
 
-**Usage:** `code-review [--deep] [--print | --watch] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]` or `code-review [--deep] [--print | --watch] URL`
+**Usage:** `code-review [--deep] [--print | --watch] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]`, `code-review [--deep] [--print | --watch] URL` or `code-review [--deep] [--print] --resume [URL]`
 
 | Argument / Flag | Description |
 |---|---|
@@ -1014,6 +1025,7 @@ Otherwise, for example in a pipe, or with `--print`, only the response goes to s
 | `uncommitted` | Review staged, unstaged, and untracked changes. |
 | `commit [SHA]` | Review the changes of one commit; `SHA` can be any commit ref (default: `HEAD`). |
 | `--deep` | Select the deep reviewers in the table above. |
+| `--resume` | Assess an open PR/MR from its remote history, then choose how to continue. |
 | `--watch` | Watch an open PR/MR, review updates and automatically post verified thread actions. Interactive only. |
 | `-p, --print` | Print only the response, even in a terminal. |
 | `-h, --help` | Show the help message and exit. |

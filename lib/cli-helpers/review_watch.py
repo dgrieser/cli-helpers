@@ -112,7 +112,7 @@ def wait_for_activity(request, state, progress, clock=time):
                 progress("Review comment edited")
             elif delta:
                 progress("Review thread changed")
-        elif quiet_since is None and (complete or "pending" in state):
+        elif quiet_since is None and ((complete and not state.get("reviewed")) or "pending" in state):
             # A resolution may have completed the review, or a concurrent change
             # may have interrupted a batch without touching a tracked thread.
             quiet_since = now
@@ -183,6 +183,9 @@ PLAN = record({"head_sha": {"type": "string"}, "complete": {"type": "boolean"},
 
 def update_prompt(batch, context):
     parts = [INSTRUCTIONS]
+    if "resolvable" in context:
+        parts.append("Only resolve root IDs listed in resolvable. Leave other reviewers' threads "
+                     "open and reply only when there is useful information to add.")
     if batch["before"] != batch["head"]:
         before, head = batch["before"], batch["head"]
         if not all(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha) for sha in (before, head)):
@@ -301,12 +304,17 @@ def process_update(work, request, review, progress):
     # Otherwise even the last reply may call for action on an existing thread.
     if "pending" in state or followups or not batch["complete"] or any(not t["resolved"] for t in threads.values()):
         context = context_for(snapshot, batch, state)
+        if state.get("resumed"):
+            context["resolvable"] = request.own_threads(snapshot["existing_comments"])
         # Include small remote patches for anchoring. Large reviews can inspect
         # the same ranges directly in the checkout.
         if sum(len(f["diff"]) for f in snapshot["files"]) <= 96000:
             context["files"] = snapshot["files"]
         plan = review(update_prompt(batch, context))
         actions = validated_actions(request, snapshot, batch, plan)
+        if "resolvable" in context and any(item["action"] == "resolve" and item["root"] not in context["resolvable"]
+                                           for item, _ in actions):
+            raise ValueError("Cannot resolve another reviewer's thread")
         if request.snapshot() != snapshot:
             progress("Request changed during review. Discarding stale actions.")
             return
@@ -357,6 +365,7 @@ def process_update(work, request, review, progress):
             snapshot = latest
         history[-1]["actions"] = plan["actions"]
     state.pop("pending", None)
+    state.pop("reviewed", None)
     state.update(head=batch["head"], threads=threads, answered=sorted(answered), followups=followups)
     save(path, state)
     if batch["complete"] and all_addressed(threads, answered, followups):

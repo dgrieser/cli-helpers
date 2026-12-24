@@ -58,6 +58,9 @@ Targets:
 
 Options:
     -R, --repo REPO     Select a repository, even one named like a target
+    --resume            Assess an open PR/MR from its remote history, then
+                        choose review, watch, both or a follow-up prompt.
+                        With --print, show only the read-only assessment.
     --watch             Watch all review threads and new commits, automatically
                         post verified actions and recheck (interactive only)
     --deep              Use the deep review models
@@ -188,7 +191,7 @@ completion() {
             ;;
     esac
 
-    echo "--deep --watch -p --print -h --help --bash-completion"
+    echo "--deep --resume --watch -p --print -h --help --bash-completion"
     [ -n "${repo}" ] || echo "-R --repo"
     [ -n "${mode}" ] || echo "full base uncommitted commit"
 }
@@ -308,7 +311,9 @@ run_worker() {
     fi
     trap - INT
     exit_on_disconnect
-    if [[ "${1}" = post || "${1}" = watch || "${1}" = watch-update ]]; then return "${status}"; fi
+    case "${1}" in
+        post|watch|watch-update|resume-start) return "${status}" ;;
+    esac
     case "${1}:${status}" in
         *:0|review:2|recheck:2) ;;
         *) return "${status}" ;;
@@ -1182,6 +1187,53 @@ clean_request_checkout() {
        "$(git rev-parse --verify HEAD)" = "${1}" ]]
 }
 
+resume_request() {
+    local tier=review text status
+    local -a remote=("${pr_provider}" "${pr_host}" "${pr_path}" "${pr_number}" "${pr_url}")
+    [ "${initial_deep}" = off ] || tier=review-deep
+    while true; do
+        review_title "Assessing"
+        progress "Assessing ${pr_ref} (${pr_url})"
+        run_worker assess "${tier}" "${standard_profile}" "${linked_target}" "${remote[@]}" </dev/null || return $?
+        if [ "${print}" = 1 ]; then
+            print_answer
+            return 0
+        fi
+        show_answer
+        progress "Watch can automatically post comments, reply and resolve threads."
+        while true; do
+            review_title "After assessment"
+            resume_action="$(prompt-select --prompt 'Next:' --no-abort-message \
+                'review-watch=Review and watch' 'review=Review only' 'watch=Watch only' \
+                'followup=Prompt' 'quit=Quit' </dev/tty)" || return 0
+            case "${resume_action}" in
+                quit) return 0 ;;
+                followup)
+                    text="$(ask_followup)" || continue
+                    [ -n "${text//[[:space:]]/}" ] || continue
+                    review_title "Answering follow-up"
+                    run_worker assess-prompt "${tier}" "${standard_profile}" <<< "${text}" && show_answer
+                    ;;
+                review-watch|review|watch)
+                    review_title "Checking request"
+                    run_worker resume-start "${resume_action}" "${remote[@]}" </dev/null
+                    status=$?
+                    if [ "${status}" = 3 ]; then
+                        progress "Request changed. Refreshing assessment."
+                        clean_request_checkout "$(jq -er .snapshot.target.head_sha "${work_dir}/assessment.json")" ||
+                            { error "Assessment checkout changed."; return 1; }
+                        request_checkout
+                        [ -n "${pr_url}" ] || { error "Request closed."; return 1; }
+                        break
+                    fi
+                    return "${status}"
+                    ;;
+                *) return 1 ;;
+            esac
+        done
+    done
+}
+
 watch_and_pull() {
     local before expected status tier=review initial_head=""
     local -a remote=("${pr_provider}" "${pr_host}" "${pr_path}" "${pr_number}" "${pr_url}")
@@ -1362,12 +1414,24 @@ review_finished() {
 
 interactive_loop() {
     local action comments_available copy_available
-    local text
+    local text first_action=""
 
     review_finished
+    if [ "${resume_action}" = review-watch ]; then
+        if [[ -n "${reviewed_head}" && "${pr_approved}" = 0 ]]; then
+            first_action=watch
+        else
+            rm -f "${work_dir}/resume-watch.json"
+        fi
+    fi
     while true; do
         echo 1>&2
-        action="$(ask_next)" || return 0
+        if [ -n "${first_action}" ]; then
+            action="${first_action}"
+            first_action=""
+        else
+            action="$(ask_next)" || return 0
+        fi
         case "${action}" in
             copy)
                 review_title "Copying response"
@@ -1514,6 +1578,8 @@ linked_mode=""
 linked_target=""
 print=0
 start_watch=0
+resume=0
+resume_action=""
 after_review=nothing
 standard_profile="${CODE_REVIEW_PROFILE:-${CODEX_REVIEW_PROFILE:-}}"
 initial_deep=off
@@ -1535,6 +1601,7 @@ while [ "${#}" -gt 0 ]; do
         -h|--help) usage ;;
         --deep) initial_deep=on ;;
         --watch) start_watch=1 ;;
+        --resume) resume=1 ;;
         -p|--print) print=1 ;;
         -R|--repo)
             [ -z "${repository}" ] || fail "Choose one repository"
@@ -1572,6 +1639,12 @@ command -v jq >/dev/null 2>&1 || fail "jq not found"
 # Without a terminal on both ends, there is nobody to answer the menu.
 if [ "${print}" -eq 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
     print=1
+fi
+if [ "${resume}" = 1 ]; then
+    [ "${start_watch}" = 0 ] || fail "Choose either --resume or --watch"
+    [ -z "${mode}" ] || fail "--resume requires an open PR or MR"
+    [[ -z "${repository}" || "${repository}" =~ /(-/merge_requests|pull)/[1-9][0-9]*(/|[?#]|$) ]] ||
+        fail "--resume expects an open PR or MR URL"
 fi
 if [ "${start_watch}" = 1 ]; then
     [ "${print}" = 0 ] || fail "--watch requires an interactive terminal"
@@ -1652,6 +1725,14 @@ pr_remote_url=""
 pr_branch=""
 
 start_review_title
+if [[ "${resume}" = 1 && -z "${repository}" ]]; then
+    find_pull_request
+    [ -n "${pr_url}" ] || fail "--resume requires an open PR or MR"
+    repository="${pr_url}"
+    # Resume in a private request checkout even when discovered from a branch.
+    pr_remote=origin
+    pr_branch=""
+fi
 if [ -n "${repository}" ]; then
     [ "${mode}" != uncommitted ] || fail "Run code-review uncommitted directly in the checkout to review local edits"
     # A caller such as a Git hook can pin Git to a different work tree even after cd.
@@ -1665,6 +1746,15 @@ elif [ -n "${title_fd}" ]; then
 fi
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"
 
+if [ "${resume}" = 1 ]; then
+    [[ "${linked_mode}" = base && -n "${pr_url}" ]] || fail "--resume requires an open PR or MR"
+    resume_request || exit $?
+    case "${resume_action}" in
+        review|review-watch) ;;
+        watch) start_watch=1 ;;
+        *) exit 0 ;;
+    esac
+fi
 if [ "${start_watch}" = 1 ]; then
     find_pull_request
     [ -n "${pr_url}" ] || fail "--watch requires an open PR or MR"
