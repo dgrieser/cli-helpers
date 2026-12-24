@@ -953,7 +953,7 @@ Run `code-review` without a repository argument to review the current checkout i
 
 Every explicit repository or URL uses a fresh temporary copy with pushes disabled. Local branches start at their committed tip using `git-worktree add --isolate` when available. Other targets use an independent Git checkout. Pulls affect only the copy. To review uncommitted changes, run `code-review uncommitted` in the original checkout.
 
-On interactive exit, including Ctrl-C, `code-review` asks whether to delete the isolated worktree. Press Enter to delete it or type `n` to keep it at the printed temporary path. Private review files are removed either way. Non-interactive runs automatically remove clean copies and keep any with uncommitted changes.
+On interactive exit outside Auto, including Ctrl-C, `code-review` asks whether to delete the isolated worktree. Press Enter to delete it or type `n` to keep it at the printed temporary path. Private review files are removed either way. Auto and non-interactive runs automatically remove clean copies and keep any with uncommitted changes.
 
 Paste a GitHub pull request or GitLab merge request URL to review that request, including requests from forks. Links to tabs or comments select the whole request. The command reads the head and base from `gh` or `glab` and reviews their diff in a temporary checkout. It reuses objects and the remote URL from a matching local repository when possible and otherwise fetches over HTTP(S).
 
@@ -969,7 +969,7 @@ Reviewer progress, commands and timings appear in muted grey below the action pi
 
 Interactive terminal titles follow the format `repo @ branch • MR !34 • Watching — code-review --deep --watch`. Request links use the source branch. Detached checkouts without a branch show the short commit ID. The request label appears only when a PR or MR is known. Only command-line flags follow `code-review`. The current prompt replaces the activity while a picker is open. On terminals that support saving titles, the previous title returns on exit, including Ctrl-C. `--print` leaves the title alone.
 
-For an open PR/MR, the **After review** picker appears while reviewers work. Without a request link, `gh` or `glab` looks for the request on the current branch's upstream remote (else `origin`). **Nothing** is the default. Move to the first row and press **Tab** to cycle through **Draft**, **Post** and **Approve/Post**. Press **Enter** to choose. Esc or leaving the picker open until the review finishes takes no action.
+For an open PR/MR, the **After review** picker appears while reviewers work. Without a request link, `gh` or `glab` looks for the request on the current branch's upstream remote (else `origin`). **Nothing** is the default. Move to the first row and press **Tab** to cycle through **Draft**, **Post**, **Approve/Post** and, on eligible branch reviews, **Auto**. Press **Enter** to choose. Esc or leaving the picker open until the review finishes takes no action.
 
 **Draft** prepares comments for confirmed findings. **Post** publishes them immediately. **Approve/Post** publishes comments when there are findings or approves a clean review without a second prompt, subject to the same revision checks as manual approval. Incomplete reviews and results that don't match the selection return to the regular menu.
 
@@ -984,6 +984,12 @@ After assessment, choose the next step.
 
 Both review options refresh the assessment if the request changed before selection. Both Watch options track all review threads, can publish verified comments and replies, and only resolve threads started by the authenticated user.
 
+Use `code-review --auto [URL]` to run the assessment, review, publication and Watch steps automatically in a terminal. Like Resume, Auto can discover the current branch's request and starts in an isolated checkout. It sends the assessment to both reviewers, verifies their findings, posts new comments, replies to incomplete fixes and resolves verified fixes on your own threads. It approves and exits only after a complete clean review with matching revisions and no outstanding threads or uncertain actions. Failed reviews and failed writes stop Auto.
+
+Auto uses the same quiet periods as Watch. Each batch triggers one full review with the current discussions and earlier decisions. The initial review counts as round one. Waiting, assessment and verifying the reviewers' answers do not spend extra rounds. After five rounds with work outstanding, Auto asks whether to continue for another five. Set `--rounds N` to change the size of each budget. With `--deep`, the last review in each budget uses standard models, including a one-round budget.
+
+To enable **Auto** during a review, select it on the first row and enter a positive round count. Press Enter to accept the default of 5 or the value of `--rounds`. The same default applies if the review finishes while the count prompt is open. Esc cancels the selection. The review already running counts as round one and keeps its current models. Auto continues in the same checkout, so choosing it on a local branch permits Watch to fast-forward that branch.
+
 Use `code-review --watch` on a clean branch or `code-review --watch URL` with an open PR/MR to track all review threads and new commits. Choosing **Watch** after posting tracks the threads posted during that review and new commits. Both modes **automatically publish verified comments, replies and resolutions**. The **After watch and review** picker controls only the final full review. If the picker closes without a selection, it returns during that review. Keep the terminal open. Ctrl-C cancels the watch.
 
 Watch polls every 15 seconds using `gh` or `glab`. Each update, including an edit to a tracked comment, restarts the quiet period. The terminal shows the remaining time.
@@ -992,7 +998,7 @@ Watch polls every 15 seconds using `gh` or `glab`. Each update, including an edi
 - Once every tracked thread has a new reply or is resolved, **one quiet minute** is enough. Watch evaluates outstanding replies before the full recheck. A new review comment or a reply requesting further work keeps the watch open. The CLI records its own actions so they do not trigger another incremental review.
 - The full review includes the current discussions and the earlier decisions. Only the full review can lead to approval. With no tracked threads, clean commits keep Watch running.
 
-After a successful manual or automatic approval, the menu offers only **Prompt** and **Quit**. All other reviews use the regular menu.
+Outside Auto, after a successful approval the menu offers only **Prompt** and **Quit**. All other reviews use the regular menu.
 
 - **Copy response** copies the latest answer to the clipboard with `clip` and returns to the menu.
 - **Draft PR #N comments** / **Draft MR !N comments** asks only the primary reviewer to draft and revise comments on confirmed findings. The reviewer checks suggested fixes against the current remote diff and skips similar or resolved issues in existing discussions. The preview shows the target, head, new-side ranges and short German prose. **Show suggestions** reveals replacement code. Findings that need a broader fix can use a plain-text comment on a relevant added line. Select a subset, edit prose or request revisions, then check the new preview. Choose **Post** to publish the previewed comments.
@@ -1014,7 +1020,7 @@ The startup line begins with `Deep reviewing` when deep mode is on. Press Tab on
 
 Otherwise, for example in a pipe, or with `--print`, only the response goes to stdout. Progress stays on stderr. If a second opinion or verification fails, the command warns on stderr and keeps the primary reviewer's report. Incomplete reports exit with status 2 in print mode and cannot be used for approval. If the initial primary review fails, the command exits with status 1.
 
-**Usage:** `code-review [--deep] [--print | --watch] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]`, `code-review [--deep] [--print | --watch] URL` or `code-review [--deep] [--print] --resume [URL]`
+**Usage:** `code-review [--deep] [--print | --watch] [REPO] [full | base [BRANCH] | uncommitted | commit [SHA]]`, `code-review [--deep] [--print | --watch] URL`, `code-review [--deep] [--print] --resume [URL]` or `code-review [--deep] --auto [--rounds N] [URL]`
 
 | Argument / Flag | Description |
 |---|---|
@@ -1025,6 +1031,8 @@ Otherwise, for example in a pipe, or with `--print`, only the response goes to s
 | `uncommitted` | Review staged, unstaged, and untracked changes. |
 | `commit [SHA]` | Review the changes of one commit; `SHA` can be any commit ref (default: `HEAD`). |
 | `--deep` | Select the deep reviewers in the table above. |
+| `--auto` | Assess, review, publish verified actions, watch and approve automatically. Interactive only. |
+| `--rounds N` | Positive number of Auto reviews before asking to continue. Defaults to 5. |
 | `--resume` | Assess an open PR/MR from its remote history, then choose how to continue. |
 | `--watch` | Watch an open PR/MR, review updates and automatically post verified thread actions. Interactive only. |
 | `-p, --print` | Print only the response, even in a terminal. |
@@ -1037,6 +1045,8 @@ code-review                  # Review what the repository state suggests
 code-review cli-helpers      # Resolve the name with git-find-repo
 code-review ../project base main
 code-review --deep 'https://github.com/owner/project/pull/42'
+code-review --auto           # Take over the current branch's open review
+code-review --deep --auto --rounds 3 'https://github.com/owner/project/pull/42'
 code-review --print 'https://gitlab.example/team/project/-/merge_requests/17/diffs'
 code-review base             # Review changes against the default branch
 code-review base main        # Review changes against main

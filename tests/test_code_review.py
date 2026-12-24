@@ -83,6 +83,8 @@ if Path(sys.argv[0]).name == "codex":
         assert params["threadId"] == thread
         if method == "review/start":
             name, prompt = "codex", json.dumps(params["target"])
+            with (log / "tiers").open("a") as out:
+                print(profile, file=out)
         else:
             assert method == "turn/start"
             prompt = params["input"][0]["text"]
@@ -94,7 +96,7 @@ if Path(sys.argv[0]).name == "codex":
                 assert params["outputSchema"]["type"] == "object"
                 name = "draft"
             elif params.get("outputSchema") and "actions" in params["outputSchema"]["properties"]:
-                name = "verify-update"
+                name = "auto-act" if prompt.startswith("Turn the verified full review") else "verify-update"
             elif prompt.startswith("Review independently. Read only."):
                 name = "update"
             elif prompt.startswith("Does this retained review"):
@@ -130,9 +132,11 @@ if Path(sys.argv[0]).name == "codex":
             text = "Assessment answer"
         if name == "update":
             text = "Update checked"
-        if name == "verify-update":
+        if name in ("verify-update", "auto-act"):
             target = json.loads((log / "snapshot").read_text())["target"]
             actions = json.loads(os.environ.get("UPDATE_ACTIONS", "[]"))
+            if name == "auto-act" and os.environ.get("AUTO_FIX") and (log / "posted").exists():
+                actions = [dict(action="resolve", root="42", evidence="Verified fix")]
             text = json.dumps(dict(head_sha=os.environ.get("UPDATED_HEAD",target["head_sha"]),
                                   complete=True, actions=actions))
         if name == "classification":
@@ -140,7 +144,10 @@ if Path(sys.argv[0]).name == "codex":
         if name in ("verify", "reverify", "followup") and params.get("outputSchema"):
             assert "outcome" in params["outputSchema"]["properties"]
             key = "FOLLOWUP_OUTCOME" if name == "followup" else "OUTCOME"
-            text = json.dumps(dict(outcome=os.environ.get(key,"findings"), report=text))
+            outcome = os.environ.get(key, "findings")
+            if os.environ.get("AUTO_FIX") and (log / "posted").exists():
+                outcome = "clean"
+            text = json.dumps(dict(outcome=outcome, report=text))
         if name == "verify" and os.environ.get("EMPTY_VERIFICATION"):
             text = "   "
         emit(id=i, result={"turn":{"id":str(i)}})
@@ -165,6 +172,9 @@ if Path(sys.argv[0]).name == "claude":
         prompts = [sys.stdin.read()]
     for prompt in prompts:
         name = "advice" if prompt.startswith("Give a second opinion") else "claude"
+        if name == "claude":
+            with (log / "claude-models").open("a") as out:
+                print(args[args.index("--model")+1], file=out)
         if prompt.startswith("Check again"):
             name = "claude-recheck"
         if prompt.startswith("Review independently. Read only."):
@@ -944,6 +954,8 @@ elif "--method" in args:
     assert not open("choices").read().startswith("post")
     open("posted","w").write(os.fdopen(3).read())
     response={"notes":[{"id":42}]}
+elif args[3]=="user":
+    response={"id":123}
 elif "diffs" in args[3]:
     response=data["files"]
 elif "approvals" in args[3]:
@@ -952,6 +964,11 @@ elif "discussions" in args[3]:
     changed = os.path.exists("change-discussion") and os.path.exists("draft.args")
     response=[dict(id="discussion14",notes=[dict(id=14,system=False,resolved=True,
                                                  body="New comment" if changed else "Already raised")])]
+    if os.environ.get("AUTO_REPLIES"):
+        reviews = open("calls").read().splitlines().count("verify") if os.path.exists("calls") else 0
+        response[0]["notes"][0]["resolved"] = reviews >= int(os.environ["AUTO_REPLIES"])
+        for i in range(reviews):
+            response[0]["notes"].append(dict(id=15+i,system=False,body="Review update "+str(i)))
     if os.environ.get("RESUME_REPLY"):
         response[0]["notes"][0]["resolved"] = False
         if os.path.exists("verify.args"):
@@ -960,10 +977,13 @@ elif "discussions" in args[3]:
         response[0]["notes"][0]["body"] = "Updated during assessment"
     if os.path.exists("posted"):
         notes=[dict(id=42,system=False,resolved=os.path.exists("resolved"),body="Review finding")]
+        if os.environ.get("AUTO_FIX"):
+            notes[0]["author"] = dict(id=123)
+            notes[0]["body"] = json.load(open("posted"))["body"]
         if not os.environ.get("COMMIT_ONLY") or os.path.exists("later-reply"):
             notes.append(dict(id=43,system=False,body="Fixed"))
         response.append(dict(id="discussion42", notes=notes))
-        if os.environ.get("LATER_REPLY") and os.path.exists("verify-update.args"):
+        if os.environ.get("AUTO_FIX") or os.environ.get("LATER_REPLY") and os.path.exists("verify-update.args"):
             open("later-reply","w").close()
 else:
     response=dict(sha=data["target"]["head_sha"],state="opened",web_url=url,diff_refs=data["refs"])
@@ -2122,4 +2142,128 @@ def test_resume_only_resolves_threads_started_by_current_user(tmp_path):
             patch.object(request, "api", return_value={"id": 1}), patch.object(request, "resolve") as resolve:
         with pytest.raises(ValueError, match="another reviewer"):
             watch.process_update(tmp_path, request, review, print)
+        resolve.assert_not_called()
+
+
+def run_auto(repo, *options, status=0):
+    (repo / "choices").write_text("quit\n")
+    command = shlex.join([str(ROOT / "code-review"), "--auto", *options, URL])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=25)
+    assert result.returncode == status, result.stdout
+    assert not (repo / "menus").exists() and not (repo / "start-menus").exists()
+    return result.stdout
+
+
+@pytest.mark.parametrize("args", [("--rounds", "0"), ("--rounds=-1",), ("--rounds", "x"),
+                                  ("--rounds",), ("--auto", "--print")])
+def test_invalid_auto_options(repo, args):
+    result = run(*args)
+    assert result.returncode == 1 and ("--rounds" in result.stderr or "interactive terminal" in result.stderr)
+    assert not (repo / "calls").exists()
+
+
+@pytest.mark.parametrize("outcome", ["clean", "findings", "incomplete"])
+def test_auto_single_round(resume_request, monkeypatch, outcome):
+    repo, _, head = resume_request
+    monkeypatch.setenv("OUTCOME", outcome)
+    if outcome == "findings":
+        finding = dict(suggestion(), action="new_comment", root=None, evidence="Empty list")
+        monkeypatch.setenv("UPDATE_ACTIONS", json.dumps([finding]))
+        monkeypatch.setenv("COMMIT_ONLY", "1")
+    stub(repo, "prompt-yes-no", 'echo "$1" >> "$LOG/questions"; exit 1')
+    output = run_auto(repo, "--deep", "--rounds", "1", status=2 if outcome == "incomplete" else 0)
+    assert "Review assessment" in output and "Auto round 1 of 1" in output
+    assert (repo / "tiers").read_text().splitlines() == ["review"]
+    assert all("Prior work" in (repo / f"{name}.prompt").read_text() for name in ("codex", "claude"))
+    assert (repo / "approved").exists() == (outcome == "clean")
+    assert (repo / "posted").exists() == (outcome == "findings")
+    assert not Path((repo / "codex.cwd").read_text()).exists()
+    if outcome == "clean":
+        assert (repo / "approved").read_text() == head
+    if outcome == "findings":
+        assert "Posted " in output
+        assert (repo / "questions").read_text().splitlines() == ["Continue Auto for another 1 round?"]
+    else:
+        assert not (repo / "questions").exists()
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_auto_rounds_and_replies_during_review(resume_request, fast_watch, monkeypatch, renew):
+    repo, _, _ = resume_request
+    monkeypatch.setenv("OUTCOME", "clean")
+    monkeypatch.setenv("AUTO_REPLIES", "50")
+    options = ["--rounds=2"] if renew else []
+    stub(repo, "prompt-yes-no", 'echo "$1" >> "$LOG/questions"\n' +
+         ('[[ $(wc -l < "$LOG/questions") == 1 ]]' if renew else "exit 1"))
+    output = run_auto(repo, "--deep", *options)
+    tiers = (repo / "tiers").read_text().splitlines()
+    assert tiers == (["review-deep", "review"] * 2 if renew else ["review-deep"] * 4 + ["review"])
+    assert (repo / "questions").read_text().splitlines() == (
+        ["Continue Auto for another 2 rounds?"] * 2 if renew else ["Continue Auto for another 5 rounds?"])
+    assert "Request changed during review" in output and "Review update 0" in (repo / "claude.prompt").read_text()
+    assert (repo / "calls").read_text().splitlines().count("assess") == 1
+    assert not any((repo / name).exists() for name in ("auto-act.args", "approved", "posted", "resolved"))
+
+
+@pytest.mark.parametrize("answer, rounds", [("2\r", 2), ("\r", 5), ("", 5)])
+def test_select_auto_during_review(resume_request, answer, rounds):
+    pexpect = pytest.importorskip("pexpect")
+    repo, _, head = resume_request
+    (repo / "bin/prompt-select").unlink()
+    (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+    env = dict(os.environ, NO_COLOR="1", PROGRESS_DURING="codex", PROGRESS_COMMAND="Waiting", OUTCOME="clean")
+    with pexpect.spawn(str(ROOT / "code-review"), [URL], env=env, encoding="utf-8", timeout=10,
+                       dimensions=(30, 120)) as child:
+        child.expect_exact("❯ 2  Nothing")
+        child.send("1\t\t\t\r")
+        child.expect_exact("❯ 1  Auto MR !1")
+        child.expect_exact("Auto rounds")
+        if answer:
+            child.send(answer)
+            child.expect_exact(f"Auto MR !1 (post, watch and approve) ({rounds})")
+        (repo / "finish").touch()
+        child.expect_exact(f"Auto round 1 of {rounds} (current review)")
+        child.expect_exact("Approved MR !1.")
+        child.expect(pexpect.EOF)
+    assert child.exitstatus == 0
+    assert (repo / "approved").read_text() == head
+    assert (repo / "tiers").read_text().splitlines() == ["review"]
+
+
+def test_auto_posts_watches_resolves_and_approves(resume_request, monkeypatch, fast_watch):
+    repo, _, head = resume_request
+    monkeypatch.setenv("AUTO_FIX", "1")
+    monkeypatch.setenv("COMMIT_ONLY", "1")
+    finding = dict(suggestion(), action="new_comment", root=None, evidence="Empty list")
+    monkeypatch.setenv("UPDATE_ACTIONS", json.dumps([finding]))
+    output = run_auto(repo, "--rounds", "2", "--deep")
+    assert output.index("Posted ") < output.index("Watching MR") < output.index("Resolved thread 42")
+    assert "Approved MR !1." in output and (repo / "approved").read_text() == head
+    assert (repo / "tiers").read_text().splitlines() == ["review-deep", "review"]
+    assert (repo / "claude-models").read_text().splitlines() == ["claude-fable-5-2", "claude-opus-5-5"]
+    assert (repo / "calls").read_text().splitlines().count("auto-act") == 2
+    assert all("Fixed" in (repo / f"{name}.prompt").read_text() for name in ("codex", "claude"))
+
+
+@pytest.mark.parametrize("case", ["open", "uncertain", "other", "stale", "failure"])
+def test_auto_approval_blockers(tmp_path, case):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    data = snapshot()
+    data["existing_comments"] = [dict(id=10, thread=10, discussion_id="discussion10",
+                                      resolved=case != "open" and case != "other", body="Issue")]
+    actions = []
+    if case == "other":
+        actions = [dict(action="resolve", root="10", evidence="Fixed")]
+    elif case == "uncertain":
+        actions = [dict(action="uncertain", root="10")]
+    watch.save(tmp_path / "context.json", dict(outcome="clean"))
+    plan = dict(head_sha=HEAD, complete=case != "failure", actions=actions)
+    latest = dict(data, existing_comments=[]) if case == "stale" else data
+    with patch.object(watch, "check_checkout"), patch.object(request, "snapshot", side_effect=[data, latest]), \
+            patch.object(request, "own_threads", return_value=[]), patch.object(request, "resolve") as resolve:
+        if case in ("other", "failure"):
+            with pytest.raises(ValueError, match="another reviewer|Incomplete"):
+                watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, print)
+        else:
+            assert not watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, print)
         resolve.assert_not_called()

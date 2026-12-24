@@ -29,14 +29,14 @@ Without a target, the review is chosen from the repository state:
   - on any other branch: the changes against the default branch
 
 In a terminal with an open PR/MR, press Tab on Draft while the review runs
-to cycle through Post and Approve/Post. Nothing is the default.
+to cycle through Post, Approve/Post and Auto. Nothing is the default.
 Post publishes comments for confirmed findings. Approve/Post also approves
 a complete review with no findings and matching revisions.
 With findings, Tab on Draft or Check again offers manual approval when
 available. Selecting Approve submits it without another prompt once the
 revision checks pass. A stale manual approval offers to fetch the latest
 request and check again. After approval, the menu offers only Prompt and Quit.
-On interactive exit, including Ctrl-C, confirm whether to delete the
+On interactive exit outside Auto, including Ctrl-C, confirm whether to delete the
 isolated worktree (default yes). Answer no to keep it at the printed path.
 Otherwise, or with --print, only the response goes to stdout.
 
@@ -58,6 +58,10 @@ Targets:
 
 Options:
     -R, --repo REPO     Select a repository, even one named like a target
+    --auto              Assess, review, post, watch and approve a clean PR/MR.
+                        Requires a terminal. Ask before extending the budget.
+    --rounds N          Reviews per Auto budget (default 5). With --deep, the
+                        last review in each budget uses standard models.
     --resume            Assess an open PR/MR from its remote history, then
                         choose review, watch, both or a follow-up prompt.
                         With --print, show only the read-only assessment.
@@ -148,11 +152,15 @@ list_branches() {
 # Arguments: the word before the cursor, then the command line words after the
 # command name, the last one being the word that is completed.
 completion() {
-    local prev="${1}" word repo="" mode="" expect_repo=0 path
+    local prev="${1}" word repo="" mode="" expect_repo=0 expect_rounds=0 path
     shift
 
     [ "${#}" -gt 0 ] && set -- "${@:1:$(( ${#} - 1 ))}"
     for word in "${@}"; do
+        if [ "${expect_rounds}" = 1 ]; then
+            expect_rounds=0
+            continue
+        fi
         if [ "${expect_repo}" = 1 ]; then
             repo="${word}"
             expect_repo=0
@@ -160,11 +168,13 @@ completion() {
         fi
         case "${word}" in
             -R|--repo) expect_repo=1 ;;
+            --rounds) expect_rounds=1 ;;
             full|base|uncommitted|commit) mode="${word}" ;;
             -*) ;;
             *) [ -n "${mode}" ] || repo="${word}" ;;
         esac
     done
+    [ "${expect_rounds}" = 0 ] || { echo 5; return; }
     # Completion must never clone a repository, switch branches or open a picker.
     if [ "${expect_repo}" = 1 ] || { [ -z "${repo}" ] && [ -z "${mode}" ]; }; then
         git-find-repo --list 2>/dev/null | cut -f1 | grep -E '^[[:alnum:]_./#-]+$'
@@ -191,7 +201,7 @@ completion() {
             ;;
     esac
 
-    echo "--deep --resume --watch -p --print -h --help --bash-completion"
+    echo "--deep --resume --watch --auto --rounds -p --print -h --help --bash-completion"
     [ -n "${repo}" ] || echo "-R --repo"
     [ -n "${mode}" ] || echo "full base uncommitted commit"
 }
@@ -211,20 +221,31 @@ exit_on_disconnect() {
 
 ask_after_review() {
     local choice="${work_dir}/after-review" status running_title="${current_title}"
+    local cycle="comments|post-direct|approve-post"
+    local -a options=() actions=()
+    if [ "${auto_eligible}" = 1 ]; then
+        cycle+="|auto"
+        options=(--number-for auto "Auto rounds" "${rounds}")
+        actions=("auto=Auto ${pr_ref} (post, watch and approve)")
+    fi
     # prompt-select keeps the live log after an early choice. It switches
     # back to the running title as soon as the picker closes.
     review_title "${1%:}"
     prompt-select --prompt "${1}" --default nothing --no-abort-message \
         --until-readable 3 --progress-fd 4 --follow-progress --follow-title "${running_title}" \
-        --cycle "comments|post-direct|approve-post" \
+        --cycle "${cycle}" "${options[@]}" \
         "comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments" \
-        "approve-post=Approve/Post ${pr_ref} comments" "nothing=Nothing" \
+        "approve-post=Approve/Post ${pr_ref} comments" "${actions[@]}" "nothing=Nothing" \
         </dev/tty >"${choice}" 3<"/dev/fd/${ready}" 4<&"${review_log}"
     status=$?
     if [ "${status}" = 130 ]; then
         interrupt_review 130
     elif [ "${status}" = 0 ]; then
         after_review="$(cat "${choice}")"
+        if [[ "${after_review}" =~ ^auto:([1-9][0-9]{0,8})$ ]]; then
+            rounds="${BASH_REMATCH[1]}"
+            after_review=auto
+        fi
     fi
 }
 
@@ -248,10 +269,10 @@ session_request() {
     # the duplicate via /dev/fd to avoid inheriting its close-on-exec flag.
     exec {ready}<&"${REVIEW_SESSION[0]}" || return 1
     if [ "${1}" = watch ]; then
-        ask_after_review "After watch and review:"
+        auto_eligible=1 ask_after_review "After watch and review:"
     # The first watch batch may finish before a choice. Offer the picker
     # during the full review unless an explicit choice (including Nothing) exists.
-    elif [[ "${1}" != followup && -n "${pr_url}" &&
+    elif [[ ( "${1}" = review || "${1}" = recheck ) && "${auto_mode}" = 0 && -n "${pr_url}" &&
             ( "${start_watch}" = 0 || ! -s "${work_dir}/after-review" ) ]]; then
         ask_after_review "After review:"
     fi
@@ -272,7 +293,7 @@ run_worker() {
     trap 'interrupt_review 129' HUP
     trap 'interrupt_review 130' INT
     trap 'interrupt_review 143' TERM
-    if [[ "${print}" = 0 && ( "${1}" = review || "${1}" = recheck ||
+    if [[ "${print}" = 0 && ( "${1}" = review || "${1}" = recheck || "${1}" = auto-act ||
         ( "${1}" = watch && "${start_watch}" = 1 && ! -s "${work_dir}/watch-state.json" ) ||
         ( "${1}" = followup && -n "${REVIEW_SESSION_PID:-}" ) ) ]]; then
         session_request "${@}"
@@ -312,7 +333,7 @@ run_worker() {
     trap - INT
     exit_on_disconnect
     case "${1}" in
-        post|watch|watch-update|resume-start) return "${status}" ;;
+        post|watch|watch-update|auto-prepare|auto-act|resume-start) return "${status}" ;;
     esac
     case "${1}:${status}" in
         *:0|review:2|recheck:2) ;;
@@ -345,7 +366,7 @@ clean_tracking_branch() {
 # or full) with no tracked changes in the working tree, before and after, as
 # only then can approval apply. A failed review clears them.
 run_review() {
-    local operation="${1}" deep="${2}" reviewing=Reviewing head="" base="" tier=review status branch=""
+    local operation="${1}" deep="${2}" reviewing=Reviewing head="" base="" tier=review status branch="" auto_eligible=0
     shift 2
     if [ "${deep}" = on ]; then
         reviewing="Deep reviewing"
@@ -367,6 +388,7 @@ run_review() {
                 ;;
         esac
     fi
+    [[ -z "${head}" || -z "${base}" ]] || auto_eligible=1
     reviewed_head=""
     reviewed_base=""
     if [[ "${print}" = 0 && "${start_watch}" = 0 ]]; then
@@ -1203,9 +1225,13 @@ resume_request() {
         progress "Watch can automatically post comments, reply and resolve threads."
         while true; do
             review_title "After assessment"
-            resume_action="$(prompt-select --prompt 'Next:' --no-abort-message \
-                'review-watch=Review and watch' 'review=Review only' 'watch=Watch only' \
-                'followup=Prompt' 'quit=Quit' </dev/tty)" || return 0
+            if [ "${auto_mode}" = 1 ]; then
+                resume_action=review-watch
+            else
+                resume_action="$(prompt-select --prompt 'Next:' --no-abort-message \
+                    'review-watch=Review and watch' 'review=Review only' 'watch=Watch only' \
+                    'followup=Prompt' 'quit=Quit' </dev/tty)" || return 0
+            fi
             case "${resume_action}" in
                 quit) return 0 ;;
                 followup)
@@ -1239,6 +1265,10 @@ watch_and_pull() {
     local -a remote=("${pr_provider}" "${pr_host}" "${pr_path}" "${pr_number}" "${pr_url}")
     before="$(git rev-parse --verify HEAD)" || return 1
     clean_request_checkout "${before}" || { error "Watch requires the original clean checkout and remote."; return 1; }
+    if [[ "${auto_mode}" = 1 && "${before}" != "${reviewed_head}" ]]; then
+        error "Checkout changed before watch. Auto stopped."
+        return 1
+    fi
     [ "${active_deep:-${initial_deep}}" = off ] || tier=review-deep
     [ "${linked_mode}" != base ] || initial_head="${before}"
     progress "Watching ${pr_ref} every 15s. Updates can post comments, reply or resolve threads. Ctrl-C cancels."
@@ -1251,8 +1281,12 @@ watch_and_pull() {
         [ "${status}" != 2 ] || continue
         [ "${status}" = 0 ] || return 1
         before="${expected}"
-        review_title "Reviewing updates"
-        run_worker watch-update "${remote[@]}" "${tier}" "${standard_profile}" </dev/null || return 1
+        if [ "${auto_mode}" = 1 ]; then
+            run_worker auto-prepare "${remote[@]}" </dev/null || return 1
+        else
+            review_title "Reviewing updates"
+            run_worker watch-update "${remote[@]}" "${tier}" "${standard_profile}" </dev/null || return 1
+        fi
         if ! clean_request_checkout "${before}"; then
             rm -f "${work_dir}/watch-full.json"
             error "Checkout changed during watch. Skipping review."
@@ -1399,8 +1433,61 @@ review_again() {
     run_review review "${deep}" "${review_args[@]}"
 }
 
+# Auto spends one round per full review. Assessment, publication and waiting
+# do not consume rounds. Fresh sessions let both reviewers change models.
+auto_loop() {
+    local auto_deep="${1}" status count deep round=1
+    local -a remote=("${pr_provider}" "${pr_host}" "${pr_path}" "${pr_number}" "${pr_url}")
+    # Auto owns the baseline from now on, including when selected during Resume.
+    rm -f "${work_dir}/resume-watch.json"
+    while true; do
+        if [ "${auto_mode}" = 0 ]; then
+            # The picker opted in during an already running review.
+            auto_mode=1
+            progress "Auto round 1 of ${rounds} (current review)"
+        else
+            deep="${auto_deep}"
+            [ "${round}" != "${rounds}" ] || deep=off
+            progress "Auto round ${round} of ${rounds}"
+            run_review review "${deep}" "${review_args[@]}"
+            status=$?
+            case "${status}" in 0|2) show_answer ;; esac
+            [ "${status}" = 0 ] || return "${status}"
+        fi
+        if [ -z "${reviewed_head}" ] || ! clean_request_checkout "${reviewed_head}"; then
+            error "Auto requires a successful branch review and the original clean checkout."
+            return 1
+        fi
+        review_title "Checking review actions"
+        run_worker auto-act "${remote[@]}" "${reviewed_head}" "${reviewed_base}" </dev/null
+        status=$?
+        if [ "${status}" = 0 ]; then
+            approve_pull_request
+            status=$?
+            # A push racing the final revision check belongs to the next round.
+            [ "${status}" = 2 ] || return "${status}"
+        elif [ "${status}" != 3 ]; then
+            return "${status}"
+        fi
+        if [ "${round}" = "${rounds}" ]; then
+            count="${rounds} rounds"
+            [ "${rounds}" != 1 ] || count="1 round"
+            review_title "Continue Auto?"
+            prompt-yes-no "Continue Auto for another ${count}?" </dev/tty || return 0
+            round=0
+        fi
+        watch_and_pull || return 1
+        detect_mode && resolve_review || return 1
+        ((round += 1))
+    done
+}
+
 review_finished() {
     show_answer
+    if [ "${after_review}" = auto ]; then
+        auto_loop "${active_deep}"
+        exit $?
+    fi
     comments_available=1
     copy_available=1
     case "${after_review}:${outcome}" in
@@ -1578,6 +1665,8 @@ linked_mode=""
 linked_target=""
 print=0
 start_watch=0
+auto_mode=0
+rounds=5
 resume=0
 resume_action=""
 after_review=nothing
@@ -1601,6 +1690,16 @@ while [ "${#}" -gt 0 ]; do
         -h|--help) usage ;;
         --deep) initial_deep=on ;;
         --watch) start_watch=1 ;;
+        --auto) auto_mode=1 ;;
+        --rounds|--rounds=*)
+            if [ "${1}" = --rounds ]; then
+                shift
+                rounds="${1}"
+            else
+                rounds="${1#*=}"
+            fi
+            [[ "${rounds}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "--rounds requires a positive integer of at most nine digits"
+            ;;
         --resume) resume=1 ;;
         -p|--print) print=1 ;;
         -R|--repo)
@@ -1640,11 +1739,18 @@ command -v jq >/dev/null 2>&1 || fail "jq not found"
 if [ "${print}" -eq 0 ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
     print=1
 fi
+resume_flag=--resume
+if [ "${auto_mode}" = 1 ]; then
+    [ "${print}" = 0 ] || fail "--auto requires an interactive terminal"
+    [[ "${resume}" = 0 && "${start_watch}" = 0 ]] || fail "--auto already includes --resume and --watch"
+    resume=1
+    resume_flag=--auto
+fi
 if [ "${resume}" = 1 ]; then
     [ "${start_watch}" = 0 ] || fail "Choose either --resume or --watch"
-    [ -z "${mode}" ] || fail "--resume requires an open PR or MR"
+    [ -z "${mode}" ] || fail "${resume_flag} requires an open PR or MR"
     [[ -z "${repository}" || "${repository}" =~ /(-/merge_requests|pull)/[1-9][0-9]*(/|[?#]|$) ]] ||
-        fail "--resume expects an open PR or MR URL"
+        fail "${resume_flag} expects an open PR or MR URL"
 fi
 if [ "${start_watch}" = 1 ]; then
     [ "${print}" = 0 ] || fail "--watch requires an interactive terminal"
@@ -1681,7 +1787,7 @@ cleanup() {
     # Private answers and drafts must go even when the checkout is kept.
     rm -rf -- "${work_dir}"
     if [ -n "${isolated_checkout}" ] && [ -d "${isolated_checkout}" ]; then
-        if [[ "${print}" = 0 && "${disconnected}" = 0 && -t 1 ]]; then
+        if [[ "${print}" = 0 && "${auto_mode}" = 0 && "${disconnected}" = 0 && -t 1 ]]; then
             printf 'Isolated worktree: %s\n' "${isolated_checkout}" >&2
             isolated_checkout_clean || echo "Warning: worktree may contain uncommitted changes." >&2
             review_title "Confirm worktree cleanup"
@@ -1727,7 +1833,7 @@ pr_branch=""
 start_review_title
 if [[ "${resume}" = 1 && -z "${repository}" ]]; then
     find_pull_request
-    [ -n "${pr_url}" ] || fail "--resume requires an open PR or MR"
+    [ -n "${pr_url}" ] || fail "${resume_flag} requires an open PR or MR"
     repository="${pr_url}"
     # Resume in a private request checkout even when discovered from a branch.
     pr_remote=origin
@@ -1747,7 +1853,7 @@ fi
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"
 
 if [ "${resume}" = 1 ]; then
-    [[ "${linked_mode}" = base && -n "${pr_url}" ]] || fail "--resume requires an open PR or MR"
+    [[ "${linked_mode}" = base && -n "${pr_url}" ]] || fail "${resume_flag} requires an open PR or MR"
     resume_request || exit $?
     case "${resume_action}" in
         review|review-watch) ;;
@@ -1767,6 +1873,10 @@ else
 fi
 resolve_review || exit 1
 
+if [ "${auto_mode}" = 1 ]; then
+    auto_loop "${initial_deep}"
+    exit $?
+fi
 run_review review "${initial_deep}" "${review_args[@]}"
 status=$?
 start_watch=0

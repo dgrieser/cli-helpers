@@ -408,9 +408,11 @@ def run_reviews(work, session, tier, profile, args, second=claude, recheck=False
     scope, target, prompt = review_prompt(args)
     watched = work / "watch-full.json"
     discussion = ""
+    reviewed = work / "reviewed-request.json"
+    reviewed.unlink(missing_ok=True)
     if watched.exists():
         context = json.loads(watched.read_text())
-        watched.unlink()
+        watched.replace(reviewed)
         review_watch.check_checkout(context["target"]["head_sha"])
         discussion = "\n\n" + review_watch.FULL + "\n" + json.dumps(context, ensure_ascii=False)
         if "handoff" in context:
@@ -499,6 +501,17 @@ def serve(work):
                         second = candidate_claude
                 elif session is None:
                     raise RuntimeError("No current review session")
+                elif role == "auto-act":
+                    *remote, head, base = args
+
+                    def decide(question):
+                        plan = run_reviewer("Codex actions", session.turn, question, schema=review_watch.PLAN)
+                        if not plan:
+                            raise RuntimeError("Could not verify review actions. Auto stopped.")
+                        return json.loads(plan)
+
+                    ready = review_watch.auto_act(work, PullRequest(*remote), head, base, decide, watch_progress)
+                    status = 0 if ready else 3
                 elif role == "recheck":
                     tier, override, *target = args
                     status = run_reviews(work, session, tier, review_profile(tier, override), target,
@@ -622,6 +635,9 @@ def main():
         return 0
     if role == "watch":
         watch(work, sys.argv[3:])
+        return 0
+    if role == "auto-prepare":
+        review_watch.process_update(work, PullRequest(*sys.argv[3:]), None, watch_progress)
         return 0
     if role == "watch-update":
         *remote, tier, override = sys.argv[3:]

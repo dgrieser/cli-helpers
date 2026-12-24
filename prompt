@@ -994,6 +994,43 @@ def run_select(term, theme, prompt, header, items, rows, selection, pointer, ind
         term.flush()
 
 
+def select_number(term, theme, progress, label, default):
+    """Ask for a positive count while the selected job is still running."""
+    renderer = Renderer(term)
+    digits = ''
+    term.write(HIDE_CURSOR)
+    try:
+        while True:
+            size = term.size()
+            line = paint_prompt(theme, label, default) + ' ' + digits + '▏'
+            progress.draw(renderer, [truncate(line, max(1, size[0] - 1))], size)
+            if not term.reader.buffer:
+                event = progress.wait(size, keyboard=True)
+                if event == 'done':
+                    return default
+                if event == 'redraw':
+                    continue
+            key, char = term.read_key()
+            if key == 'ctrl-c':
+                raise KeyboardInterrupt
+            if key in ('esc', 'eof', 'ctrl-d'):
+                return None
+            if key == 'enter':
+                if not digits or re.fullmatch('[1-9][0-9]{0,8}', digits):
+                    return digits or default
+                term.write('\a')
+            elif key == 'backspace':
+                digits = digits[:-1]
+            elif key in ('ctrl-u', 'ctrl-w'):
+                digits = ''
+            elif key == 'char' and char in '0123456789':
+                digits += char
+    finally:
+        renderer.clear()
+        term.write(SHOW_CURSOR)
+        term.flush()
+
+
 def scroll_line(text, cursor, available):
     # keep the cursor inside the visible part of an over-long line
     start = 0
@@ -1563,11 +1600,17 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
             chosen = rows[choice][selection[choice]]
             key, title = items[chosen]
             display = title + ('  (' + key + ')' if args.show_keys and key != title else '')
+            result = select_result(args.returns, items, chosen)
+            if args.number_for and key == args.number_for[0]:
+                number = select_number(term, theme, progress, *args.number_for[1:])
+                if number is None:
+                    sys.exit(1)
+                display += ' (' + number + ')'
+                result += ':' + number
             if prompt:
                 term.write(paint_prompt(theme, prompt) + ' ')
             term.write(theme.paint('result', display) + '\r\n')
             term.flush()
-            result = select_result(args.returns, items, chosen)
         else:
             prompt_display = paint_prompt(theme, prompt_base, args.default_hint)
             line = run_complete(term, theme, prompt, prompt_display, prompt_char, provider, args.prefill, args.ignore_case, args.substring, height, menu_label)
@@ -1649,6 +1692,8 @@ def main():
     parser.add_argument('--show-keys', action='store_true', help='Show the item keys next to the titles in select mode')
     parser.add_argument('--filter', action='store_true', help='Select mode only: typing filters the list (every word has to appear in an item, in any order, ignoring case) instead of the j/k, g/G, q and digit shortcuts; Backspace/Ctrl-W/Ctrl-U edit the filter, Esc clears it and aborts once it is empty')
     parser.add_argument('--cycle', action='append', default=[], metavar='KEY|KEY[|KEY...]', help='Select mode only: collapse the named items into one row that Tab (Shift-Tab backwards) cycles through, so a set of variants stays one line long; the row sits where the first of its items was and selecting it returns the one it currently shows. Items are named by key, title or number; repeatable for several groups')
+    parser.add_argument('--number-for', nargs=3, metavar=('KEY', 'LABEL', 'DEFAULT'),
+                        help='With --progress-fd, ask for a positive count after selecting KEY. Return KEY:COUNT, using DEFAULT on completion.')
     parser.add_argument('--multi', '-m', action='store_true', help='Select mode only: check any number of items (Space toggles the one under the cursor, a toggles all) and print the checked ones, one per line, on Enter; nothing checked prints nothing. Not with --filter or --cycle')
     parser.add_argument('--checked', action='append', default=[], metavar='ITEM', help='With --multi: start with this item checked, named by key, title or number; repeatable')
     parser.add_argument('--header-lines', dest='header_lines', type=int, default=0, help='Select mode only: treat the first n items as a header, printed above the list, aligned with the item titles and not selectable; suppresses the default prompt')
@@ -1770,6 +1815,11 @@ def main():
         parser.error('--until-readable requires select mode')
     if args.progress_fd is not None and args.until_readable is None:
         parser.error('--progress-fd requires --until-readable')
+    if args.number_for:
+        if args.progress_fd is None or args.multi or args.returns != 'key':
+            parser.error('--number-for requires single selection with --progress-fd and --return key')
+        if not re.fullmatch('[1-9][0-9]{0,8}', args.number_for[2]):
+            parser.error('--number-for requires a positive default of at most nine digits')
     if args.follow_progress and args.progress_fd is None:
         parser.error('--follow-progress requires --progress-fd')
     if args.follow_title and not args.follow_progress:
