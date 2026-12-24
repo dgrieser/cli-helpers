@@ -905,6 +905,44 @@ aish /usr/local/bin/my-script
 aish ./new-tool
 ```
 
+### `claude-artifact-export`
+Exports a Claude whiteboard or HTML page using desktop Google Chrome. Chrome starts off screen on a virtual display with a temporary copy of your profile. If a login or Cloudflare check blocks the export, the tool reopens that copy on your desktop so you can finish the check. It closes Chrome and removes the copy afterwards. PNG export and screenshot validation use Pillow (`python3-pil`).
+
+**Usage** `claude-artifact-export [OPTIONS] ARTIFACT`
+
+Accepts a short ID, a UUID, or a `claude.ai/artifact/…` or `claude.ai/code/artifact/…` URL with or without `https://`. Quote shared links in your shell. Chrome receives the share key and page fragment. The logged URL and source URL in exported metadata omit them.
+
+| Format | Result |
+|---|---|
+| `auto` (default) | For boards, try Claude’s PNG download, searchable HTML, a screenshot of the rendered board, then complete JSON. For pages, prefer the published HTML. |
+| `png` | Click **Artifact options → Export → PNG**. If unavailable, fit the drawn board to the window and capture its drawing area. Both images cover the current page only. |
+| `html` | Render board documents as searchable HTML covering all populated pages. If the database is unavailable, embed a native PNG and warn. HTML page artifacts use the published `index.html`. |
+| `json` | Save the database documents loaded by the viewer. Fails if queries or cursor pages are missing, the reported document count exceeds the captured count, or no collection was captured. |
+| `zip` | Collect available outputs from one Chrome session. See the archive contents below. |
+
+A whiteboard ZIP includes `board.png`, `board.html`, `data.json`, any retrieved picture files under `_blob/`, and `manifest.json`. A page ZIP includes `page/index.html`, verified companion files at their relative paths, and database JSON when available. The manifest lists the files, how they were produced, and any omissions. For example, if the board renders while database requests fail, the ZIP can contain a PNG and an image-only HTML file. The tool warns and omits `data.json`. Use `--strict -f zip` when you need all three board formats.
+
+Claude’s viewer can show cached content. Native PNGs may shrink large boards or leave web embeds blank. Searchable HTML approximates arrows, skips unsupported shapes such as stickers, and uses placeholders for live embeds and unavailable pictures. The raw JSON covers the collections the viewer queries. Server features of interactive pages may still need Claude.
+
+| Argument / flag | Description |
+|---|---|
+| `-f`, `--format auto\|png\|html\|json\|zip` | Choose an export format. With `auto` or no format, a known output extension selects that format. |
+| `--strict` | Disable fallback formats and screenshot substitution. Reject a ZIP with missing requested outputs or assets. |
+| `-o`, `--output FILE` | Write to a file or `-` for binary-safe stdout. By default, use the title and actual extension, adding a number if needed. Diagnostics go to stderr. |
+| `-p`, `--profile NAME` | Copy the named Chrome profile or profile directory. Defaults to the last used profile. |
+| `-c`, `--clean` | Start with an empty Chrome profile. |
+| `-t`, `--timeout SECONDS` | Time budget for loading and export, including any visible login. Defaults to 180 seconds. |
+
+**Examples**
+
+```bash
+claude-artifact-export https://claude.ai/artifact/9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export -o board.zip claude.ai/artifact/9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export -o board.html 9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export --strict -f png 44d00f3f-02d6-4ca8-9b03-a25f5e84b5ae
+claude-artifact-export -f json -o board.json 9VqtAfPgutH1QyxZKZ7eHj
+```
+
 ### `claude-session`
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Claude CLI.
 
@@ -2182,7 +2220,7 @@ An empty `subjectPrefix` sends the subjects without a prefix.
 | `--since YYYY-MM-DD` | `list`, `download`, `send`: only the invoices from this date on. |
 | `-o, --output DIR` | `download`: folder for the PDFs (default: the Downloads folder, `xdg-user-dir DOWNLOAD`), created when missing. |
 | `--profile PROFILE` | Chrome profile folder (default: `Default`). |
-| `--user-data-dir DIR` | Chrome user data folder (default: `~/.config/google-chrome`). |
+| `--user-data-dir DIR` | Chrome user data folder (default: `google-chrome` in `$CHROME_CONFIG_HOME`, else `$XDG_CONFIG_HOME`, else `~/.config`). |
 
 **Examples:**
 ```bash
