@@ -1232,6 +1232,18 @@ def test_watch_stops_on_persistent_errors_or_missing_threads():
         sleep.assert_not_called()
 
 
+def test_github_duplicate_check_ignores_diff_offsets():
+    request = PullRequest("github", "example", "team/repo", "1", URL)
+    data = snapshot()
+    outdated = dict(path="file.py", line=None, position=3, body=suggestion()["prose"])
+    data["existing_comments"].append(outdated)
+    assert request.payload(data, suggestion())["line"] == 4
+
+    data["existing_comments"].append(dict(outdated, line=3, position=10))
+    with pytest.raises(ValueError, match="already exists at line 3"):
+        request.payload(data, suggestion())
+
+
 def test_repeated_comment_after_manual_edit():
     request = PullRequest("gitlab", "gitlab.example", "team/repo", "1", URL)
     data = snapshot()

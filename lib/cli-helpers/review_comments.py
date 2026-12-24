@@ -223,7 +223,8 @@ class PullRequest:
         # The coordinator checks meaning across all conversations. An exact
         # match on the same line is also cheap to catch after a manual edit.
         for existing in snapshot["existing_comments"]:
-            position = existing.get("position") or {}
+            # GitHub's position is a diff offset. Only GitLab stores line data there.
+            position = {} if self.github else existing.get("position") or {}
             existing_path = existing.get("path") or position.get("new_path")
             line = existing.get("line") or position.get("new_line")
             if existing_path == path and line is not None and start <= line <= end:
