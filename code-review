@@ -18,8 +18,10 @@ Check again reviews the auto-detected target in the current session.
 Repeat starts a fresh review with the selected target and settings.
 After a clean branch review, both offer to run git pull --ff-only first
 (default yes) if the same branch is clean and has an upstream.
-After posting, Tab on Check again offers to watch the PR/MR in Codex,
-then automatically pull and recheck in the same reviewer sessions.
+After posting, press Enter to watch the PR/MR or Tab for Check again.
+Watch reviews updates after 5 quiet minutes. It can post comments, reply
+and resolve threads automatically. Once all tracked threads have replies
+or resolutions, 1 quiet minute triggers a full recheck.
 
 Without a target, the review is chosen from the repository state:
   - uncommitted changes (staged, unstaged, untracked): those changes
@@ -30,8 +32,10 @@ In a terminal with an open PR/MR, press Tab on Draft while the review runs
 to cycle through Post and Approve/Post. Nothing is the default.
 Post publishes comments for confirmed findings. Approve/Post also approves
 a complete review with no findings and matching revisions.
-Afterwards Tab on Draft cycles through Post and Approve. Manual approval
-requires confirmation.
+With findings, Tab on Draft or Check again offers manual approval when
+available. Selecting Approve submits it without another prompt once the
+revision checks pass. A stale manual approval offers to fetch the latest
+request and check again. After approval, the menu offers only Prompt and Quit.
 On interactive exit, including Ctrl-C, confirm whether to delete the
 isolated worktree (default yes). Answer no to keep it at the printed path.
 Otherwise, or with --print, only the response goes to stdout.
@@ -54,8 +58,8 @@ Targets:
 
 Options:
     -R, --repo REPO     Select a repository, even one named like a target
-    --watch             Start by watching existing PR/MR review threads,
-                        then pull and review (interactive only)
+    --watch             Watch all review threads and new commits, automatically
+                        post verified actions and recheck (interactive only)
     --deep              Use the deep review models
     -p, --print         Print only the response, even in a terminal
     -h, --help          Display this help
@@ -92,21 +96,24 @@ start_review_title() {
     printf '\033[22;2t' >&"${title_fd}"
 }
 
-set_title_repo() {
+set_checkout_title() {
     [ -n "${title_fd}" ] || return 0
-    # Repository names and remote metadata must not terminate the OSC string.
-    local repo="${1##*/}"
-    repo="${repo//[^[:print:]]/}"
-    title_prefix="${repo:+${repo} · }code-review · "
+    local root="${1}" common
+    # A linked worktree's directory can be named after its branch.
+    common="$(git -C "${root}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+    [[ "${common}" != */.git ]] || root="${common%/.git}"
+    title_repo="${root##*/}"
+    title_branch="${2:-$(git -C "${1}" rev-parse --short HEAD 2>/dev/null)}"
 }
 
 review_title() {
     [ -n "${title_fd}" ] || return 0
-    title_activity="${1}"
-    if [ -n "${pr_url}" ]; then
-        title_activity+=" · ${pr_ref//[^[:print:]]/}"
-    fi
-    printf '\033]2;%s%s\a' "${title_prefix}" "${title_activity}" >&"${title_fd}"
+    # Repository names and remote metadata must not terminate the OSC string.
+    local context="${title_repo//[^[:print:]]/}"
+    [ -z "${title_branch}" ] || context+=" @ ${title_branch//[^[:print:]]/}"
+    [ -z "${pr_url}" ] || context+=" • ${pr_ref//[^[:print:]]/}"
+    current_title="${context:+${context} • }${1} — ${title_command}"
+    printf '\033]2;%s\a' "${current_title}" >&"${title_fd}"
 }
 
 restore_review_title() {
@@ -200,14 +207,12 @@ exit_on_disconnect() {
 }
 
 ask_after_review() {
-    local choice="${work_dir}/after-review" status
+    local choice="${work_dir}/after-review" status running_title="${current_title}"
     # prompt-select keeps the live log after an early choice. It switches
     # back to the running title as soon as the picker closes.
-    if [ -n "${title_fd}" ]; then
-        printf '\033]2;%sChoose action · %s\a' "${title_prefix}" "${title_activity}" >&"${title_fd}"
-    fi
+    review_title "${1%:}"
     prompt-select --prompt "${1}" --default nothing --no-abort-message \
-        --until-readable 3 --progress-fd 4 --follow-progress --follow-title "${title_prefix}${title_activity}" \
+        --until-readable 3 --progress-fd 4 --follow-progress --follow-title "${running_title}" \
         --cycle "comments|post-direct|approve-post" \
         "comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments" \
         "approve-post=Approve/Post ${pr_ref} comments" "nothing=Nothing" \
@@ -241,7 +246,10 @@ session_request() {
     exec {ready}<&"${REVIEW_SESSION[0]}" || return 1
     if [ "${1}" = watch ]; then
         ask_after_review "After watch and review:"
-    elif [[ "${1}" != followup && -n "${pr_url}" && "${start_watch}" = 0 ]]; then
+    # The first watch batch may finish before a choice. Offer the picker
+    # during the full review unless an explicit choice (including Nothing) exists.
+    elif [[ "${1}" != followup && -n "${pr_url}" &&
+            ( "${start_watch}" = 0 || ! -s "${work_dir}/after-review" ) ]]; then
         ask_after_review "After review:"
     fi
     if [ "${interrupt_status}" = 0 ]; then
@@ -262,7 +270,7 @@ run_worker() {
     trap 'interrupt_review 130' INT
     trap 'interrupt_review 143' TERM
     if [[ "${print}" = 0 && ( "${1}" = review || "${1}" = recheck ||
-        ( "${1}" = watch && "${start_watch}" = 1 ) ||
+        ( "${1}" = watch && "${start_watch}" = 1 && ! -s "${work_dir}/watch-state.json" ) ||
         ( "${1}" = followup && -n "${REVIEW_SESSION_PID:-}" ) ) ]]; then
         session_request "${@}"
         status=$?
@@ -300,7 +308,7 @@ run_worker() {
     fi
     trap - INT
     exit_on_disconnect
-    if [[ "${1}" = post || "${1}" = watch ]]; then return "${status}"; fi
+    if [[ "${1}" = post || "${1}" = watch || "${1}" = watch-update ]]; then return "${status}"; fi
     case "${1}:${status}" in
         *:0|review:2|recheck:2) ;;
         *) return "${status}" ;;
@@ -358,7 +366,13 @@ run_review() {
     reviewed_base=""
     if [[ "${print}" = 0 && "${start_watch}" = 0 ]]; then
         after_review=nothing
-        find_pull_request
+        # A stale approval retry must stay on the same request, even if a
+        # different request now matches the branch.
+        if [ "${operation}" = recheck-request ]; then
+            operation=recheck
+        elif [ ! -s "${work_dir}/watch-full.json" ]; then
+            find_pull_request
+        fi
     fi
     if [ "${operation}" = recheck ]; then
         review_title "Checking again"
@@ -370,7 +384,7 @@ run_review() {
     if [ "${status}" -eq 0 ] || [ "${status}" -eq 2 ]; then
         active_deep="${deep}"
         reviewed_branch="${branch}"
-        rm -f "${work_dir}/posted.jsonl"
+        rm -f "${work_dir}/posted.jsonl" "${work_dir}/watch-state.json" "${work_dir}/watch-batch.json"
         if [ "${print}" = 0 ]; then
             outcome="$(jq -r '.outcome' "${work_dir}/context.json")"
         fi
@@ -429,27 +443,32 @@ ask_repeat() {
 }
 
 ask_next() {
-    local actions="comments|post-direct"
+    local approval="" checks=recheck
     local -a cycles=() choices=()
-    [ "${copy_available}" = 0 ] || choices+=("copy=Copy response")
-    if [[ -n "${pr_url}" && "${comments_available}" = 1 && "${outcome}" = findings ]]; then
-        choices+=("comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments")
-        if [ "${pr_approved}" -eq 0 ]; then
-            actions+="|approve"
-            choices+=("approve=Approve ${pr_ref}")
+    if [ "${pr_approved}" = 0 ]; then
+        [ "${copy_available}" = 0 ] || choices+=("copy=Copy response")
+        if [[ -n "${pr_url}" && -n "${reviewed_head}" && "${outcome}" != incomplete ]]; then
+            approval="approve=Approve ${pr_ref}"
         fi
-        cycles+=(--cycle "${actions}")
-    elif [[ -n "${pr_url}" && "${pr_approved}" = 0 ]]; then
-        choices+=("approve=Approve ${pr_ref}")
-    fi
-    if [ -n "${REVIEW_SESSION_PID:-}" ]; then
-        choices+=("recheck=Check again")
-        if [ -n "${pr_url}" ] && [ -s "${work_dir}/posted.jsonl" ]; then
-            cycles+=(--cycle "recheck|watch")
-            choices+=("watch=Watch ${pr_ref}, pull and check again")
+        if [[ -n "${pr_url}" && "${comments_available}" = 1 && "${outcome}" = findings ]]; then
+            choices+=("comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments")
+            cycles+=(--cycle "comments|post-direct${approval:+|approve}")
+        elif [[ "${outcome}" = findings && -n "${approval}" ]]; then
+            # Drafting hides the comment actions but leaves the findings open.
+            checks+="|approve"
         fi
+        [ -z "${approval}" ] || choices+=("${approval}")
+        if [ -n "${REVIEW_SESSION_PID:-}" ]; then
+            if [ -n "${pr_url}" ] && [ -s "${work_dir}/posted.jsonl" ]; then
+                checks="watch|${checks}"
+                choices+=("watch=Watch ${pr_ref}, pull and check again (auto-post and resolve)")
+            fi
+            choices+=("recheck=Check again")
+            [ "${checks}" = recheck ] || cycles+=(--cycle "${checks}")
+        fi
+        choices+=("review=Repeat")
     fi
-    choices+=("review=Repeat" "followup=Prompt" "quit=Quit")
+    choices+=("followup=Prompt" "quit=Quit")
     review_title "Next action"
     prompt-select --prompt "Next:" --no-abort-message "${cycles[@]}" "${choices[@]}" </dev/tty
 }
@@ -477,18 +496,25 @@ request_head_ref() {
     fi
 }
 
-# A request may come from a fork, target a release branch, or have a dirty
-# checkout. Never use the local branch name to infer either end of its diff.
-request_checkout() {
-    local head base state base_ref
-    read -r head base state base_ref < <(pull_request_refs) ||
-        fail "Could not determine the diff of ${pr_url}"
+# A request may come from a fork or target a release branch. Never use
+# the local branch name to infer either end of its diff.
+ensure_request_commits() {
+    local head="${1}" base="${2}" base_ref="${3}"
     if ! git cat-file -e "${head}^{commit}" 2>/dev/null || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-        git check-ref-format "refs/heads/${base_ref}" || fail "Invalid target branch"
-        git fetch -q --no-tags origin "$(request_head_ref)" "refs/heads/${base_ref}" || fail "Could not fetch ${pr_url}"
+        git check-ref-format "refs/heads/${base_ref}" &&
+            git fetch -q --no-tags "${pr_remote}" "$(request_head_ref)" "refs/heads/${base_ref}" || return 1
     fi
+    git merge-base "${base}" "${head}" >/dev/null
+}
+
+request_checkout() {
+    local head base state base_ref source_ref
+    read -r head base state base_ref source_ref < <(pull_request_refs) ||
+        fail "Could not determine the diff of ${pr_url}"
+    title_branch="${source_ref:-${head:0:7}}"
+    review_title "Checking out request"
+    ensure_request_commits "${head}" "${base}" "${base_ref}" || fail "Could not load the diff of ${pr_url}"
     git checkout -q --detach "${head}" || fail "Could not check out ${pr_url}"
-    git merge-base "${base}" HEAD >/dev/null || fail "Could not find the base of ${pr_url}"
     linked_mode=base
     linked_target="${base}"
     pr_remote_url="$(git remote get-url origin)" || fail "Missing request remote"
@@ -532,10 +558,10 @@ isolate_repository() {
     local -a refs=('refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
                    'refs/remotes/*:refs/remotes/*' '^refs/remotes/origin/HEAD')
     source="$(git -C "${1}" rev-parse --show-toplevel)" || fail "Not in a Git repository: ${1}"
-    set_title_repo "${source}"
-    review_title "Isolating repository"
     head="$(git -C "${source}" rev-parse --verify HEAD)" || fail "No committed HEAD in ${source}"
     branch="$(git -C "${source}" branch --show-current)" || fail "Could not read the current branch"
+    set_checkout_title "${source}" "${branch}"
+    review_title "Isolating repository"
     if [ -n "${branch}" ] && command -v git-worktree >/dev/null 2>&1; then
         main="$(git -C "${source}" worktree list --porcelain | sed -n '1s/^worktree //p')"
         checkout="$(WORKSPACE="${main}" WORKSPACE_WORKTREE="${temp_dir}/worktrees" \
@@ -672,7 +698,7 @@ select_repository() {
         repository="${url}"
         pr_host="$(remote_host "${root}")"
         pr_path="$(remote_path "${root}")"
-        set_title_repo "${pr_path}"
+        title_repo="${pr_path##*/}"
         case "${ref}" in
             pull/*|merge_requests/*)
                 [ -z "${mode}" ] || fail "A request link already selects the review target"
@@ -729,8 +755,10 @@ find_pull_request() {
     # A linked request remains the only candidate, even on a detached HEAD.
     [ "${linked_mode}" != base ] || return 0
     pr_provider="" pr_host="" pr_path="" pr_number="" pr_url="" pr_repo="" pr_ref="" pr_approved=0
+    branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)"
+    title_branch="${branch:-$(git rev-parse --short HEAD 2>/dev/null)}"
     review_title "Finding PR/MR"
-    branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || return 0
+    [ -n "${branch}" ] || return 0
     pr_branch="${branch}"
     remote="$(git config --get "branch.${branch}.remote")"
     if [[ -z "${remote}" || "${remote}" = . || "${remote}" = "${local_upstream}" ]]; then
@@ -790,19 +818,19 @@ find_pull_request() {
     fi
 }
 
-# Head, base (target tip on GitHub, merge base on GitLab), state and target
-# branch. Read the same refs for the initial review and for approval checks.
+# Head, base (target tip on GitHub, merge base on GitLab), state, target and
+# source branch. Read the same refs for the initial review and approval checks.
 pull_request_refs() {
     local info
     if [ "${pr_provider}" = github ]; then
-        info="$(gh pr view "${pr_url}" --json headRefOid,baseRefOid,state,baseRefName)" || return 1
+        info="$(gh pr view "${pr_url}" --json headRefOid,baseRefOid,state,baseRefName,headRefName)" || return 1
     else
         info="$(glab mr view "${pr_number}" --repo "${pr_repo}" --output json)" || return 1
     fi
     jq -er '
         def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");
-        if .headRefOid then [.headRefOid,.baseRefOid,.state,.baseRefName]
-        else select(.sha == .diff_refs.head_sha) | [.sha,.diff_refs.base_sha,.state,.target_branch] end
+        if .headRefOid then [.headRefOid,.baseRefOid,.state,.baseRefName,.headRefName]
+        else select(.sha == .diff_refs.head_sha) | [.sha,.diff_refs.base_sha,.state,.target_branch,.source_branch] end
         | select((.[0] | oid) and (.[1] | oid)) | @tsv
     ' <<< "${info}"
 }
@@ -819,7 +847,7 @@ review_covers() {
     local head="${1}" base="${2}"
 
     if [ "${head}" != "${reviewed_head}" ]; then
-        error "${pr_ref} is at ${head:0:12}, the review ran on ${reviewed_head:0:12}; push or review again first"
+        error "${pr_ref} is at ${head:0:12}, but the review ran on ${reviewed_head:0:12}. Approval skipped."
         return 1
     fi
     [ "${reviewed_base}" = full ] && return 0
@@ -861,7 +889,7 @@ approve_github() {
     return 1
 }
 
-# Reads the PR/MR refs and checks that the last review covered its diff.
+# Status 2 means the request is open but the review does not cover its diff.
 check_coverage() {
     local head base state _
     if ! read -r head base state _ < <(pull_request_refs) ||
@@ -869,24 +897,17 @@ check_coverage() {
         error "Could not verify an open ${pr_ref}"
         return 1
     fi
-    review_covers "${head}" "${base}"
+    review_covers "${head}" "${base}" || return 2
 }
 
-# Approves only the reviewed commit, and only after a review that covered the
-# PR/MR diff, checked again after the confirmation (a retarget can change the
-# diff); GitLab refuses the approval itself once the head moved.
+# Verify the current PR/MR diff immediately before approving the reviewed
+# commit. GitLab refuses the approval itself if the head has moved.
 approve_pull_request() {
     local head="${reviewed_head}" out
 
     [ -n "${head}" ] || { error "Approval requires a successful clean base or full review."; return 1; }
     review_title "Checking approval"
-    check_coverage || return 1
-    if [ "${1}" != automatic ]; then
-        review_title "Confirm approval"
-        prompt-no-yes "Approve ${pr_ref} at ${head:0:12} (${pr_url})?" </dev/tty || return 0
-        review_title "Checking approval"
-        check_coverage || return 1
-    fi
+    check_coverage || return $?
     review_title "Approving"
     if [ "${pr_provider}" = github ]; then
         approve_github "${head}" || { error "Could not approve ${pr_ref}"; return 1; }
@@ -929,7 +950,7 @@ write_comment_schema() {
           "start_line": {"type": "integer"},
           "end_line": {"type": "integer"},
           "prose": {"type": "string"},
-          "replacement": {"type": "string"}
+          "replacement": {"type": ["string", "null"]}
         }
       }
     },
@@ -966,7 +987,9 @@ range in ONE visible diff hunk containing at least one added line. Provide the
 full replacement as raw text, preserving code style and indentation. Validate
 that applying it at those lines produces correct code. For GitLab ensure the
 range can be expressed using its native suggestion offsets from a diff anchor.
-Omit findings without a complete applicable fix and explain why in notes.
+When a complete fix cannot fit, use replacement null for a plain-text
+comment on one relevant added line. An empty string deletes that line.
+Only omit a confirmed defect if there is no relevant anchor. Explain in notes.
 When revising, preserve unrequested parts of the current draft that still apply.
 Keep suggestion code in replacement only. Return only the schema-defined JSON.
 EOF
@@ -990,7 +1013,7 @@ valid_comment_draft() {
                 (.target.head_sha | test("^([a-fA-F0-9]{40}|[a-fA-F0-9]{64})$"))
              end) and
             all(.comments[]; (.path | display_text) and (.prose | display_text and ([scan("\\S+")] | length <= 20) and (contains("```") | not)) and
-                (.replacement | replacement_text) and
+                (has("replacement") and (.replacement == null or (.replacement | replacement_text))) and
                 (.start_line | line) and (.end_line | line) and .start_line <= .end_line))
     ' "${1}" >/dev/null
 }
@@ -1012,7 +1035,8 @@ show_comment_draft() {
             "\n### \(.key + 1). `\($c.path):\($c.start_line)" +
             (if $c.end_line == $c.start_line then "" else "–\($c.end_line)" end) +
             "` (new side)\n\n\($c.prose)" +
-            (if $show == 0 then "" else "\n\n**Suggested replacement" +
+            (if $c.replacement == null then "\n\n_Plain-text comment_"
+             elif $show == 0 then "" else "\n\n**Suggested replacement" +
             (if $c.replacement == "" then " (empty)**" else "**" end) + "\n\n" +
             ($c.replacement | fenced("`"; "suggestion") |
                 # Show the backtick fences literally in the rendered terminal.
@@ -1149,50 +1173,113 @@ offer_pull() {
     git pull --ff-only >&2 || { error "Pull failed. Review skipped."; return 1; }
 }
 
-watch_checkout() {
+clean_request_checkout() {
     local changes branch url
     changes="$(git status --porcelain --untracked-files=normal)" || return 1
     branch="$(git branch --show-current)" || return 1
     url="$(git remote get-url "${pr_remote}")" || return 1
-    [[ -z "${changes}" && "${branch}" = "${pr_branch}" && "${url}" = "${pr_remote_url}" ]]
+    [[ -z "${changes}" && "${branch}" = "${pr_branch}" && "${url}" = "${pr_remote_url}" &&
+       "$(git rev-parse --verify HEAD)" = "${1}" ]]
 }
 
 watch_and_pull() {
-    local before head base state base_ref tier=review
+    local before expected status tier=review initial_head=""
+    local -a remote=("${pr_provider}" "${pr_host}" "${pr_path}" "${pr_number}" "${pr_url}")
     before="$(git rev-parse --verify HEAD)" || return 1
-    watch_checkout || { error "Watch requires the original clean checkout and remote."; return 1; }
-    review_title "Watching"
-    progress "Watching ${pr_ref} in Codex every 5 minutes. Ctrl-C cancels."
-    [ "${initial_deep}" = off ] || tier=review-deep
-    run_worker watch "${pr_provider}" "${pr_url}" "${tier}" "${standard_profile}" </dev/null || return 1
+    clean_request_checkout "${before}" || { error "Watch requires the original clean checkout and remote."; return 1; }
+    [ "${active_deep:-${initial_deep}}" = off ] || tier=review-deep
+    [ "${linked_mode}" != base ] || initial_head="${before}"
+    progress "Watching ${pr_ref} every 15s. Updates can post comments, reply or resolve threads. Ctrl-C cancels."
+    while true; do
+        review_title "Watching"
+        run_worker watch "${remote[@]}" "${initial_head}" </dev/null || return 1
+        expected="$(jq -er .head "${work_dir}/watch-batch.json")" || return 1
+        pull_watched_request "${before}" "${expected}"
+        status=$?
+        [ "${status}" != 2 ] || continue
+        [ "${status}" = 0 ] || return 1
+        before="${expected}"
+        review_title "Reviewing updates"
+        run_worker watch-update "${remote[@]}" "${tier}" "${standard_profile}" </dev/null || return 1
+        if ! clean_request_checkout "${before}"; then
+            rm -f "${work_dir}/watch-full.json"
+            error "Checkout changed during watch. Skipping review."
+            return 1
+        fi
+        [ ! -s "${work_dir}/watch-full.json" ] || return 0
+    done
+}
+
+pull_watched_request() {
+    local before="${1}" expected="${2}" head base state base_ref source_ref
     review_title "Checking request"
-    if ! read -r head base state base_ref < <(pull_request_refs) ||
+    if ! read -r head base state base_ref source_ref < <(pull_request_refs) ||
         [[ "${state}" != OPEN && "${state}" != opened ]]; then
         error "Could not verify an open ${pr_ref}. Skipping pull and review."
         return 1
     fi
-    if ! watch_checkout || [ "$(git rev-parse --verify HEAD)" != "${before}" ]; then
+    if ! clean_request_checkout "${before}"; then
         error "Checkout changed during watch. Skipping pull and review."
         return 1
     fi
+    # A push after the quiet period belongs to the next batch.
+    [ "${head}" = "${expected}" ] || return 2
     # Pull the request itself, including on a detached link or a branch
     # tracking the default branch instead of the PR/MR source.
     review_title "Pulling"
     git pull --ff-only --no-tags "${pr_remote}" "$(request_head_ref)" >&2 ||
         { error "Pull failed. Review skipped."; return 1; }
-    if [ "$(git rev-parse --verify HEAD)" != "${head}" ] || ! watch_checkout; then
+    if ! clean_request_checkout "${head}"; then
         error "Checkout does not match ${pr_ref} after pull. Review skipped."
         return 1
     fi
+    ensure_request_commits "${head}" "${base}" "${base_ref}" || return 1
     if [ "${linked_mode}" = base ]; then
-        if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-            git check-ref-format "refs/heads/${base_ref}" &&
-                git fetch -q --no-tags origin "refs/heads/${base_ref}" || return 1
-        fi
-        git merge-base "${base}" HEAD >/dev/null || return 1
+        title_branch="${source_ref:-${head:0:7}}"
         linked_target="${base}"
         detect_mode && resolve_review || return 1
     fi
+}
+
+# A manual approval never carries over to another revision. Refresh the
+# specific request, then let the regular After review picker decide what to do.
+prepare_request_recheck() {
+    local before head base state base_ref source_ref question
+    command -v prompt-yes-no >/dev/null || { error "prompt-yes-no not found. Cannot offer a recheck."; return 1; }
+    before="$(git rev-parse --verify HEAD)" || return 1
+    question="Fetch the latest ${pr_ref} and check again?"
+    if [ "${linked_mode}" != base ]; then
+        question="Fetch the latest ${pr_ref}, fast-forward ${pr_branch} and check again?"
+    fi
+    review_title "Check again?"
+    prompt-yes-no "${question}" </dev/tty || return 130
+    review_title "Refreshing request"
+    if ! read -r head base state base_ref source_ref < <(pull_request_refs) ||
+        [[ "${state}" != OPEN && "${state}" != opened ]]; then
+        error "Could not verify an open ${pr_ref}. Review skipped."
+        return 1
+    fi
+    if ! clean_request_checkout "${before}" ||
+        ! ensure_request_commits "${head}" "${base}" "${base_ref}" ||
+        ! clean_request_checkout "${before}"; then
+        error "Could not refresh ${pr_ref} in the original clean checkout."
+        return 1
+    fi
+    if [ "${linked_mode}" = base ]; then
+        # A request URL has a private detached checkout, including after a rebase.
+        git checkout -q --detach "${head}" || return 1
+        title_branch="${source_ref:-${head:0:7}}"
+        linked_target="${base}"
+    elif [ "${before}" != "${head}" ]; then
+        if ! git merge-base --is-ancestor "${before}" "${head}" || ! git merge --ff-only "${head}" >&2; then
+            error "Cannot fast-forward ${pr_branch} to ${pr_ref}. Review skipped."
+            return 1
+        fi
+    fi
+    clean_request_checkout "${head}" || { error "Checkout changed. Review skipped."; return 1; }
+    mode=base
+    target="${base}"
+    selection="${pr_url}"
 }
 
 review_again() {
@@ -1202,9 +1289,14 @@ review_again() {
     local mode="" target="" selection="" description="" action entry deep
     local -a entries=() review_args=()
 
-    if [ "${operation}" = recheck ]; then
-        detect_mode && resolve_review || return 1
-        run_review recheck "${active_deep}" "${review_args[@]}"
+    if [[ "${operation}" = recheck || "${operation}" = recheck-request ]]; then
+        if [ "${operation}" = recheck-request ]; then
+            prepare_request_recheck || return $?
+        else
+            detect_mode || return 1
+        fi
+        resolve_review || return 1
+        run_review "${operation}" "${active_deep}" "${review_args[@]}"
         return
     elif detect_mode && resolve_review; then
         entries+=("auto=Review ${description} (${selection})")
@@ -1262,7 +1354,7 @@ review_finished() {
     case "${after_review}:${outcome}" in
         comments:findings) draft_comments comments ;;
         post-direct:findings|approve-post:findings) draft_comments post-direct ;;
-        approve-post:clean) approve_pull_request automatic ;;
+        approve-post:clean) approve_pull_request ;;
         *) return 0 ;;
     esac
     copy_available=0
@@ -1300,12 +1392,15 @@ interactive_loop() {
                 draft_comments "${action}"
                 copy_available=0
                 ;;
-            approve)
-                approve_pull_request
-                copy_available=0
-                ;;
-            review|recheck|watch)
-                if [ "${action}" = watch ]; then
+            approve|review|recheck|watch)
+                if [ "${action}" = approve ]; then
+                    copy_available=0
+                    approve_pull_request
+                    case $? in
+                        2) action=recheck-request ;;
+                        *) continue ;;
+                    esac
+                elif [ "${action}" = watch ]; then
                     watch_and_pull || continue
                     action=recheck
                 else
@@ -1341,6 +1436,14 @@ detect_mode() {
     local branch
     local default
 
+    # A watched branch can target a release branch instead of the default.
+    if [ -s "${work_dir}/watch-full.json" ]; then
+        mode=base
+        target="$(jq -er '.refs.base_sha | select(test("^[0-9a-f]{40}([0-9a-f]{24})?$"))' \
+            "${work_dir}/watch-full.json")" || return 1
+        selection="${pr_url}"
+        return
+    fi
     if [ -n "${linked_mode}" ]; then
         mode="${linked_mode}"
         target="${linked_target}"
@@ -1414,12 +1517,15 @@ start_watch=0
 after_review=nothing
 standard_profile="${CODE_REVIEW_PROFILE:-${CODEX_REVIEW_PROFILE:-}}"
 initial_deep=off
+title_command=code-review
 if [ "${standard_profile}" = review-deep ]; then
     standard_profile=""
     initial_deep=on
 fi
 
 while [ "${#}" -gt 0 ]; do
+    # Option arguments are consumed below. Keep only the flags in invocation order.
+    [[ "${1}" != -* ]] || title_command+=" ${1}"
     case "${1}" in
         --bash-completion)
             shift
@@ -1474,7 +1580,6 @@ fi
 if [ "${print}" -eq 0 ]; then
     command -v prompt-select >/dev/null 2>&1 || fail "prompt-select not found"
     command -v prompt >/dev/null 2>&1 || fail "prompt not found"
-    command -v prompt-no-yes >/dev/null 2>&1 || fail "prompt-no-yes not found"
     command -v clip >/dev/null 2>&1 || fail "clip not found"
 fi
 
@@ -1524,8 +1629,9 @@ cleanup() {
     rm -rf -- "${temp_dir}"
 }
 title_fd=""
-title_prefix=""
-title_activity=""
+title_repo=""
+title_branch=""
+current_title=""
 trap 'cleanup; restore_review_title' EXIT
 exit_on_disconnect
 mkdir "${work_dir}" || fail "Could not create review session directory"
@@ -1554,7 +1660,7 @@ if [ -n "${repository}" ]; then
     isolated_checkout="${PWD}"
     git config remote.origin.pushurl file:///dev/null || fail "Could not disable pushes from the review checkout"
 elif [ -n "${title_fd}" ]; then
-    set_title_repo "$(git rev-parse --show-toplevel 2>/dev/null)"
+    set_checkout_title "$(git rev-parse --show-toplevel 2>/dev/null)" "$(git branch --show-current 2>/dev/null)"
     review_title "Preparing review"
 fi
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"
