@@ -906,27 +906,40 @@ aish ./new-tool
 ```
 
 ### `claude-artifact-export`
-Exports a claude.ai artifact to a local file: a whiteboard as a static HTML page, an HTML page artifact as its published `index.html`, or either as the raw JSON of its documents. claude.ai keeps artifacts behind its login and Cloudflare, and a whiteboard's content only in the artifact's database, so the tool opens the artifact in a dedicated Google Chrome window with a copy of your Chrome profile, the way [`browser-audio-record`](#browser-audio-record) does (you stay logged in; the copy is deleted afterwards), reads what the page itself loads over the DevTools protocol, and closes the window. For a page artifact it asks the artifact's own frame for its `index.html`.
+Exports a Claude whiteboard or HTML page using desktop Google Chrome. Chrome starts off screen on a virtual display with a temporary copy of your profile. If a login or Cloudflare check blocks the export, the tool reopens that copy on your desktop so you can finish the check. It closes Chrome and removes the copy afterwards. PNG export and screenshot validation use Pillow (`python3-pil`).
 
-The whiteboard page shows sections, blocks, sticky notes with their authors, texts with their marks and links, tables, arrows with labels, pen lines, pictures stored in the board, link cards and one board per page. Embedded live artifacts and uploaded pictures appear as labelled placeholders. Arrows take simple right-angle routes, so they can differ a little from the board's.
+**Usage** `claude-artifact-export [OPTIONS] ARTIFACT`
 
-The window is visible, as Cloudflare refuses headless Chrome. If claude.ai asks you to log in or shows its Cloudflare check, do it in that window; the tool says so and waits for `--timeout` seconds. Requires Google Chrome. The Chrome handling (profile copy, DevTools pipes) lives in `lib/cli-helpers/chrome_helpers.py`, shared with the other Chrome tools.
+Accepts a short ID, a UUID, or a `claude.ai/artifact/…` or `claude.ai/code/artifact/…` URL with or without `https://`. Quote shared links in your shell. Chrome receives the share key and page fragment. The logged URL and source URL in exported metadata omit them.
 
-**Usage:** `claude-artifact-export [OPTIONS] ARTIFACT`
-
-| Argument / Flag | Description |
+| Format | Result |
 |---|---|
-| `ARTIFACT` | Artifact link (`https://claude.ai/artifact/…`, a share key is dropped) or its id |
-| `-o`, `--output FILE` | File to write, `-` for stdout (default: a new file named after the artifact's title in the current directory, numbered when the name is taken) |
-| `-f`, `--format html\|json` | `html`: the page or the rendered whiteboard (default); `json`: the raw documents of every collection the page loaded |
-| `-p`, `--profile NAME` | Chrome profile to copy the login from, by name or directory (default: the last used) |
-| `-c`, `--clean` | Start with an empty Chrome profile and log in in the window |
-| `-t`, `--timeout SECONDS` | How long to wait for the artifact, a login included (default: 180) |
+| `auto` (default) | For boards, try Claude’s PNG download, searchable HTML, a screenshot of the rendered board, then complete JSON. For pages, prefer the published HTML. |
+| `png` | Click **Artifact options → Export → PNG**. If unavailable, fit the drawn board to the window and capture its drawing area. Both images cover the current page only. |
+| `html` | Render board documents as searchable HTML covering all populated pages. If the database is unavailable, embed a native PNG and warn. HTML page artifacts use the published `index.html`. |
+| `json` | Save the database documents loaded by the viewer. Fails if queries or cursor pages are missing, the reported document count exceeds the captured count, or no collection was captured. |
+| `zip` | Collect available outputs from one Chrome session. See the archive contents below. |
 
-**Examples:**
+A whiteboard ZIP includes `board.png`, `board.html`, `data.json`, any retrieved picture files under `_blob/`, and `manifest.json`. A page ZIP includes `page/index.html`, verified companion files at their relative paths, and database JSON when available. The manifest lists the files, how they were produced, and any omissions. For example, if the board renders while database requests fail, the ZIP can contain a PNG and an image-only HTML file. The tool warns and omits `data.json`. Use `--strict -f zip` when you need all three board formats.
+
+Claude’s viewer can show cached content. Native PNGs may shrink large boards or leave web embeds blank. Searchable HTML approximates arrows, skips unsupported shapes such as stickers, and uses placeholders for live embeds and unavailable pictures. The raw JSON covers the collections the viewer queries. Server features of interactive pages may still need Claude.
+
+| Argument / flag | Description |
+|---|---|
+| `-f`, `--format auto\|png\|html\|json\|zip` | Choose an export format. With `auto` or no format, a known output extension selects that format. |
+| `--strict` | Disable fallback formats and screenshot substitution. Reject a ZIP with missing requested outputs or assets. |
+| `-o`, `--output FILE` | Write to a file or `-` for binary-safe stdout. By default, use the title and actual extension, adding a number if needed. Diagnostics go to stderr. |
+| `-p`, `--profile NAME` | Copy the named Chrome profile or profile directory. Defaults to the last used profile. |
+| `-c`, `--clean` | Start with an empty Chrome profile. |
+| `-t`, `--timeout SECONDS` | Time budget for loading and export, including any visible login. Defaults to 180 seconds. |
+
+**Examples**
+
 ```bash
 claude-artifact-export https://claude.ai/artifact/9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export -o board.zip claude.ai/artifact/9VqtAfPgutH1QyxZKZ7eHj
 claude-artifact-export -o board.html 9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export --strict -f png 44d00f3f-02d6-4ca8-9b03-a25f5e84b5ae
 claude-artifact-export -f json -o board.json 9VqtAfPgutH1QyxZKZ7eHj
 ```
 
