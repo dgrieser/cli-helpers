@@ -7,13 +7,16 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "lib/cli-helpers"
-PullRequest = runpy.run_path(str(LIB / "review_comments.py"))["PullRequest"]
+with patch.object(sys, "path", [str(LIB), *sys.path]):
+    import review_watch as watch
+    from review_comments import PullRequest
 URL = "https://gitlab.example/team/repo/-/merge_requests/1"
 HEAD = "a" * 40
 
@@ -39,6 +42,8 @@ def record(name, prompt, args):
         parallel = ["wait", "advice"]
     if name in ("recheck", "claude-recheck", "reverify"):
         parallel = ["recheck", "claude-recheck"]
+    if name in ("update", "claude-update", "verify-update"):
+        parallel = ["update", "claude-update"]
     if name in parallel:
         deadline = time.monotonic() + 4
         while not all((log / (n+".args")).exists() for n in parallel):
@@ -47,7 +52,7 @@ def record(name, prompt, args):
         if name == os.environ.get("SLOW"):
             time.sleep(.15)
         (log / (name + ".done")).touch()
-    if name in ("verify", "reverify"):
+    if name in ("verify", "reverify", "verify-update"):
         assert all((log / (n+".done")).exists() for n in parallel)
     if name == "followup":
         assert (log / "advice.done").exists()
@@ -83,9 +88,10 @@ if Path(sys.argv[0]).name == "codex":
             if params.get("outputSchema") and "comments" in params["outputSchema"]["properties"]:
                 assert params["outputSchema"]["type"] == "object"
                 name = "draft"
-            elif prompt.startswith("Watch the open request"):
-                assert params["sandboxPolicy"] == {"type":"readOnly", "networkAccess":True}
-                name = "watch"
+            elif params.get("outputSchema") and "actions" in params["outputSchema"]["properties"]:
+                name = "verify-update"
+            elif prompt.startswith("Review independently. Read only."):
+                name = "update"
             elif prompt.startswith("Does this retained review"):
                 name = "classification"
             elif prompt.startswith("Check again"):
@@ -107,6 +113,13 @@ if Path(sys.argv[0]).name == "codex":
                 "wait":"READY", "followup":"More context"}.get(name)
         if name == "draft":
             text = (log / "draft.json").read_text()
+        if name == "update":
+            text = "Update checked"
+        if name == "verify-update":
+            target = json.loads((log / "snapshot").read_text())["target"]
+            actions = json.loads(os.environ.get("UPDATE_ACTIONS", "[]"))
+            text = json.dumps(dict(head_sha=os.environ.get("UPDATED_HEAD",target["head_sha"]),
+                                  complete=True, actions=actions))
         if name == "classification":
             text = "FINDINGS"
         if name in ("verify", "reverify", "followup") and params.get("outputSchema"):
@@ -115,10 +128,6 @@ if Path(sys.argv[0]).name == "codex":
             text = json.dumps(dict(outcome=os.environ.get(key,"findings"), report=text))
         if name == "verify" and os.environ.get("EMPTY_VERIFICATION"):
             text = "   "
-        if name == "watch":
-            text = os.environ.get("WATCH_RESULT", "READY")
-            if os.environ.get("DIRTY_WATCH"):
-                Path("local-change").touch()
         emit(id=i, result={"turn":{"id":str(i)}})
         if os.environ.get("PROGRESS_DURING") == name:
             emit(method="item/started", params={"threadId":thread, "item":{
@@ -143,8 +152,11 @@ if Path(sys.argv[0]).name == "claude":
         name = "advice" if prompt.startswith("Give a second opinion") else "claude"
         if prompt.startswith("Check again"):
             name = "claude-recheck"
+        if prompt.startswith("Review independently. Read only."):
+            name = "claude-update"
         record(name, prompt, args)
         responses = {"advice":"Claude advice", "claude":"Claude finding", "claude-recheck":"New Claude finding"}
+        responses["claude-update"] = "Claude checked update"
         emit(type="result", result=responses[name], is_error=name in failures)
     sys.exit(0)
 
@@ -192,6 +204,22 @@ def repo(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def fast_watch(repo, monkeypatch):
+    # Skip real time only in private CLI copies. Timer tests use a controlled clock.
+    root = repo / "fast-watch"
+    lib = root / "lib/cli-helpers"
+    lib.mkdir(parents=True)
+    shutil.copy(ROOT / "code-review", root)
+    (root / "prompt-select").symlink_to(ROOT / "prompt-select")
+    (root / "prompt").symlink_to(ROOT / "prompt")
+    for name in ("review-agents", "review_comments.py", "review-models.json"):
+        shutil.copy(LIB / name, lib)
+    (lib / "review_watch.py").write_text((LIB / "review_watch.py").read_text()
+                                         + "\nCOMPLETE_DELAY = PARTIAL_DELAY = 0\n")
+    monkeypatch.setitem(globals(), "ROOT", root)
+
+
+@pytest.fixture
 def optional_opencode(repo, monkeypatch):
     # Keep coverage of the dormant integration in a private copy with fake CLIs.
     root = repo / "opt-in"
@@ -199,7 +227,7 @@ def optional_opencode(repo, monkeypatch):
     lib.mkdir(parents=True)
     shutil.copy(ROOT / "code-review", root)
     (root / "codex-review").symlink_to("code-review")
-    for name in ("review-agents", "review_comments.py"):
+    for name in ("review-agents", "review_comments.py", "review_watch.py"):
         shutil.copy(LIB / name, lib)
     models = json.loads((LIB / "review-models.json").read_text())
     models["opencode"]["enabled"] = True
@@ -409,8 +437,9 @@ def test_short_commit_link_without_local_checkout(remote_repo, gitlab):
     assert json.loads((repo / "codex.prompt").read_text()) == {"type": "commit", "sha": head}
 
 
-def test_link_without_local_checkout_and_interactive_recheck(remote_repo):
+def test_link_without_local_checkout_and_interactive_recheck(remote_repo, monkeypatch):
     repo, base, head, _ = remote_repo
+    monkeypatch.setenv("TERM", "xterm-256color")
     stub(repo, "git-default", "echo main")
     metadata = dict(sha=head, diff_refs=dict(head_sha=head, base_sha=base), state="opened", target_branch="release")
     stub(repo, "glab", '[[ "$1 $2" == "mr view" ]] || exit 1\necho ' + shlex.quote(json.dumps(metadata)))
@@ -423,6 +452,7 @@ def test_link_without_local_checkout_and_interactive_recheck(remote_repo):
     command = shlex.join([str(ROOT / "code-review"), URL.removeprefix("https://") + "/diffs"])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], text=True, capture_output=True, timeout=12)
     assert result.returncode == 0 and "Updated report" in result.stdout, result.stdout
+    assert f"\033]2;repo @ {head[:7]} • MR !1 • Checking again — code-review\a" in result.stdout
     assert (repo / "menus").read_text().count("Approve MR !1") == 2
     assert (repo / "cleanup").read_text().splitlines() == ["Delete isolated worktree?"]
     assert not Path((repo / "codex.cwd").read_text()).exists()
@@ -515,31 +545,55 @@ def test_interactive_title_uses_repo_root_and_stays_out_of_logs(repo, monkeypatc
         assert "\033]2;" not in result.stdout and "\033[22;2t" not in result.stdout
     else:
         assert result.stdout.count("\033[22;2t") == result.stdout.count("\033[23;2t") == 1
-        assert "\033]2;my project · code-review · Reviewing\a" in result.stdout
-        assert "\033]2;my project · code-review · Next action\a" in result.stdout
+        assert "\033]2;my project @ main • Reviewing — code-review\a" in result.stdout
+        assert "\033]2;my project @ main • Next action — code-review\a" in result.stdout
         assert project.name not in result.stdout
+
+
+def test_linked_pr_title_uses_source_branch_and_flags_only(remote_repo, monkeypatch):
+    repo, base, head, _ = remote_repo
+    root = "https://github.example/team/repo"
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", root + ".git")
+    metadata = dict(headRefOid=head, baseRefOid=base, headRefName="feature/sub", baseRefName="release", state="OPEN")
+    subprocess.run(["git", "-C", repo, "update-ref", "refs/pull/23/head", head], check=True)
+    stub(repo, "gh", '[[ "$*" == *headRefName* ]] || exit 1\necho ' + shlex.quote(json.dumps(metadata)))
+    for name in ("prompt", "prompt-no-yes", "clip"):
+        stub(repo, name, "exit 1")
+    stub(repo, "prompt-select", PICKER)
+    stub(repo, "prompt-yes-no", "exit 0")
+    stub(repo, "glow", "cat")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    (repo / "choices").write_text("quit\n")
+    command = shlex.join([str(ROOT / "code-review"), "-R", root + "/pull/23", "--deep"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0, result.stdout
+    assert "\033]2;repo @ feature/sub • PR #23 • Deep reviewing — code-review -R --deep\a" in result.stdout
 
 
 @pytest.mark.parametrize("mode", ["watch", "review", "print"])
 def test_progress_tracks_terminal_width_while_idle(repo, mode):
     pexpect = pytest.importorskip("pexpect")
-    setup_merge_request(repo)
+    data = snapshot()
+    data["target"]["url"] = URL.replace("/team/", "/team/" + "path/" * 24)
+    setup_merge_request(repo, data)
     (repo / ".gitignore").write_text("*\n")
     (repo / "bin/prompt-select").unlink()
     (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
     command = "glab api " + "path/" * 34 + "discussions"
-    line = "[Codex] " + command
-    env = dict(os.environ, TERM="xterm-256color", PROGRESS_COMMAND=command, WATCH_RESULT="Test stopped",
+    line = "[Watch] Checking " + data["target"]["url"] if mode == "watch" else "[Codex] " + command
+    env = dict(os.environ, TERM="xterm-256color", PROGRESS_COMMAND=command,
                PROGRESS_DURING="watch" if mode == "watch" else "codex")
     env.pop("NO_COLOR", None)
     args = {"watch": ["--watch"], "review": ["full"], "print": ["--print", "full"]}[mode]
     activity = "Watching" if mode == "watch" else "Reviewing"
-    prefix = f"\033]2;{repo.name} · code-review · "
+    prefix = f"\033]2;{repo.name} @ main • MR !1 • "
+    suffix = " — code-review" + (" --watch" if mode == "watch" else "") + "\a"
     with pexpect.spawn(str(ROOT / "code-review"), args, encoding="utf-8", timeout=5,
                        dimensions=(16, 75), env=env) as child:
         if mode != "print":
             child.expect_exact("\033[22;2t")
-            child.expect_exact(prefix + f"Choose action · {activity} · MR !1\a")
+            prompt = "After watch and review" if mode == "watch" else "After review"
+            child.expect_exact(prefix + prompt + suffix)
         child.expect_exact("\033[38;5;245m" + line[:74] + "…\033[0m")
         if mode != "print":
             # The last redraw has the picker first and the live log below.
@@ -550,13 +604,13 @@ def test_progress_tracks_terminal_width_while_idle(repo, mode):
         if mode != "print":
             child.send("\r")
             child.expect_exact("Nothing")
-            child.expect_exact(prefix + f"{activity} · MR !1\a")
+            child.expect_exact(prefix + activity + suffix)
         child.setwinsize(16, 49)
         child.expect_exact("\033[38;5;245m" + line[:48] + "…\033[0m")
         (repo / "finish").touch()
-        child.expect_exact("Watch stopped" if mode == "watch" else "Verified report")
+        child.expect_exact("MR closed" if mode == "watch" else "Verified report")
         if mode == "review":
-            child.expect_exact(prefix + "Next action · MR !1\a")
+            child.expect_exact(prefix + "Next action" + suffix)
             child.expect_exact("Quit")
             child.send("q")
         child.expect(pexpect.EOF)
@@ -669,6 +723,7 @@ def suggestion():
 
 def snapshot():
     return dict(target=dict(url=URL, head_sha=HEAD), refs=dict(base_sha="b"*40, head_sha=HEAD, start_sha="c"*40),
+                description="Review example",
                 files=[dict(new_path="file.py", old_path="old.py", diff="@@ -2,2 +2,3 @@\n a\n+b\n c\n")],
                 existing_comments=[dict(body="Other issue")])
 
@@ -696,6 +751,134 @@ def test_native_suggestions_and_stale_preview(provider):
             assert "```suggestion:-1+1\n" in payload["body"]
     with pytest.raises(ValueError):
         request.payload(data, dict(suggestion(), end_line=5))
+    plain = dict(suggestion(), start_line=3, end_line=3, replacement=None)
+    assert request.payload(data, plain)["body"] == plain["prose"]
+    spaced = dict(plain, prose="Abstand\u00a0fehlt.", replacement='\treturn "a\u00a0b"\n')
+    body = request.payload(data, spaced)["body"]
+    assert spaced["prose"] in body and spaced["replacement"] in body
+    for control in ("\r", "\x1b", "\x85"):
+        with pytest.raises(ValueError, match="Invalid suggestion"):
+            request.payload(data, dict(spaced, replacement="a" + control + "b"))
+    assert "```suggestion" in request.payload(data, dict(plain, replacement=""))["body"]
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_native_thread_actions(provider):
+    request = PullRequest(provider, "example", "team/repo", "1", URL)
+    thread = dict(id="thread42", resolved=False, notes=[42])
+    with patch.object(request, "api", return_value={"id": 43}) as api:
+        assert request.reply("42", thread, "Problem bleibt.") == 43
+        path = "/comments/42/replies" if provider == "github" else "/discussions/thread42/notes"
+        api.assert_called_once_with(request.endpoint + path, body={"body": "Problem bleibt."})
+    result = dict(data=dict(resolveReviewThread=dict(thread=dict(id="thread42", isResolved=True))))
+    with patch.object(request, "api", return_value=result) as api:
+        request.resolve(thread)
+        if provider == "github":
+            assert api.call_args.args == ("graphql",)
+            assert api.call_args.kwargs["body"]["variables"] == {"id": "thread42"}
+        else:
+            api.assert_called_once_with(request.endpoint + "/discussions/thread42",
+                                        method="PUT", body={"resolved": True})
+
+
+@pytest.mark.parametrize("case", ["publish", "stale", "partial", "invalid", "uncertain"])
+def test_watch_actions_are_bound_to_live_threads_and_revision(tmp_path, case):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    data = snapshot()
+    notes = [dict(id=i, thread=i, discussion_id=f"thread{i}", body="Finding", resolved=False)
+             for i in [1, 2]]
+    notes.append(dict(id=3, thread=1, discussion_id="thread1", body="Fixed?", resolved=False))
+    data["existing_comments"] = notes
+    state = watch.initial_state(request, HEAD, [dict(url=URL, id=i, head_sha=HEAD) for i in [1, 2]])
+    batch = dict(head=HEAD, before=HEAD, threads=request.threads(notes), answered=[3],
+                 changes={"1": {"new_notes": [3]}}, complete=False)
+    path = tmp_path / "watch-state.json"
+    watch.save(path, state)
+    watch.save(tmp_path / "watch-batch.json", batch)
+    reply = dict(action="reply", root="1", evidence="Incomplete", prose="Problem bleibt.")
+    new = dict(suggestion(), action="new_comment", root=None, evidence="Bug", replacement=None,
+               start_line=3, end_line=3)
+    actions = [reply, new]
+    replied = notes + [dict(id=4, thread=1, discussion_id="thread1", body=reply["prose"], resolved=False)]
+    posted = replied + [dict(id=5, thread=5, discussion_id="thread5", body=new["prose"], resolved=False)]
+    snapshots = [data, data, dict(data, existing_comments=replied), dict(data, existing_comments=posted)]
+    if case == "invalid":
+        actions[-1] = dict(reply, root="99")
+    if case == "uncertain":
+        actions = [dict(action="uncertain", root="1"), dict(action="no_action", root="2")]
+    if case in ("stale", "partial"):
+        snapshots[1 if case == "stale" else 2] = dict(data, target=dict(url=URL, head_sha="b"*40))
+
+    def review(prompt):
+        assert "Fixed?" in prompt
+        return dict(head_sha=HEAD, complete=True, actions=actions)
+
+    with patch.object(watch, "check_checkout"), patch.object(request, "snapshot", side_effect=snapshots), \
+            patch.object(request, "reply", return_value=4) as send, \
+            patch.object(request, "post_inline", return_value=({"id": 5}, URL)) as post:
+        if case == "invalid":
+            with pytest.raises(ValueError, match="untracked"):
+                watch.process_update(tmp_path, request, review, print)
+        else:
+            watch.process_update(tmp_path, request, review, print)
+        assert send.call_count == int(case in ("publish", "partial"))
+        assert post.call_count == int(case == "publish")
+    assert not (tmp_path / "watch-full.json").exists()
+    if case == "publish":
+        assert post.call_args.args[0]["body"] == new["prose"]
+        saved = json.loads(path.read_text())
+        assert not saved["answered"]
+        assert not watch.changes(saved["threads"], request.threads(posted))
+        assert "5" in saved["threads"]
+    elif case == "stale":
+        assert json.loads(path.read_text()) == state
+    elif case == "partial":
+        saved = json.loads(path.read_text())
+        assert saved["history"][-1]["actions"] == [reply]
+        # Even an unrelated concurrent change must keep the unposted finding pending.
+        with patch.object(request, "poll", return_value=(HEAD, request.threads(replied))):
+            retry = watch.wait_for_activity(request, saved, print, Clock())
+        assert retry["changes"] == batch["changes"]
+
+
+def test_watch_reply_on_resolved_thread_keeps_waiting(tmp_path):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    state = watch.initial_state(request, HEAD, [dict(url=URL, id=i, head_sha=HEAD) for i in [1, 2]])
+    notes = [dict(id=1, thread=1, discussion_id="d1", resolved=True, body="Finding"),
+             dict(id=2, thread=2, discussion_id="d2", resolved=False, body="Other finding"),
+             dict(id=3, thread=2, discussion_id="d2", resolved=False, body="Fixed")]
+    reply = dict(action="reply", root="1", evidence="Missing check", prose="Problem bleibt.")
+    replied = notes + [dict(notes[0], id=4, body=reply["prose"])]
+    data = dict(snapshot(), existing_comments=notes)
+    with patch.object(request, "poll", return_value=(HEAD, request.threads(notes))):
+        batch = watch.wait_for_activity(request, state, print, Clock())
+    assert batch["complete"]
+    path = tmp_path / "watch-state.json"
+    watch.save(path, state)
+    watch.save(tmp_path / "watch-batch.json", batch)
+    with patch.object(watch, "check_checkout"), patch.object(request, "reply", return_value=4), \
+            patch.object(request, "snapshot", side_effect=[data, data, dict(data, existing_comments=replied)]):
+        watch.process_update(tmp_path, request, lambda _: dict(head_sha=HEAD, complete=True, actions=[reply]), print)
+    assert not (tmp_path / "watch-full.json").exists()
+    state = json.loads(path.read_text())
+    clock = Clock()
+    updated = replied + [dict(notes[0], id=5, body="Fixed now")]
+
+    def poll():
+        return HEAD, request.threads(replied if clock.now < 90 else updated)
+
+    with patch.object(request, "poll", side_effect=poll):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert clock.now == 150 and batch["complete"]
+    assert batch["changes"]["1"]["new_notes"] == [5]
+    watch.save(tmp_path / "watch-batch.json", batch)
+    plan = dict(head_sha=HEAD, complete=True, actions=[dict(action="resolve", root="1", evidence="Verified")])
+    with patch.object(watch, "check_checkout"), patch.object(request, "resolve") as resolve, \
+            patch.object(request, "snapshot", return_value=dict(data, existing_comments=updated)):
+        watch.process_update(tmp_path, request, lambda _: plan, print)
+    resolve.assert_not_called()
+    assert (tmp_path / "watch-full.json").exists()
+    assert not json.loads(path.read_text())["followups"]
 
 
 PICKER = """
@@ -721,19 +904,27 @@ def setup_merge_request(repo, data=None):
         "prompt-yes-no": '[[ "$1" == "Delete isolated worktree?" ]]',
         "prompt-select": PICKER,
         "glab": """python3 - "$@" 3<&0 <<'PYTHON'
-import os,sys,json
+import os,sys,json,time
+checkout = os.getcwd()
 os.chdir(os.environ["LOG"])
 data=json.load(open("snapshot"))
 url=data["target"]["url"]
 args=sys.argv[1:]
 if args[:2]==["mr", "approve"]:
+    if os.path.exists("fail-approval"):
+        sys.exit(1)
     open("approved","w").write(args[args.index("--sha")+1])
     response={}
 elif args[:2]==["mr", "view"]:
-    head = os.environ["UPDATED_HEAD"] if os.path.exists("watch.args") else data["target"]["head_sha"]
-    response=dict(sha=head, state="opened", target_branch="release", diff_refs=dict(data["refs"],head_sha=head))
+    head = os.environ["UPDATED_HEAD"] if os.path.exists("watched") else data["target"]["head_sha"]
+    response=dict(sha=head, state="opened", target_branch="release", source_branch="topic/sub",
+                  diff_refs=dict(data["refs"],head_sha=head))
 elif args[0]=="mr":
     response=[dict(state="opened",source_branch=args[args.index("--source-branch")+1],source_project_id=1,target_project_id=1,iid=1,web_url=url)]
+elif "--method" in args and args[args.index("--method")+1]=="PUT":
+    assert json.load(os.fdopen(3))==dict(resolved=True)
+    open("resolved","w").write(args[3])
+    response={"id":"discussion42"}
 elif "--method" in args:
     assert not open("choices").read().startswith("post")
     open("posted","w").write(os.fdopen(3).read())
@@ -742,9 +933,31 @@ elif "diffs" in args[3]:
     response=data["files"]
 elif "discussions" in args[3]:
     changed = os.path.exists("change-discussion") and os.path.exists("draft.args")
-    response=[dict(notes=[dict(system=False,body="New comment" if changed else "Already raised")])]
+    response=[dict(id="discussion14",notes=[dict(id=14,system=False,resolved=True,
+                                                 body="New comment" if changed else "Already raised")])]
+    if os.path.exists("posted"):
+        notes=[dict(id=42,system=False,resolved=os.path.exists("resolved"),body="Review finding")]
+        if not os.environ.get("COMMIT_ONLY") or os.path.exists("later-reply"):
+            notes.append(dict(id=43,system=False,body="Fixed"))
+        response.append(dict(id="discussion42", notes=notes))
+        if os.environ.get("LATER_REPLY") and os.path.exists("verify-update.args"):
+            open("later-reply","w").close()
 else:
     response=dict(sha=data["target"]["head_sha"],state="opened",web_url=url,diff_refs=data["refs"])
+    if os.environ.get("PROGRESS_DURING") == "watch":
+        deadline = time.monotonic() + 8
+        while not os.path.exists("finish"):
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        response["state"] = "closed"
+    if "UPDATED_HEAD" in os.environ and (os.path.exists("posted") or os.path.exists("watched") or not os.path.exists("calls")):
+        open("watched", "w").write(args[3])
+        response["sha"] = os.environ["UPDATED_HEAD"]
+        response["diff_refs"]["head_sha"] = response["sha"]
+        if os.environ.get("CLOSE_WATCH"):
+            response["state"] = "closed"
+        if os.environ.get("DIRTY_WATCH"):
+            open(os.path.join(checkout, "local-change"), "w").close()
 print(json.dumps(response))
 PYTHON"""
     }.items():
@@ -765,7 +978,7 @@ def test_draft_menu_and_approval(repo, request, deep):
     assert "Posted 1." in result.stdout, result.stdout
     last_menu = (repo / "menus").read_text().splitlines()[-1]
     assert "comments=" not in last_menu and "post-direct=" not in last_menu
-    assert "approve=" in last_menu and "copy=" not in last_menu
+    assert "--cycle watch|recheck|approve " in last_menu and "copy=" not in last_menu
     assert suggestion()["prose"] in result.stdout and suggestion()["replacement"] not in result.stdout
     assert "Already raised" in (repo / "draft.prompt").read_text()
     assert "Claude finding" in (repo / "draft.prompt").read_text()
@@ -776,6 +989,18 @@ def test_draft_menu_and_approval(repo, request, deep):
     args = json.loads((repo / "draft.args").read_text())
     assert args[0] == ("review-deep" if deep else "review")
     assert suggestion()["replacement"] in json.loads((repo / "posted").read_text())["body"]
+
+
+def test_draft_plain_text_without_suggestion(repo):
+    setup_merge_request(repo)
+    draft = json.loads((repo / "draft.json").read_text())
+    draft["comments"][0].update(start_line=3, end_line=3, replacement=None)
+    (repo / "draft.json").write_text(json.dumps(draft))
+    (repo / "choices").write_text("comments\nshow\npost\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), "full"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert "Plain-text comment" in result.stdout and "Suggested replacement" not in result.stdout
+    assert json.loads((repo / "posted").read_text())["body"] == suggestion()["prose"]
 
 
 def test_review_presets(tmp_path):
@@ -808,6 +1033,160 @@ def test_github_resolution_reaches_replies_across_pages():
         request.github_threads({"node_id": "test"}, notes)
         assert "--paginate" in cli.call_args.args[0]
     assert all(note["resolved"] and note["thread"] == 10 for note in notes)
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        assert self.now <= 750
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize("event", ["reply", "resolution", "commit"])
+def test_watch_quiet_time_after_partial_update(provider, event):
+    request = PullRequest(provider, "example", "team/repo", "1", URL)
+    posted = [dict(url=URL, id=root, head_sha=HEAD) for root in (10, 20)]
+    # One untouched thread, one watched thread and an unrelated resolved discussion.
+    resolved = {10: False, 20: event == "resolution", 30: True}
+    if provider == "github":
+        notes = [dict(id=root, node_id=str(root)) for root in resolved]
+        if event == "reply":
+            notes.append(dict(id=21, node_id="21", in_reply_to_id=20))
+        nodes = [dict(isResolved=state, comments=dict(nodes=[dict(id=str(root))]))
+                 for root, state in resolved.items()]
+        pages = [dict(data=dict(node=dict(reviewThreads=dict(nodes=nodes))))]
+    else:
+        notes = [dict(notes=[dict(id=root, system=False, resolved=state)]) for root, state in resolved.items()]
+        notes[1]["notes"].append(dict(id=21, system=event != "reply"))
+        pages = []
+    head = "b" * 40 if event == "commit" else HEAD
+    clock = Clock()
+    state = watch.initial_state(request, HEAD, posted)
+    with patch.object(request, "open_request", return_value=({"node_id": "test"}, head)), \
+            patch.object(request, "pages", return_value=notes), \
+            patch.object(subprocess, "check_output", return_value=json.dumps(pages)):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert clock.now == 300 and not batch["complete"]
+    assert batch["head"] == head and batch["before"] == HEAD
+    assert list(batch["changes"]) == ([] if event == "commit" else ["20"])
+    assert set(batch["threads"]) == {"10", "20"}
+
+
+@pytest.mark.parametrize("posted", [False, True])
+def test_watch_ignores_old_activity_and_unrelated_replies(posted):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    items = [dict(url=URL, id=10, head_sha=HEAD)] if posted else None
+    initial = {"10": dict(notes=[10], resolved=False), "20": dict(notes=[20, 21], resolved=True)}
+    unchanged = dict(initial)
+    if posted:
+        unchanged["20"] = dict(notes=[20, 21, 22], resolved=True)
+    reply = dict(unchanged, **{"10": dict(notes=[10, 11], resolved=False)})
+    clock = Clock()
+    state = watch.initial_state(request, HEAD, items)
+    with patch.object(request, "poll", side_effect=[(HEAD, initial), (HEAD, unchanged)] + [(HEAD, reply)] * 5):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert clock.now == 90 and batch["complete"]
+    assert list(batch["changes"]) == ["10"]
+
+
+@pytest.mark.parametrize("case", ["posted-root", "old-reply", "new-reply"])
+def test_watch_edits_restart_quiet_period(case):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    posted = None if case == "old-reply" else [dict(url=URL, id=1, head_sha=HEAD)]
+    state = watch.initial_state(request, HEAD, posted)
+    clock = Clock()
+
+    def poll():
+        notes = [dict(id=1, thread=1, resolved=False, body="Finding")]
+        if case != "posted-root":
+            notes.append(dict(id=2, thread=1, resolved=False, body="Answer"))
+        if clock.now >= 30:
+            notes[-1]["body"] = "Updated"
+        if clock.now >= 75:
+            notes[-1]["body"] = "Edited again"
+        return HEAD, request.threads(notes)
+
+    with patch.object(request, "poll", side_effect=poll):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert clock.now == (135 if case == "new-reply" else 375)
+    change = batch["changes"]["1"]
+    if case == "new-reply":
+        assert change["new_notes"] == [2] and batch["complete"]
+    else:
+        assert change["edited_notes"] == ([1] if case == "posted-root" else [2])
+        assert not change["new_notes"] and not batch["complete"]
+
+
+@pytest.mark.parametrize("reopen", [True, False])
+def test_watch_resets_timers_and_batches_all_activity(reopen):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    clock = Clock()
+    state = watch.initial_state(request, HEAD, [dict(url=URL, id=i, head_sha=HEAD) for i in [1, 2]])
+
+    def poll():
+        head = "b" * 40 if clock.now < 285 else "c" * 40
+        resolved = clock.now >= 345 and not (reopen and clock.now >= 390)
+        notes = [1] if clock.now < 315 else [1, 3] if clock.now < 375 else [1, 3, 4]
+        return head, {"1": dict(notes=notes, resolved=False), "2": dict(notes=[2], resolved=resolved)}
+
+    with patch.object(request, "poll", side_effect=poll):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert clock.now == (690 if reopen else 435)
+    assert batch["complete"] != reopen
+    assert batch["before"] == HEAD and batch["head"] == "c" * 40
+    assert batch["changes"]["1"]["new_notes"] == [3, 4]
+    assert batch["changes"]["2"]["reopened"] == reopen
+
+
+@pytest.mark.parametrize("old,remaining", [([], []), ([2, 3], []), ([2], [3])])
+def test_watch_withdrawn_reply_restarts_timer(old, remaining):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    state = watch.initial_state(request, HEAD, [dict(url=URL, id=1, head_sha=HEAD)])
+    state["threads"]["1"]["notes"].extend(old)
+    clock = Clock()
+
+    def poll():
+        notes = [1, *old, *remaining] + ([4] if clock.now < 30 else [])
+        return HEAD, {"1": dict(notes=notes, resolved=False)}
+
+    with patch.object(request, "poll", side_effect=poll):
+        batch = watch.wait_for_activity(request, state, print, clock)
+    assert clock.now == (90 if remaining else 330)
+    assert batch["complete"] == bool(remaining)
+    assert batch["answered"] == remaining
+    assert watch.DISCUSSION in watch.update_prompt(batch, {})
+
+
+def test_watch_retries_read_failures_without_losing_baseline(capsys):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    error = subprocess.CalledProcessError(1, ["glab", "api"])
+    initial = {"10": dict(notes=[10], resolved=False)}
+    reply = {"10": dict(notes=[10, 11], resolved=False)}
+    clock = Clock()
+    state = watch.initial_state(request, HEAD, None)
+    with patch.object(request, "poll", side_effect=[(HEAD, initial), error, error] + [(HEAD, reply)] * 5):
+        assert watch.wait_for_activity(request, state, print, clock)["complete"]
+    assert clock.now == 135 and capsys.readouterr().out.count("Retrying") == 2
+
+
+def test_watch_stops_on_persistent_errors_or_missing_threads():
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    error = subprocess.CalledProcessError(1, ["glab", "api"])
+    with patch.object(request, "open_request", side_effect=error), patch("time.sleep") as sleep:
+        with pytest.raises(subprocess.CalledProcessError):
+            watch.wait_for_activity(request, watch.initial_state(request, HEAD, None), print)
+        assert sleep.call_count == 2
+    with patch.object(request, "poll", return_value=(HEAD, {})), patch("time.sleep") as sleep:
+        with pytest.raises(ValueError, match="posted threads"):
+            state = watch.initial_state(request, HEAD, [dict(url=URL, id=10, head_sha=HEAD)])
+            watch.wait_for_activity(request, state, print)
+        sleep.assert_not_called()
 
 
 def test_repeated_comment_after_manual_edit():
@@ -877,6 +1256,7 @@ def test_comments_hidden_after_back_until_prompt_or_repeat(repo):
     menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
     for key in ("comments=", "post-direct=", "--cycle comments|post-direct|approve", "copy="):
         assert [key in line for line in menus] == [True, False, True, False, True]
+    assert all("--cycle recheck|approve " in line for line in menus[1::2])
     assert all("approve=" in line for line in menus)
     assert not (repo / "posted").exists()
 
@@ -895,7 +1275,7 @@ def test_tab_to_post_directly(repo, case):
         (repo / "change-discussion").touch()
 
     with pexpect.spawn(str(ROOT / "code-review"), ["full"], encoding="utf-8", timeout=8,
-                       dimensions=(30, 120), env=dict(os.environ, TERM="xterm-256color")) as child:
+                       dimensions=(30, 120), env=dict(os.environ, TERM="xterm-256color", NO_COLOR="1")) as child:
         child.expect_exact("After review:")
         child.expect_exact("Copy response")
         child.expect_exact("Draft MR !1 comments")
@@ -915,13 +1295,15 @@ def test_tab_to_post_directly(repo, case):
                             "changed": "Posting stopped."}[case])
         assert "Review draft comments:" not in child.before
         child.expect_exact("Quit")
-        assert all(label not in child.before for label in ("Draft MR", "Post MR", "Copy response"))
-        assert "Approve MR" in child.before
+        assert all(label not in child.before for label in ("Draft MR", "Post MR", "Copy response", "Approve MR"))
         if case == "post":
-            child.send("j\t")
-            child.expect_exact("Watch MR !1, pull and check again")
+            assert "❯ 1  Watch MR !1, pull and check again" in child.before
             child.send("\t")
-            child.expect_exact("Check again")
+            child.expect_exact("❯ 1  Check again")
+        else:
+            assert "❯ 1  Check again" in child.before and "Watch MR" not in child.before
+        child.send("\t")
+        child.expect_exact("❯ 1  Approve MR !1")
         child.send("q")
         child.expect(pexpect.EOF)
     calls = (repo / "calls").read_text().splitlines()
@@ -953,9 +1335,79 @@ def test_choose_while_review_runs(repo, confirm):
         child.expect_exact("Next:")
         child.expect_exact("Quit")
         assert ("Copy response" in child.before) != confirm
+        if confirm:
+            assert "❯ 1  Watch MR !1, pull and check again" in child.before
+            assert "Approve MR" not in child.before
         assert (repo / "posted").exists() == confirm
         child.send("q")
         child.expect(pexpect.EOF)
+
+
+def test_enter_after_post_watches_and_rechecks_on_reply(remote_repo, fast_watch):
+    pexpect = pytest.importorskip("pexpect")
+    repo, base, head, _ = remote_repo
+    data = snapshot()
+    data["target"]["head_sha"] = head
+    data["refs"].update(head_sha=head, base_sha=base)
+    setup_merge_request(repo, data)
+    (repo / "choices").write_text("quit\n")
+    (repo / "bin/prompt-select").unlink()
+    (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+    with pexpect.spawn(str(ROOT / "code-review"), [URL], encoding="utf-8", timeout=10,
+                       dimensions=(30, 120), env=dict(os.environ, NO_COLOR="1")) as child:
+        child.expect_exact("❯ 1  Copy response")
+        child.send("j\t\r")
+        child.expect_exact("Posted 1.")
+        child.expect_exact("❯ 1  Watch MR !1, pull and check again")
+        child.send("\r")
+        child.expect_exact("[Watch] New review comment")
+        child.expect_exact("Updated report")
+        child.expect_exact("❯ 1  Copy response")
+        child.send("q")
+        child.expect(pexpect.EOF)
+    assert (repo / "calls").read_text().splitlines().count("recheck") == 1
+    assert not (repo / "approved").exists()
+    for role in ("update", "claude-update", "recheck", "claude-recheck"):
+        assert "Fixed" in (repo / f"{role}.prompt").read_text()
+    assert watch.DISCUSSION in (repo / "update.prompt").read_text()
+    assert watch.COMMIT not in (repo / "update.prompt").read_text()
+
+
+@pytest.mark.parametrize("resolve", [True, False])
+def test_commit_only_watch_resumes_until_threads_addressed(remote_repo, fast_watch, monkeypatch, resolve):
+    repo, base, head, _ = remote_repo
+    data = snapshot()
+    data["target"]["head_sha"] = base
+    data["refs"].update(head_sha=base, base_sha=base)
+    setup_merge_request(repo, data)
+    monkeypatch.setenv("UPDATED_HEAD", head)
+    monkeypatch.setenv("COMMIT_ONLY", "1")
+    if resolve:
+        action = dict(action="resolve", root="42", evidence="Fixed in linked.txt")
+        monkeypatch.setenv("UPDATE_ACTIONS", json.dumps([action]))
+    else:
+        monkeypatch.setenv("LATER_REPLY", "1")
+    (repo / "choices").write_text("post-direct\nwatch\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), "--deep", URL])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=16)
+    assert "Updated report" in result.stdout, result.stdout
+    calls = (repo / "calls").read_text().splitlines()
+    assert calls.count("update") == calls.count("claude-update") == calls.count("verify-update") == (1 if resolve else 2)
+    assert calls.count("recheck") == 1
+    assert not (repo / "approved").exists()
+    assert json.loads((repo / "update.args").read_text())[0] == "review-deep"
+    assert "Claude checked update" in (repo / "verify-update.prompt").read_text()
+    if resolve:
+        assert (repo / "resolved").read_text().endswith("/discussions/discussion42")
+        for role in ("update", "claude-update"):
+            prompt = (repo / f"{role}.prompt").read_text()
+            assert watch.COMMIT in prompt and watch.DISCUSSION not in prompt
+            assert f"git diff {base} {head}" in prompt
+        for role in ("recheck", "claude-recheck"):
+            assert "Fixed in linked.txt" in (repo / f"{role}.prompt").read_text()
+    else:
+        assert "No changes to publish." in result.stdout
+        assert not (repo / "resolved").exists()
 
 
 def test_check_again_reuses_review_thread_and_detects_changes(repo, monkeypatch):
@@ -976,8 +1428,8 @@ head -1 choices;"""))
     menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
     assert all(line.endswith("recheck=Check again review=Repeat followup=Prompt quit=Quit") for line in menus)
     assert "comments=" not in menus[-3] and "comments=" in menus[-2]
-    assert "approve=" in menus[-4] and "approve=" in menus[-2]
-    assert "--cycle comments|post-direct|approve " in menus[-2]
+    assert "approve=" in menus[-4] and "approve=" not in menus[-2]
+    assert "--cycle comments|post-direct " in menus[-2]
     args = json.loads((repo / "codex.args").read_text())
     assert args[0] == "review-deep"
     for name in ("followup", "recheck", "reverify"):
@@ -1056,7 +1508,7 @@ def test_interactive_isolate_cleanup(tracking_branch, tmp_path_factory, monkeypa
         stub(repo, "claude", 'echo "$PWD" > "$LOG/claude.cwd"; echo "Waiting for Ctrl-C" >&2; exec sleep 30')
     with pexpect.spawn(str(ROOT / "code-review"), [str(repo)], encoding="utf-8", timeout=8,
                        dimensions=(30, 80), env=dict(os.environ, NO_COLOR="1", TERM="xterm-256color")) as child:
-        child.expect_exact(f"\033]2;{repo.name} · code-review · Isolating repository\a")
+        child.expect_exact(f"\033]2;{repo.name} @ feature • Isolating repository — code-review\a")
         if interrupt:
             child.expect_exact("Waiting for Ctrl-C")
             child.sendcontrol("c")
@@ -1064,7 +1516,7 @@ def test_interactive_isolate_cleanup(tracking_branch, tmp_path_factory, monkeypa
             child.expect_exact("Verified report")
         checkout = Path((repo / "claude.cwd").read_text().strip())
         child.expect_exact(f"Isolated worktree: {checkout}")
-        child.expect_exact(f"\033]2;{repo.name} · code-review · Confirm worktree cleanup\a")
+        child.expect_exact(f"\033]2;{repo.name} @ feature • Confirm worktree cleanup — code-review\a")
         child.expect_exact("Delete isolated worktree? [Y/n]:")
         assert checkout.is_relative_to(temp) and checkout.is_dir()
         if answer == "interrupt":
@@ -1175,20 +1627,146 @@ def test_after_review_actions(repo, monkeypatch, selection, outcome, expected):
     assert (repo / "draft.args").exists() == (expected in ("draft", "posted"))
     assert (repo / "posted").exists() == (expected == "posted")
     assert (repo / "approved").exists() == (expected == "approved")
+    menu = (repo / "menus").read_text().splitlines()[-1]
     if expected == "approved":
         assert (repo / "approved").read_text() == head
-    menu = (repo / "menus").read_text().splitlines()[-1]
-    assert ("approve=" in menu) == (expected != "approved")
+        assert menu == "--prompt Next: --no-abort-message followup=Prompt quit=Quit"
+    assert ("approve=" in menu) == (expected != "approved" and outcome in ("clean", "findings"))
     assert ("copy=" in menu) == (expected is None)
     assert ("comments=" in menu) == ("post-direct=" in menu) == (outcome == "findings" and expected is None)
 
 
-def test_start_watching(remote_repo, monkeypatch):
+@pytest.mark.parametrize("case", ["approved", "failed", "stale"])
+def test_menu_after_manual_approval(repo, case):
+    data = snapshot()
+    if case != "stale":
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        data["target"]["head_sha"] = data["refs"]["head_sha"] = head
+    setup_merge_request(repo, data)
+    stub(repo, "prompt-yes-no", 'echo "$1" >> "$LOG/asked"; exit 1')
+    if case == "failed":
+        (repo / "fail-approval").touch()
+    (repo / "choices").write_text("approve\nfollowup\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), "full"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0 and "More context" in result.stdout, result.stdout
+    if case == "stale":
+        assert (repo / "asked").read_text().splitlines() == ["Fetch the latest MR !1, fast-forward main and check again?"]
+        assert not (repo / "recheck.args").exists()
+    else:
+        assert not (repo / "asked").exists()
+    assert (repo / "approved").exists() == (case == "approved")
+    _, after_approval, after_prompt = (repo / "menus").read_text().splitlines()
+    if case == "approved":
+        assert (repo / "approved").read_text() == head
+        assert after_approval == after_prompt == "--prompt Next: --no-abort-message followup=Prompt quit=Quit"
+    else:
+        assert all("recheck=Check again review=Repeat" in menu for menu in (after_approval, after_prompt))
+
+
+@pytest.mark.parametrize("selection", ["nothing", "approve-post"])
+def test_stale_manual_approval_refreshes_request_and_offers_new_choice(remote_repo, monkeypatch, selection):
     repo, base, head, _ = remote_repo
     data = snapshot()
     data["target"]["head_sha"] = base
     data["refs"].update(head_sha=base, base_sha=base)
     setup_merge_request(repo, data)
+    monkeypatch.setenv("UPDATED_HEAD", head)
+    monkeypatch.setenv("OUTCOME", "clean")
+    # Simulate a push while the first Next menu is open.
+    stub(repo, "prompt-select", f"""
+if [[ "$2" == "Next:" ]]; then touch "$LOG/watched"; fi
+if [[ -f "$LOG/asked" ]]; then AFTER_REVIEW={selection}; fi
+""" + PICKER)
+    stub(repo, "prompt-yes-no", '[[ "$1" == "Delete isolated worktree?" ]] && exit 0; echo "$1" >> "$LOG/asked"')
+    (repo / "choices").write_text("approve\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), "--deep", URL])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0 and "Updated report" in result.stdout, result.stdout
+    assert (repo / "asked").read_text().splitlines() == ["Fetch the latest MR !1 and check again?"]
+    menus = (repo / "start-menus").read_text().splitlines()
+    assert len(menus) == 2
+    assert all("After review: --default nothing" in menu and "--cycle comments|post-direct|approve-post" in menu
+               for menu in menus)
+    assert (repo / "codex.args").read_text() == (repo / "recheck.args").read_text()
+    assert (repo / "claude.pid").read_text() == (repo / "claude-recheck.pid").read_text()
+    assert "+only on the request" in (repo / "claude-recheck.prompt").read_text()
+    assert (repo / "linked.txt").read_text() == "unrelated local change\n"
+    if selection == "approve-post":
+        assert (repo / "approved").read_text() == head
+    else:
+        assert not (repo / "approved").exists()
+
+
+def test_stale_automatic_approval_does_not_prompt(repo, monkeypatch):
+    setup_merge_request(repo)
+    monkeypatch.setenv("AFTER_REVIEW", "approve-post")
+    monkeypatch.setenv("OUTCOME", "clean")
+    stub(repo, "prompt-yes-no", 'touch "$LOG/asked"; exit 1')
+    (repo / "choices").write_text("quit\n")
+    command = shlex.join([str(ROOT / "code-review"), "full"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0 and "Approval skipped" in result.stdout, result.stdout
+    assert not (repo / "asked").exists() and not (repo / "approved").exists()
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_stale_manual_approval_on_local_branch(tracking_branch, dirty):
+    repo, base, head = tracking_branch
+    data = snapshot()
+    data["target"]["head_sha"] = head
+    data["refs"].update(head_sha=head, base_sha=base)
+    setup_merge_request(repo, data)
+    stub(repo, "git-default", "echo different-default")
+    stub(repo, "prompt-yes-no", 'touch local-change' if dirty else "exit 0")
+    (repo / "choices").write_text("approve\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), "full"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0 and "Approval skipped" in result.stdout, result.stdout
+    assert not (repo / "approved").exists()
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == (base if dirty else head)
+    if dirty:
+        assert (repo / "local-change").exists() and not (repo / "recheck.args").exists()
+    else:
+        assert f"against {base} from merge base {base}" in (repo / "claude-recheck.prompt").read_text()
+
+
+def test_watch_local_branch_uses_request_base(tracking_branch, fast_watch):
+    repo, base, head = tracking_branch
+    data = snapshot()
+    data["target"]["head_sha"] = head
+    data["refs"].update(head_sha=head, base_sha=base)
+    setup_merge_request(repo, data)
+    subprocess.run(["git", "update-ref", "refs/merge-requests/1/head", head], check=True)
+    git = shlex.quote(shutil.which("git"))
+    stub(repo, "git", f"""
+if [[ "$1" == pull ]]; then
+    exec {git} -c "url.file://$LOG.insteadOf=https://gitlab.example/team/repo.git" "$@"
+fi
+exec {git} "$@"
+""")
+    stub(repo, "git-default", "echo different-default")
+    (repo / "choices").write_text("quit\n")
+    command = shlex.join([str(ROOT / "code-review"), "--watch"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0, result.stdout
+    assert f"against {base} from merge base {base}" in (repo / "claude.prompt").read_text()
+
+
+@pytest.mark.parametrize("choose_later", [False, True])
+def test_start_watching(remote_repo, monkeypatch, fast_watch, choose_later):
+    repo, base, head, _ = remote_repo
+    data = snapshot()
+    data["target"]["head_sha"] = base
+    data["refs"].update(head_sha=base, base_sha=base)
+    setup_merge_request(repo, data)
+    if choose_later:
+        stub(repo, "prompt-select", """
+if [[ "$2" == "After watch and review:" ]]; then
+    echo "$@" >> "$LOG/start-menus"
+    exit 1
+fi
+""" + PICKER)
     monkeypatch.setenv("UPDATED_HEAD", head)
     monkeypatch.setenv("AFTER_REVIEW", "approve-post")
     monkeypatch.setenv("OUTCOME", "clean")
@@ -1198,18 +1776,19 @@ def test_start_watching(remote_repo, monkeypatch):
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
     assert result.returncode == 0, result.stdout
     output = result.stdout
-    for activity in ("Fetching request", "Watching", "Choose action · Watching", "Pulling",
+    assert "\033]2;repo • MR !1 • Fetching request — code-review --deep --watch\a" in output
+    for activity in ("Watching", "After watch and review", "Pulling",
                      "Deep reviewing", "Approving", "Next action", "Confirm worktree cleanup"):
-        title = f"\033]2;repo · code-review · {activity} · MR !1\a"
+        title = f"\033]2;repo @ topic/sub • MR !1 • {activity} — code-review --deep --watch\a"
         assert title in output, output
         output = output.split(title, 1)[1]
     assert output.endswith("\033[23;2t")
-    assert (repo / "calls").read_text().splitlines()[0] == "watch"
-    assert (repo / "start-menus").read_text().count("After ") == 1
+    assert "[Watch] Request head changed" in result.stdout
+    assert (repo / "start-menus").read_text().count("After ") == 1 + choose_later
+    assert ("After review:" in (repo / "start-menus").read_text()) == choose_later
     assert "After watch and review:" in (repo / "start-menus").read_text()
     assert "--cycle comments|post-direct|approve-post" in (repo / "start-menus").read_text()
-    assert "all existing review threads" in (repo / "watch.prompt").read_text()
-    assert json.loads((repo / "watch.args").read_text())[0] == "review-deep"
+    assert json.loads((repo / "codex.args").read_text())[0] == "review-deep"
     assert "+only on the request" in (repo / "claude.prompt").read_text()
     assert (repo / "approved").read_text() == head
 
@@ -1263,7 +1842,7 @@ def test_watch_requires_terminal_and_request(repo):
 
 
 @pytest.mark.parametrize("case", ["ready", "stopped", "dirty", "failed-pull"])
-def test_watch_posted_request_and_recheck(remote_repo, monkeypatch, case):
+def test_watch_posted_request_and_recheck(remote_repo, monkeypatch, case, fast_watch):
     repo, base, head, _ = remote_repo
     data = snapshot()
     data["target"]["head_sha"] = base
@@ -1271,7 +1850,7 @@ def test_watch_posted_request_and_recheck(remote_repo, monkeypatch, case):
     setup_merge_request(repo, data)
     monkeypatch.setenv("UPDATED_HEAD", head)
     if case == "stopped":
-        monkeypatch.setenv("WATCH_RESULT", "Cannot read the discussion")
+        monkeypatch.setenv("CLOSE_WATCH", "1")
     elif case == "dirty":
         monkeypatch.setenv("DIRTY_WATCH", "1")
     git = shlex.quote(shutil.which("git"))
@@ -1288,10 +1867,9 @@ exec {git} "$@"
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
     assert result.returncode == 0 and "Posted 1." in result.stdout, result.stdout
     menus = (repo / "menus").read_text().splitlines()
-    assert ["--cycle recheck|watch" in line for line in menus] == [False, True, case != "ready"]
-    prompt = (repo / "watch.prompt").read_text()
-    assert all(text in prompt for text in [URL + "#note_42", base, "5 minutes", "sleep 300",
-                                            "EVERY item", "reply", "later commit", "glab"])
+    assert ["--cycle watch|recheck|approve" in line for line in menus] == [False, True, case != "ready"]
+    assert (repo / "watched").read_text() == "projects/team%2Frepo/merge_requests/1"
+    assert ("MR closed" if case == "stopped" else "[Watch] Request head changed") in result.stdout
     assert not (repo / "asked").exists()
     assert (repo / "pull").exists() == (case in ("ready", "failed-pull"))
     assert (repo / "recheck.args").exists() == (case == "ready")

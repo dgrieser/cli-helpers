@@ -1,4 +1,4 @@
-"""Read the remote diff and discussions, then publish only approved suggestions."""
+"""Read a request's diff and discussions and publish validated review actions."""
 
 import json
 import re
@@ -10,7 +10,7 @@ THREADS = """query($id: ID!, $endCursor: String) {
   node(id: $id) {
     ... on PullRequest {
       reviewThreads(first: 100, after: $endCursor) {
-        nodes { isResolved comments(first: 1) { nodes { id } } }
+        nodes { id isResolved comments(first: 1) { nodes { id } } }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -29,14 +29,14 @@ class PullRequest:
         else:
             self.endpoint = f"projects/{quote(path, safe='')}/merge_requests/{number}"
 
-    def api(self, endpoint, *, pages=False, body=None):
+    def api(self, endpoint, *, pages=False, body=None, method="POST"):
         command = ["gh" if self.github else "glab", "api", "--hostname", self.host, endpoint]
         if pages:
             command.append("--paginate")
             if self.github:
                 command.append("--slurp")
         if body is not None:
-            command.extend(["--method", "POST", "--input", "-"])
+            command.extend(["--method", method, "--input", "-"])
         result = subprocess.run(command, input=json.dumps(body) if body is not None else "",
                                 text=True, stdout=subprocess.PIPE, check=True)
         data = json.loads(result.stdout)
@@ -51,44 +51,113 @@ class PullRequest:
         command = ["gh", "api", "--hostname", self.host, "graphql", "--paginate", "--slurp",
                    "-f", "query=" + THREADS, "-f", "id=" + request["node_id"]]
         pages = json.loads(subprocess.check_output(command))
-        states = {root["id"]: thread["isResolved"]
+        states = {root["id"]: thread
                   for page in pages for thread in page["data"]["node"]["reviewThreads"]["nodes"]
                   for root in thread["comments"]["nodes"]}
         ids = {note["id"]: note["node_id"] for note in notes}
         for note in notes:
             root = note.get("in_reply_to_id") or note["id"]
-            note["resolved"] = states[ids[root]]
+            thread = states[ids[root]]
+            note["resolved"] = thread["isResolved"]
+            note["discussion_id"] = thread.get("id")
             note["thread"] = root
 
-    def snapshot(self):
-        def pages(suffix):
-            return self.api(self.endpoint + suffix + "?per_page=100", pages=True)
-
+    def open_request(self):
         request = self.api(self.endpoint)
         if self.github:
             if request["state"] != "open" or request["html_url"] != self.url:
                 raise ValueError("PR closed or changed")
             head = request["head"]["sha"]
-            refs = {"head_sha": head, "base_sha": request["base"]["sha"]}
-            files = [{"new_path": f["filename"], "diff": f.get("patch", "")} for f in pages("/files")]
-            notes = pages("/comments")
-            self.github_threads(request, notes)
-            notes += pages("/reviews") + self.api(self.issue + "/comments?per_page=100", pages=True)
         else:
             if request["state"] != "opened" or request["web_url"] != self.url:
                 raise ValueError("MR closed or changed")
-            refs = {key: request["diff_refs"][key] for key in ("base_sha", "start_sha", "head_sha")}
             head = request["sha"]
-            if not head or refs["head_sha"] != head:
+        if not head:
+            raise ValueError("Missing request head")
+        return request, head
+
+    def pages(self, suffix):
+        return self.api(self.endpoint + suffix + "?per_page=100", pages=True)
+
+    def discussions(self, request):
+        if self.github:
+            notes = self.pages("/comments")
+            self.github_threads(request, notes)
+            return notes
+        notes = []
+        for discussion in self.pages("/discussions"):
+            replies = [note for note in discussion["notes"] if not note["system"]]
+            if not replies:
+                continue
+            root = replies[0]
+            for note in replies:
+                notes.append(dict(note, discussion_id=discussion.get("id"),
+                                  thread=None if discussion.get("individual_note") else root["id"],
+                                  resolved=root.get("resolved", False)))
+        return notes
+
+    @staticmethod
+    def threads(notes):
+        # Root IDs work across providers and match the publication receipts.
+        threads = {}
+        for note in notes:
+            if note.get("thread") is None:
+                continue
+            root = str(note["thread"])
+            thread = threads.setdefault(root, dict(id=note.get("discussion_id"),
+                                                   resolved=note["resolved"], notes=[], bodies={}))
+            thread["notes"].append(note["id"])
+            thread["bodies"][str(note["id"])] = note.get("body")
+        return threads
+
+    def poll(self):
+        request, head = self.open_request()
+        return head, self.threads(self.discussions(request))
+
+    def snapshot(self):
+        request, head = self.open_request()
+        notes = self.discussions(request)
+        if self.github:
+            refs = {"head_sha": head, "base_sha": request["base"]["sha"]}
+            files = [{"new_path": f["filename"], "diff": f.get("patch", "")} for f in self.pages("/files")]
+            notes += self.pages("/reviews") + self.api(self.issue + "/comments?per_page=100", pages=True)
+        else:
+            refs = {key: request["diff_refs"][key] for key in ("base_sha", "start_sha", "head_sha")}
+            if refs["head_sha"] != head:
                 raise ValueError("MR diff is still updating")
-            files = [{key: f[key] for key in ("old_path", "new_path", "diff")} for f in pages("/diffs")]
-            notes = [dict(note, thread=thread.get("id")) for thread in pages("/discussions")
-                     for note in thread["notes"] if not note["system"]]
-        comments = [{k: note[k] for k in ("body", "path", "line", "position", "resolved", "thread") if k in note}
-                    for note in notes if note.get("body")]
+            files = [{key: f[key] for key in ("old_path", "new_path", "diff")} for f in self.pages("/diffs")]
+        comments = []
+        for note in notes:
+            if not note.get("body") and not note.get("thread"):
+                continue
+            comment = {k: note[k] for k in ("id", "body", "path", "line", "position", "resolved",
+                                            "thread", "discussion_id") if k in note}
+            author = (note.get("user") or note.get("author") or {})
+            comment["author"] = author.get("login") or author.get("username")
+            comments.append(comment)
         return {"target": {"url": self.url, "head_sha": head}, "refs": refs,
                 "description": request.get("body" if self.github else "description"),
                 "files": files, "existing_comments": comments}
+
+    def reply(self, root, thread, prose):
+        if self.github:
+            endpoint = f"{self.endpoint}/comments/{int(root)}/replies"
+        else:
+            endpoint = f"{self.endpoint}/discussions/{quote(thread['id'], safe='')}/notes"
+        return self.api(endpoint, body={"body": prose})["id"]
+
+    def resolve(self, thread):
+        if self.github:
+            query = """mutation($id: ID!) {
+              resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } }
+            }"""
+            data = self.api("graphql", body={"query": query, "variables": {"id": thread["id"]}})
+            result = data["data"]["resolveReviewThread"]["thread"]
+            if result["id"] != thread["id"] or not result["isResolved"]:
+                raise ValueError("Could not verify thread resolution")
+        else:
+            endpoint = f"{self.endpoint}/discussions/{quote(thread['id'], safe='')}"
+            self.api(endpoint, method="PUT", body={"resolved": True})
 
     def payload(self, snapshot, comment):
         path = comment["path"]
@@ -98,9 +167,12 @@ class PullRequest:
             raise ValueError(f"{path} is outside the remote diff")
         anchor = diff_anchor(file["diff"], start, end)
         prose = comment["prose"]
-        replacement = comment["replacement"].removesuffix("\n")
-        if len(prose.split()) > 20 or "```" in prose or "```" in replacement:
-            raise ValueError("Invalid suggestion fence or comment longer than 20 words")
+        replacement = comment["replacement"]
+        validate_prose(prose)
+        if replacement is not None:
+            if "```" in replacement or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", replacement):
+                raise ValueError("Invalid suggestion")
+            replacement = replacement.removesuffix("\n")
         if self.github:
             result = {"commit_id": snapshot["target"]["head_sha"], "path": path, "side": "RIGHT", "line": end}
             if start != end:
@@ -110,8 +182,10 @@ class PullRequest:
             result = {"position": dict(snapshot["refs"], position_type="text", old_path=file["old_path"],
                                        new_path=path, new_line=anchor)}
             offsets = f":-{anchor - start}+{end - anchor}" if start != end else ""
-        code = replacement + "\n" if replacement else ""
-        result["body"] = f"{prose}\n\n```suggestion{offsets}\n{code}```"
+        result["body"] = prose
+        if replacement is not None:
+            code = replacement + "\n" if replacement else ""
+            result["body"] += f"\n\n```suggestion{offsets}\n{code}```"
         # The coordinator checks meaning across all conversations. An exact
         # match on the same line is also cheap to catch after a manual edit.
         for existing in snapshot["existing_comments"]:
@@ -119,10 +193,17 @@ class PullRequest:
             existing_path = existing.get("path") or position.get("new_path")
             line = existing.get("line") or position.get("new_line")
             if existing_path == path and line is not None and start <= line <= end:
-                body = existing["body"].strip()
+                body = (existing.get("body") or "").strip()
                 if body == result["body"] or body.partition("```suggestion")[0].strip() == prose:
                     raise ValueError(f"Comment already exists at line {line}")
         return result
+
+    def post_inline(self, payload):
+        if self.github:
+            note = self.api(self.endpoint + "/comments", body=payload)
+            return note, note["html_url"]
+        note = self.api(self.endpoint + "/discussions", body=payload)["notes"][0]
+        return note, f"{self.url}#note_{note['id']}"
 
     def publish(self, snapshot, draft, posted=None):
         if snapshot["target"] != draft["target"] or self.snapshot() != snapshot:
@@ -132,17 +213,19 @@ class PullRequest:
         payloads = [self.payload(snapshot, c) for c in draft["comments"]]
         for i, payload in enumerate(payloads, 1):
             try:
-                if self.github:
-                    link = self.api(self.endpoint + "/comments", body=payload)["html_url"]
-                else:
-                    note = self.api(self.endpoint + "/discussions", body=payload)["notes"][0]
-                    link = f"{self.url}#note_{note['id']}"
+                note, link = self.post_inline(payload)
                 if posted:
-                    posted(link, draft["comments"][i - 1])
+                    posted(note["id"])
                 print(f"Posted {i}. {link}", flush=True)
             except (subprocess.CalledProcessError, OSError, ValueError, KeyError, IndexError) as exc:
                 raise RuntimeError(f"Check comment {i} on {self.url} before retrying. "
                                    f"{len(payloads) - i} remaining comments were not sent.") from exc
+
+
+def validate_prose(prose):
+    if (not isinstance(prose, str) or not prose.strip() or re.search(r"[\x00-\x1f\x7f-\x9f]", prose)
+            or len(prose.split()) > 20 or "```" in prose or prose.lstrip().startswith("/")):
+        raise ValueError("Expected one printable comment of at most 20 words without quick actions")
 
 
 def diff_anchor(diff, start, end):
