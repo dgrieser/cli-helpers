@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Export a claude.ai artifact to a local HTML (or JSON) file.
+
+claude.ai keeps the content of an artifact behind its login and Cloudflare, and
+a whiteboard's content only in the artifact's database, not in a file. So the
+export opens the artifact in a dedicated Google Chrome window with a copy of
+your Chrome profile (you stay logged in), reads what the page itself loads over
+the DevTools protocol, and closes the window again:
+
+- a whiteboard: the documents of its database (board, elements), rendered as a
+  static HTML page, with sections, blocks, sticky notes, texts, tables, arrows,
+  pen lines, pictures and links where the board has them
+- an HTML page artifact: its index.html, as published
+- --format json: the raw documents of every collection the page loaded
+
+Cloudflare refuses headless Chrome, so the window is visible. If claude.ai asks
+you to log in or to confirm you are human, do it in that window; the export
+waits for --timeout seconds.
+"""
+import argparse
+import base64
+import html
+import json
+import math
+import re
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+APP_NAME = "claude-artifact-export"
+ROOT = Path(__file__).resolve().parent
+LIB = ROOT / "lib" / "cli-helpers"
+if not LIB.is_dir():
+    LIB = Path("/usr/local/lib/cli-helpers")
+sys.path.insert(0, str(LIB))
+import chrome_helpers  # noqa: E402
+
+ARTIFACT_URL = "https://claude.ai/artifact/{}"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+FRAME_DOC = re.compile(rf"^https://claude\.ai/api/frame/({UUID})\?.*\bvia=user_open\b")
+LOOKUP = re.compile(rf"^https://claude\.ai/api/frame/artifact/lookup/({UUID})\?")
+DB_CALL = re.compile(rf"^https://claude\.ai/api/frame/db/({UUID})/call\?")
+PAGE_FILE = re.compile(rf"^https://({UUID})\.frame\.claudeusercontent\.com/_f/[^/]+/index\.html(\?.*)?$")
+DEFAULT_TIMEOUT = 180
+# what the page loads after its last database answer: a short pause means it is done
+QUIET_SECONDS = 3
+
+
+def log(message):
+    print(f"{APP_NAME}: {message}", file=sys.stderr)
+
+
+def artifact_url(value):
+    """Accept an artifact link, its short id or its UUID."""
+    parts = urlsplit(value)
+    if parts.scheme in ("http", "https"):
+        if parts.hostname != "claude.ai" or not parts.path.startswith("/artifact/"):
+            raise ValueError(f"not a claude.ai artifact link: {value}")
+        return f"https://claude.ai{parts.path}"
+    if re.fullmatch(r"[A-Za-z0-9_-]{6,64}", value):
+        return ARTIFACT_URL.format(value)
+    raise ValueError(f"not an artifact link or id: {value}")
+
+
+# --------------------------------------------------------------------- capture
+
+class Capture:
+    """Collects the artifact's own answers from the network events of the page."""
+
+    def __init__(self, raw=False):
+        self.raw = raw  # --format json: the documents are enough, no page needed
+        self.slug = None
+        self.title = None
+        self.kind = None
+        self.collections = {}
+        self.index_html = None
+        self.last_data = None
+        self.outstanding = 0  # answers of the artifact still loading
+        self.started = time.monotonic()
+
+    def wanted(self, url):
+        return bool(FRAME_DOC.match(url) or LOOKUP.match(url) or DB_CALL.match(url) or PAGE_FILE.match(url))
+
+    def requested(self, url):
+        """The first frame document the tab asks for is the artifact itself."""
+        if self.slug is None and (match := FRAME_DOC.match(url)):
+            self.slug = match.group(1)
+            self.started = time.monotonic()  # after any login or Cloudflare check
+
+    def take(self, url, post, body):
+        if self.slug is None:
+            return
+        if (match := LOOKUP.match(url)) and match.group(1) == self.slug:
+            answer = json.loads(body)
+            entries = answer.get("entries") if isinstance(answer, dict) else None
+            entry = entries.get(self.slug) if isinstance(entries, dict) else None
+            if isinstance(entry, dict):
+                if isinstance(entry.get("title"), str):
+                    self.title = entry["title"] or self.title
+                if isinstance(entry.get("type"), str):
+                    self.kind = entry["type"] or self.kind
+        elif (match := DB_CALL.match(url)) and match.group(1) == self.slug:
+            request = json.loads(post or "{}")
+            if request.get("verb") != "query":
+                return
+            answer = json.loads(body)
+            if not isinstance(answer, dict) or not isinstance(answer.get("docs"), list):
+                return
+            docs = answer["docs"]
+            target = self.collections.setdefault(request.get("collection", "?"), {})
+            for doc in docs:
+                if isinstance(doc, dict) and "id" in doc:
+                    target[doc["id"]] = doc
+            self.last_data = time.monotonic()
+        elif (match := PAGE_FILE.match(url)) and match.group(1) == self.slug:
+            self.index_html = body
+            self.last_data = time.monotonic()
+
+    def settle(self):
+        """Name what loaded: not every artifact page looks up its own type."""
+        if self.kind is None:
+            if "elements" in self.collections and "board" in self.collections:
+                self.kind = "whiteboard"
+            elif self.index_html is not None:
+                self.kind = "page"
+            elif self.collections:
+                self.kind = "unknown"
+        if self.title is None:
+            if self.kind == "whiteboard":
+                self.title = self.collections["board"].get("meta", {}).get("data", {}).get("title")
+            elif self.index_html is not None:
+                match = re.search(r"<title>(.*?)</title>", self.index_html, re.S | re.I)
+                self.title = html.unescape(match.group(1).strip()) if match else None
+
+    def complete(self):
+        if self.last_data is None or self.outstanding or time.monotonic() - self.last_data < QUIET_SECONDS:
+            return False
+        if self.kind in (None, "whiteboard") and "elements" in self.collections and "board" in self.collections:
+            return True
+        if self.kind == "whiteboard":
+            return False
+        if self.index_html is None and not (self.raw and self.collections):
+            return False
+        # without a known type, give a slow whiteboard the time to show its database
+        return self.kind is not None or time.monotonic() - self.started >= PAGE_SETTLE_SECONDS
+
+
+# fetched in the artifact's own frame: its published index.html, next to the page
+FETCH_INDEX = """(async () => {
+  const slug = %s;
+  if (location.hostname !== slug + ".frame.claudeusercontent.com") return null;
+  const version = location.pathname.match(/^\\/_f\\/[^/]+\\//);
+  if (!version) return null;
+  const response = await fetch(version[0] + "index.html", {credentials: "include"});
+  return response.ok && (response.headers.get("content-type") || "").includes("text/html")
+    ? await response.text() : null;
+})()"""
+CHALLENGE = re.compile(r"<title>Just a moment\.\.\.</title>")
+# a page artifact shows no database: ask its frame for index.html after this pause,
+# and take it for a page only when no whiteboard showed up in this time
+PAGE_AFTER_SECONDS = 5
+PAGE_SETTLE_SECONDS = 12
+
+
+def capture(devtools, url, timeout, raw=False):
+    session = devtools.attach_page()
+    auto_attach = {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True}
+    devtools.call("Network.enable", session=session)
+    # the artifact's own page runs in an iframe of another origin: attach to it too
+    devtools.call("Target.setAutoAttach", auto_attach, session)
+    navigation = devtools.call("Page.navigate", {"url": url}, session)
+    if navigation.get("errorText"):
+        raise RuntimeError(f"Chrome could not open {url}: {navigation['errorText']}")
+
+    result = Capture(raw)
+    pending = {}  # requestId -> (session, url, postData)
+    failed = {}  # requestId -> whether its answer is an HTTP error
+    frames = []  # the sessions of the iframes
+    started = time.monotonic()
+    deadline = started + timeout
+    next_page_try = started + PAGE_AFTER_SECONDS
+    told = set()
+
+    def tell(key, message):
+        if key not in told:
+            told.add(key)
+            log(message)
+
+    while time.monotonic() < deadline:
+        result.outstanding = sum(1 for _, request_url, _ in pending.values()
+                                 if result.slug and result.slug in request_url)
+        if result.complete():
+            result.settle()
+            return result
+        if result.slug and result.index_html is None and result.kind != "whiteboard" \
+                and time.monotonic() >= next_page_try:
+            for frame in list(frames):
+                try:
+                    answer = devtools.call("Runtime.evaluate", {
+                        "expression": FETCH_INDEX % json.dumps(result.slug),
+                        "awaitPromise": True, "returnByValue": True}, frame)
+                except RuntimeError:
+                    continue  # not ready yet, or navigating: tried again later; detaching drops it
+                text = answer.get("result", {}).get("value")
+                # an empty answer or an error page is no artifact
+                if isinstance(text, str):
+                    result.index_html = text
+                    result.last_data = time.monotonic()
+                    break
+            # handle what arrived meanwhile before the next try
+            next_page_try = time.monotonic() + 2
+        message = devtools.events.popleft() if devtools.events else devtools.receive(0.5)
+        if not message:
+            continue
+        method = message.get("method")
+        params = message.get("params", {})
+        source = message.get("sessionId")
+        if method == "Target.attachedToTarget":
+            child = params["sessionId"]
+            if params.get("targetInfo", {}).get("type") == "iframe":
+                frames.append(child)
+            devtools.send("Network.enable", {}, child)
+            devtools.send("Target.setAutoAttach", auto_attach, child)
+            devtools.send("Runtime.runIfWaitingForDebugger", {}, child)
+        elif method == "Target.detachedFromTarget":
+            gone = params.get("sessionId")
+            if gone in frames:
+                frames.remove(gone)
+            for request_id in [key for key, value in pending.items() if value[0] == gone]:
+                pending.pop(request_id)
+                failed.pop(request_id, None)
+        elif method == "Network.requestWillBeSent":
+            request = params["request"]
+            result.requested(request["url"])
+            # the tab's own pages too: only to see a login or a Cloudflare check
+            if result.wanted(request["url"]) or (source == session and params.get("type") == "Document"):
+                pending[params["requestId"]] = (source, request["url"], request.get("postData"))
+            if source == session and params.get("type") == "Document" \
+                    and urlsplit(request["url"]).path.startswith("/login"):
+                tell("login", "claude.ai asks for a login: log in in the Chrome window.")
+        elif method == "Network.responseReceived" and params["requestId"] in pending:
+            failed[params["requestId"]] = params["response"].get("status", 0) >= 400
+        elif method == "Network.loadingFinished" and params["requestId"] in pending:
+            owner, request_url, post = pending.pop(params["requestId"])
+            error = failed.pop(params["requestId"], False)
+            try:
+                body = devtools.call("Network.getResponseBody", {"requestId": params["requestId"]}, owner)
+            except RuntimeError:
+                continue
+            text = body.get("body", "")
+            if body.get("base64Encoded"):
+                text = base64.b64decode(text).decode("utf-8", errors="replace")
+            if CHALLENGE.search(text[:4000]):
+                tell("challenge", "claude.ai shows a Cloudflare check: complete it in the Chrome window.")
+                continue
+            if error:
+                continue
+            try:
+                result.take(request_url, post, text)
+            except ValueError:
+                pass  # not JSON: an error page
+        elif method == "Network.loadingFailed":
+            pending.pop(params.get("requestId"), None)
+    if result.slug is None or "challenge" in told:
+        raise RuntimeError("the artifact did not load: log in or complete the Cloudflare check in the "
+                           "Chrome window, or raise --timeout")
+    raise RuntimeError("the artifact's content did not load in time (raise --timeout)")
+
+
+# ------------------------------------------------------------------- whiteboard
+
+FILL = {"yellow": "#fff3bf", "orange": "#ffd8a8", "peach": "#ffe8cc", "pink": "#ffdeeb",
+        "green": "#d3f9d8", "blue": "#d0ebff", "purple": "#e5dbff", "gray": "#f1f3f5",
+        "white": "#ffffff"}
+INK = {"ink": "#1e1e1e", "terracotta": "#c2410c", "blue": "#1971c2", "green": "#2f9e44",
+       "purple": "#7048e8", "white": "#ffffff", "gray": "#868e96"}
+SIZE = {"small": 14, "body": 16, "large": 28, "title": 48, "huge": 96}
+HEX = re.compile(r"#[0-9A-Fa-f]{3,8}")
+
+
+def color(value, names, default):
+    if isinstance(value, str):
+        if HEX.fullmatch(value):
+            return value
+        if value in names:
+            return names[value]
+    return default
+
+
+def luminance(value):
+    """Relative brightness of a #rgb or #rrggbb colour, 1 for anything else."""
+    digits = value.lstrip("#") if isinstance(value, str) and HEX.fullmatch(value) else ""
+    if len(digits) in (3, 4):
+        digits = "".join(c * 2 for c in digits[:3])
+    if len(digits) < 6:
+        return 1.0
+    red, green, blue = (int(digits[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def number(value, default=0.0):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def inline(text):
+    text = html.escape(str(text), quote=False)
+    text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s\"]+)\)", r'<a href="\2">\1</a>', text)
+    text = re.sub(r"\*\*\*(.+?)\*\*\*", r"<b><i>\1</i></b>", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", text)
+    return text
+
+
+def rich(text):
+    """The board's text marks: bold, italic, code, links and list items."""
+    out, open_list = [], None
+    for line in str(text or "").split("\n"):
+        item = re.match(r"^(- |\d+\. )(.*)$", line)
+        if item:
+            tag = "ul" if item.group(1) == "- " else "ol"
+            if open_list != tag:
+                if open_list:
+                    out.append(f"</{open_list}>")
+                out.append(f"<{tag}>")
+                open_list = tag
+            out.append(f"<li>{inline(item.group(2))}</li>")
+            continue
+        if open_list:
+            out.append(f"</{open_list}>")
+            open_list = None
+        out.append(f"<div>{inline(line) or '&nbsp;'}</div>")
+    if open_list:
+        out.append(f"</{open_list}>")
+    return "".join(out)
+
+
+class Board:
+    """Lays out one page of a whiteboard in board units, 1 unit = 1 CSS pixel."""
+
+    PAD = 60
+
+    def __init__(self, elements, order, prefix="p"):
+        self.elements = elements
+        self.prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(prefix))
+        known = [key for key in order if key in elements]
+        self.order = known + sorted(key for key in elements if key not in set(known))
+
+    def box(self, element):
+        kind = element.get("type")
+        x, y = number(element.get("x")), number(element.get("y"))
+        if kind == "text":
+            size = SIZE.get(element.get("size"), 16)
+            lines = str(element.get("text") or element.get("placeholder") or " ").split("\n")
+            wrap = number(element.get("wrap"))
+            if wrap > 0:
+                count = sum(max(1, math.ceil(len(line) * size * 0.5 / wrap)) for line in lines)
+                return x, y, wrap, count * size * 1.35
+            return x, y, max(len(line) for line in lines) * size * 0.55, len(lines) * size * 1.35
+        if kind == "table":
+            width = sum(number(column.get("w"), 120) for column in element.get("cols", {}).values())
+            return x, y, width, len(element.get("rows", {})) * 40
+        if kind == "stroke":
+            points = [number(p) for p in element.get("points", [])]
+            xs, ys = points[0::2] or [0], points[1::2] or [0]
+            return x + min(xs), y + min(ys), max(xs) - min(xs), max(ys) - min(ys)
+        return x, y, number(element.get("w")), number(element.get("h"))
+
+    def bounds(self):
+        xs, ys = [], []
+        for element in self.elements.values():
+            if element.get("type") == "arrow":
+                for end in (element.get("from"), element.get("to")):
+                    if isinstance(end, list) and len(end) == 2:  # a free end
+                        xs.append(number(end[0]))
+                        ys.append(number(end[1]))
+                continue
+            x, y, w, h = self.box(element)
+            top = y - 34 if element.get("type") == "container" else y
+            xs += [x, x + w]
+            ys += [top, y + h]
+        if not xs:
+            xs, ys = [0], [0]
+        self.min_x, self.min_y = min(xs) - self.PAD, min(ys) - self.PAD
+        self.width = max(xs) - self.min_x + self.PAD
+        self.height = max(ys) - self.min_y + self.PAD
+
+    def place(self, x, y, z, w=None, h=None):
+        style = f"left:{x - self.min_x:.1f}px;top:{y - self.min_y:.1f}px;z-index:{z};"
+        if w is not None:
+            style += f"width:{w:.1f}px;"
+        if h is not None:
+            style += f"height:{h:.1f}px;"
+        return style
+
+    def center(self, end):
+        if isinstance(end, list):
+            return number(end[0]), number(end[1])
+        x, y, w, h = self.box(self.elements[end])
+        return x + w / 2, y + h / 2
+
+    def anchor(self, end, side, toward):
+        if isinstance(end, list):
+            return number(end[0]), number(end[1]), None
+        x, y, w, h = self.box(self.elements[end])
+        cx, cy = x + w / 2, y + h / 2
+        if side not in ("left", "right", "top", "bottom"):
+            dx, dy = toward[0] - cx, toward[1] - cy
+            if abs(dx) / max(w, 1) > abs(dy) / max(h, 1):
+                side = "right" if dx > 0 else "left"
+            else:
+                side = "bottom" if dy > 0 else "top"
+        point = {"left": (x, cy), "right": (x + w, cy), "top": (cx, y), "bottom": (cx, y + h)}[side]
+        return point[0], point[1], side
+
+    def arrow(self, element, z):
+        start, end = element.get("from"), element.get("to")
+        for point in (start, end):
+            if isinstance(point, list):
+                if len(point) != 2:
+                    return ""
+            elif not isinstance(point, str) or point not in self.elements:
+                return ""
+        x1, y1, side1 = self.anchor(start, element.get("fromSide"), self.center(end))
+        x2, y2, side2 = self.anchor(end, element.get("toSide"), self.center(start))
+        level = ("left", "right")
+        side1 = side1 or ("right" if side2 in (None, *level) else "bottom")
+        side2 = side2 or side1
+        if side1 in level and side2 in level:
+            middle = (x1 + x2) / 2
+            points = [(x1, y1), (middle, y1), (middle, y2), (x2, y2)]
+        elif side1 not in level and side2 not in level:
+            middle = (y1 + y2) / 2
+            points = [(x1, y1), (x1, middle), (x2, middle), (x2, y2)]
+        elif side1 in level:
+            points = [(x1, y1), (x2, y1), (x2, y2)]
+        else:
+            points = [(x1, y1), (x1, y2), (x2, y2)]
+        stroke = color(element.get("color"), INK, INK["ink"])
+        line = " ".join(f"{a - self.min_x:.1f},{b - self.min_y:.1f}" for a, b in points)
+        heads = element.get("heads")
+        if isinstance(heads, list) and len(heads) == 2:
+            at_start, at_end = heads[0] != "none", heads[1] != "none"
+        else:
+            head = element.get("head", "end")
+            at_start, at_end = head == "both", head in ("end", "both")
+        marker = f"{self.prefix}-{z}"
+        markers = (f' marker-end="url(#head-{marker})"' if at_end else "") + \
+                  (f' marker-start="url(#tail-{marker})"' if at_start else "")
+        dash = ' stroke-dasharray="8 6"' if element.get("dash") else ""
+        label = ""
+        if element.get("label"):
+            a, b = points[len(points) // 2 - 1], points[len(points) // 2]
+            lx, ly = (a[0] + b[0]) / 2 - self.min_x, (a[1] + b[1]) / 2 - self.min_y
+            label = (f'<text x="{lx:.1f}" y="{ly + 4:.1f}" text-anchor="middle" font-size="13" '
+                     f'fill="{stroke}" stroke="#fff" stroke-width="4" paint-order="stroke">'
+                     f'{html.escape(str(element["label"]))}</text>')
+        return (f'<svg class="layer" style="z-index:{z}" width="{self.width:.0f}" height="{self.height:.0f}">'
+                f'<defs><marker id="head-{marker}" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto">'
+                f'<path d="M0,0 L10,5 L0,10 z" fill="{stroke}"/></marker>'
+                f'<marker id="tail-{marker}" markerWidth="10" markerHeight="10" refX="1" refY="5" orient="auto">'
+                f'<path d="M10,0 L0,5 L10,10 z" fill="{stroke}"/></marker></defs>'
+                f'<polyline points="{line}" fill="none" stroke="{stroke}" stroke-width="2"{dash}{markers}/>'
+                f'{label}</svg>')
+
+    def stroke(self, element, z):
+        points = [number(p) for p in element.get("points", [])]
+        x, y = number(element.get("x")), number(element.get("y"))
+        line = " ".join(f"{x + a - self.min_x:.1f},{y + b - self.min_y:.1f}"
+                        for a, b in zip(points[0::2], points[1::2]))
+        stroke = color(element.get("color"), INK, INK["ink"])
+        width = number(element.get("width"), 3)
+        return (f'<svg class="layer" style="z-index:{z}" width="{self.width:.0f}" height="{self.height:.0f}">'
+                f'<polyline points="{line}" fill="none" stroke="{stroke}" stroke-width="{width:.1f}" '
+                f'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+
+    def element(self, element, z):
+        kind = element.get("type")
+        x, y, w, h = self.box(element)
+        if kind == "container":
+            return (f'<div class="section" style="{self.place(x, y, z, w, h)}">'
+                    f'<div class="section-title">{inline(element.get("text", ""))}</div></div>')
+        if kind in ("shape", "note"):
+            hollow = element.get("hollow")
+            note = kind == "note"
+            background = "transparent" if hollow else color(element.get("color"), FILL,
+                                                             FILL["yellow"] if note else FILL["green"])
+            border = (f'2px solid {color(element.get("stroke"), INK, INK["ink"])}'
+                      if element.get("stroke") or hollow else "none")
+            radius = "12px" if element.get("kind") in ("rounded", "pill") or note else "0"
+            align = element.get("textAlign") if element.get("textAlign") in ("left", "right") else \
+                ("left" if note else "center")
+            justify = {"left": "flex-start", "right": "flex-end"}.get(align, "center")
+            dark = not hollow and luminance(background) < 0.4
+            author = f'<div class="author">{html.escape(str(element.get("author", "")))}</div>' if note else ""
+            return (f'<div class="block{" note" if note else ""}" style="{self.place(x, y, z, w, h)}'
+                    f'background:{background};border:{border};border-radius:{radius};'
+                    f'font-size:{SIZE.get(element.get("size"), 15)}px;text-align:{align};'
+                    f'align-items:{justify};color:{"#ffffff" if dark else "#1e1e1e"}">'
+                    f'<div>{rich(element.get("text", ""))}</div>{author}</div>')
+        if kind == "text":
+            size = SIZE.get(element.get("size"), 16)
+            wrap = number(element.get("wrap"))
+            width = f"width:{wrap:.0f}px;" if wrap > 0 else "white-space:nowrap;"
+            text, fg = element.get("text") or "", color(element.get("color"), INK, INK["ink"])
+            if not text and element.get("placeholder"):
+                text, fg = element["placeholder"], "#999999"
+            align = element.get("textAlign") if element.get("textAlign") in ("center", "right") else "left"
+            return (f'<div class="text" style="{self.place(x, y, z)}{width}font-size:{size}px;'
+                    f'color:{fg};text-align:{align}">{rich(text)}</div>')
+        if kind == "table":
+            return self.table(element, x, y, z)
+        if kind == "link":
+            href = str(element.get("href", ""))
+            safe = href if href.startswith(("https://", "http://")) else "#"
+            return (f'<a class="link" href="{html.escape(safe)}" style="{self.place(x, y, z, w, h)}">'
+                    f'Linked artifact<br><small>{html.escape(href)}</small></a>')
+        if kind == "image":
+            source = str(element.get("src", ""))
+            alt = html.escape(str(element.get("alt", "")))
+            if source.startswith("data:image/"):
+                return (f'<img class="image" src="{html.escape(source)}" alt="{alt}" '
+                        f'style="{self.place(x, y, z, w, h)}">')
+            return f'<div class="missing" style="{self.place(x, y, z, w, h)}">Picture: {alt}</div>'
+        if kind == "html":
+            title = re.search(r"<title>(.*?)</title>", str(element.get("html", "")), re.S)
+            name = html.escape(title.group(1).strip()) if title else "Embedded page"
+            return f'<div class="missing" style="{self.place(x, y, z, w, h)}">{name} (runs only on the board)</div>'
+        if kind == "stroke":
+            return self.stroke(element, z)
+        if kind == "arrow":
+            return self.arrow(element, z)
+        return ""  # stickers and anything unknown
+
+    def table(self, element, x, y, z):
+        columns = sorted(element.get("cols", {}).items(), key=lambda item: number(item[1].get("at")))
+        rows = sorted(element.get("rows", {}).items(), key=lambda item: number(item[1].get("at")))
+        fills = element.get("fills", {})
+        parts = [f'<table class="table" style="{self.place(x, y, z)}'
+                 f'font-size:{SIZE.get(element.get("size"), 15)}px"><colgroup>']
+        parts += [f'<col style="width:{number(column.get("w"), 120):.0f}px">' for _, column in columns]
+        parts.append("</colgroup>")
+        for index, (row_key, row) in enumerate(rows):
+            tag = "th" if index == 0 else "td"
+            parts.append("<tr>")
+            for column_key, _ in columns:
+                shade = fills.get(row_key, {}).get(column_key) if isinstance(fills.get(row_key), dict) else None
+                style = f' style="background:{color(shade, FILL, FILL["gray"])}"' if shade else ""
+                parts.append(f"<{tag}{style}>{rich(row.get(column_key, ''))}</{tag}>")
+            parts.append("</tr>")
+        parts.append("</table>")
+        return "".join(parts)
+
+    def render(self):
+        self.bounds()
+        body = "\n".join(self.element(self.elements[key], z) for z, key in enumerate(self.order, start=1))
+        return (f'<div class="board" style="width:{self.width:.0f}px;height:{self.height:.0f}px">\n'
+                f'{body}\n</div>')
+
+
+STYLE = """
+html, body { margin: 0; padding: 0; background: #fafafa; }
+body { font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; color: #1e1e1e; }
+.page-title { font-size: 22px; margin: 24px 24px 0; color: #555; }
+.board { position: relative; }
+.board > * { position: absolute; box-sizing: border-box; }
+.section { border: 1.5px solid #c9cdd2; border-radius: 10px; background: rgba(240, 242, 245, .55); }
+.section-title { position: absolute; top: -30px; left: 2px; font-size: 18px; font-weight: 600; white-space: nowrap; }
+.block { display: flex; flex-direction: column; justify-content: center; padding: 8px 10px; overflow: hidden; line-height: 1.3; }
+.note { justify-content: flex-start; box-shadow: 0 2px 6px rgba(0, 0, 0, .15); }
+.author { margin-top: auto; font-size: 11px; color: #555; }
+.text { line-height: 1.35; }
+.layer { left: 0; top: 0; pointer-events: none; overflow: visible; }
+.table { border-collapse: collapse; background: #fff; table-layout: fixed; }
+.table th, .table td { border-bottom: 1px solid #dde1e5; padding: 6px 8px; text-align: left; vertical-align: top; line-height: 1.3; }
+.table th { background: #f1f3f5; }
+.link { display: block; padding: 8px 12px; border: 1.5px solid #c9cdd2; border-radius: 10px; background: #fff; color: #1971c2; font-size: 14px; text-decoration: none; overflow: hidden; }
+.missing { display: flex; align-items: center; justify-content: center; padding: 8px; border: 1.5px dashed #adb5bd; border-radius: 10px; background: #fff; color: #555; font-size: 14px; text-align: center; overflow: hidden; }
+.image { object-fit: contain; }
+ul, ol { margin: 2px 0; padding-left: 20px; }
+code { font-family: ui-monospace, Menlo, monospace; font-size: .9em; background: rgba(0, 0, 0, .06); padding: 0 3px; border-radius: 3px; }
+a { color: #1971c2; }
+"""
+
+
+def render_whiteboard(collections, title, source):
+    board = collections.get("board", {})
+    meta = board.get("meta", {}).get("data", {})
+    title = meta.get("title") or title or "Whiteboard"
+    elements = {key: doc.get("data", {}) for key, doc in collections.get("elements", {}).items()
+                if isinstance(doc.get("data"), dict)}
+    # board/pages is {pages: {<id>: {name, at, parent, gone}}}, listed by "at"
+    pages = board.get("pages", {}).get("data", {}).get("pages")
+    pages = {key: value for key, value in pages.items() if isinstance(value, dict)} \
+        if isinstance(pages, dict) else {}
+    gone = {key for key, value in pages.items() if value.get("gone")}
+    pages = {key: value for key, value in pages.items() if key not in gone}
+    by_page = {}
+    for key, element in elements.items():
+        page = element.get("page") or "p1"
+        if page not in gone:
+            by_page.setdefault(page, {})[key] = element
+    names = {key: value.get("name") for key, value in pages.items()}
+    order = [key for key in sorted(pages, key=lambda key: number(pages[key].get("at"))) if key in by_page]
+    order += sorted(key for key in by_page if key not in order)
+    sections = []
+    for index, page in enumerate(order, start=1):
+        heading = ""
+        if len(order) > 1:
+            heading = f'<h2 class="page-title">{html.escape(str(names.get(page) or page))}</h2>\n'
+        sections.append(heading + Board(by_page[page], meta.get("order", []), f"p{index}").render())
+    exported = time.strftime("%Y-%m-%d %H:%M")
+    return (f'<!DOCTYPE html>\n<html><head><meta charset="utf-8">\n'
+            f'<title>{html.escape(title)}</title>\n'
+            f'<meta name="generator" content="{APP_NAME}">\n'
+            f'<!-- exported from {html.escape(source)} on {exported} -->\n'
+            f'<style>{STYLE}</style></head>\n<body>\n{"".join(sections)}\n</body></html>\n')
+
+
+# ------------------------------------------------------------------------- main
+
+def output_path(value, title, extension):
+    """The file named by -o, else a new file named after the title: an earlier export stays."""
+    if value and value != "-":
+        return Path(value), "w"
+    name = re.sub(r"[^\w.-]+", "-", title or "artifact", flags=re.UNICODE).strip("-.") or "artifact"
+    # file names hold 255 bytes: leave room for a number and the extension
+    while len(name.encode()) > 200:
+        name = name[:-1]
+    path, count = Path(f"{name}{extension}"), 1
+    while path.exists():
+        count += 1
+        path = Path(f"{name}-{count}{extension}")
+    return path, "x"
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Export a claude.ai artifact (a whiteboard or an HTML page) to a local file.")
+    parser.add_argument("artifact", help="artifact link (https://claude.ai/artifact/…) or its id")
+    parser.add_argument("-o", "--output", metavar="FILE",
+                        help="file to write, - for stdout (default: the artifact's title in the current directory)")
+    parser.add_argument("-f", "--format", choices=("html", "json"), default="html",
+                        help="html: the page or the rendered whiteboard (default); json: the raw documents")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("-p", "--profile", metavar="NAME",
+                          help="Chrome profile to copy the login from, by name or directory (default: the last used)")
+    profiles.add_argument("-c", "--clean", action="store_true",
+                          help="start with an empty Chrome profile and log in in the window")
+    parser.add_argument("-t", "--timeout", type=int, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                        help=f"how long to wait for the artifact, a login included (default: {DEFAULT_TIMEOUT})")
+    args = parser.parse_args()
+
+    try:
+        url = artifact_url(args.artifact)
+    except ValueError as error:
+        parser.error(str(error))
+    chrome = chrome_helpers.find_chrome()
+    if chrome is None:
+        log("Google Chrome is not installed.")
+        return 1
+
+    try:
+        source = None if args.clean else chrome_helpers.chrome_profile(args.profile)
+    except RuntimeError as error:
+        log(str(error))
+        return 1
+    log(f"opening {url} in a Chrome window …")
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-") as profile:
+            profile_directory = None
+            if source:
+                chrome_helpers.copy_profile(*source, Path(profile), APP_NAME)
+                profile_directory = source[1]
+            # the hint lets Chrome open its window on a Wayland-only desktop too
+            with chrome_helpers.chrome_session(chrome, profile, profile_directory,
+                                                arguments=["--ozone-platform-hint=auto"]) as devtools:
+                result = capture(devtools, url, args.timeout, raw=args.format == "json")
+    except (RuntimeError, EOFError, BrokenPipeError) as error:
+        log(str(error))
+        return 1
+    except OSError as error:
+        log(f"cannot prepare the Chrome profile: {error}")
+        return 1
+
+    if args.format == "json":
+        content = json.dumps({"artifact": url, "slug": result.slug, "title": result.title,
+                              "type": result.kind,
+                              "collections": {name: list(docs.values()) for name, docs in result.collections.items()}},
+                             ensure_ascii=False, indent=2) + "\n"
+        extension = ".json"
+    elif result.kind == "whiteboard":
+        content = render_whiteboard(result.collections, result.title, url)
+        extension = ".html"
+    elif result.index_html is not None:
+        content, extension = result.index_html, ".html"
+    else:
+        log(f"no HTML export for a {result.kind} artifact: use --format json")
+        return 1
+
+    if args.output == "-":
+        sys.stdout.write(content)
+        return 0
+    path, mode = output_path(args.output, result.title, extension)
+    try:
+        with open(path, mode, encoding="utf-8") as file:
+            file.write(content)
+    except OSError as error:
+        log(f"cannot write {path}: {error}; writing to stdout instead")
+        sys.stdout.write(content)
+        return 1
+    log(f"wrote {path} ({result.kind}, {result.title or result.slug})")
+    print(path)
+    return 0
+
+
+def terminate(_signal, _frame):
+    raise KeyboardInterrupt  # so the window closes and the profile copy is removed
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

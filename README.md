@@ -905,6 +905,31 @@ aish /usr/local/bin/my-script
 aish ./new-tool
 ```
 
+### `claude-artifact-export`
+Exports a claude.ai artifact to a local file: a whiteboard as a static HTML page, an HTML page artifact as its published `index.html`, or either as the raw JSON of its documents. claude.ai keeps artifacts behind its login and Cloudflare, and a whiteboard's content only in the artifact's database, so the tool opens the artifact in a dedicated Google Chrome window with a copy of your Chrome profile, the way [`browser-audio-record`](#browser-audio-record) does (you stay logged in; the copy is deleted afterwards), reads what the page itself loads over the DevTools protocol, and closes the window. For a page artifact it asks the artifact's own frame for its `index.html`.
+
+The whiteboard page shows sections, blocks, sticky notes with their authors, texts with their marks and links, tables, arrows with labels, pen lines, pictures stored in the board, link cards and one board per page. Embedded live artifacts and uploaded pictures appear as labelled placeholders. Arrows take simple right-angle routes, so they can differ a little from the board's.
+
+The window is visible, as Cloudflare refuses headless Chrome. If claude.ai asks you to log in or shows its Cloudflare check, do it in that window; the tool says so and waits for `--timeout` seconds. Requires Google Chrome. The Chrome handling (profile copy, DevTools pipes) lives in `lib/cli-helpers/chrome_helpers.py`, shared with the other Chrome tools.
+
+**Usage:** `claude-artifact-export [OPTIONS] ARTIFACT`
+
+| Argument / Flag | Description |
+|---|---|
+| `ARTIFACT` | Artifact link (`https://claude.ai/artifact/…`, a share key is dropped) or its id |
+| `-o`, `--output FILE` | File to write, `-` for stdout (default: a new file named after the artifact's title in the current directory, numbered when the name is taken) |
+| `-f`, `--format html\|json` | `html`: the page or the rendered whiteboard (default); `json`: the raw documents of every collection the page loaded |
+| `-p`, `--profile NAME` | Chrome profile to copy the login from, by name or directory (default: the last used) |
+| `-c`, `--clean` | Start with an empty Chrome profile and log in in the window |
+| `-t`, `--timeout SECONDS` | How long to wait for the artifact, a login included (default: 180) |
+
+**Examples:**
+```bash
+claude-artifact-export https://claude.ai/artifact/9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export -o board.html 9VqtAfPgutH1QyxZKZ7eHj
+claude-artifact-export -f json -o board.json 9VqtAfPgutH1QyxZKZ7eHj
+```
+
 ### `claude-session`
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Claude CLI.
 
@@ -2182,7 +2207,7 @@ An empty `subjectPrefix` sends the subjects without a prefix.
 | `--since YYYY-MM-DD` | `list`, `download`, `send`: only the invoices from this date on. |
 | `-o, --output DIR` | `download`: folder for the PDFs (default: the Downloads folder, `xdg-user-dir DOWNLOAD`), created when missing. |
 | `--profile PROFILE` | Chrome profile folder (default: `Default`). |
-| `--user-data-dir DIR` | Chrome user data folder (default: `~/.config/google-chrome`). |
+| `--user-data-dir DIR` | Chrome user data folder (default: `google-chrome` in `$CHROME_CONFIG_HOME`, else `$XDG_CONFIG_HOME`, else `~/.config`). |
 
 **Examples:**
 ```bash

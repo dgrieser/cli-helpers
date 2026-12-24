@@ -2,15 +2,12 @@
 """Record the audio output of a dedicated Chrome session."""
 
 import argparse
-from collections import deque
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,16 +16,15 @@ from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
+LIB = ROOT / "lib" / "cli-helpers"
+if not LIB.is_dir():
+    LIB = Path("/usr/local/lib/cli-helpers")
+sys.path.insert(0, str(LIB))
+import chrome_helpers  # noqa: E402
+
 OVERLAY = "browser-audio-record.js"
 WORLD = "browser-audio-record"
 BINDING = "browserAudioControl"
-# Caches and open tabs are left out of the profile copy.
-SKIPPED = {
-    "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
-    "GrShaderCache", "ShaderCache", "CacheStorage", "ScriptCache", "Shared Dictionary",
-    "Sessions", "Current Session", "Current Tabs", "Last Session", "Last Tabs",
-    "LOCK", "SingletonCookie", "SingletonLock", "SingletonSocket",
-}
 
 
 def ask(question):
@@ -40,16 +36,6 @@ def ask(question):
         stdout=subprocess.PIPE, text=True,
     )
     return result.stdout.strip() if result.returncode == 0 else ""
-
-
-def stop_process(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
 
 
 @contextmanager
@@ -75,97 +61,7 @@ def audio_sink(name):
             raise RuntimeError("Could not create an audio sink. Check your PipeWire session.")
         yield process
     finally:
-        stop_process(process)
-
-
-def chrome_profile(name):
-    """Return the Chrome user data directory and the profile directory to copy."""
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    root = Path(os.environ.get("CHROME_CONFIG_HOME") or config) / "google-chrome"
-    try:
-        profiles = json.loads((root / "Local State").read_text())["profile"]
-    except (OSError, ValueError, KeyError):
-        raise RuntimeError(f"No Chrome profile found in {root}.") from None
-    if name is None:
-        name = profiles.get("last_used") or "Default"
-    else:
-        names = {info.get("name"): directory
-                 for directory, info in profiles.get("info_cache", {}).items()}
-        name = names.get(name, name)
-    if Path(name).name != name or name in ("", ".", ".."):
-        raise RuntimeError(f"Chrome profile must be a name or a directory in {root}: {name}")
-    if not (root / name / "Preferences").is_file():
-        raise RuntimeError(f"Chrome profile not found: {name}")
-    return root, name
-
-
-def copy_profile(root, name, destination):
-    """Copy a Chrome profile so the recorder reuses its logins.
-
-    Chrome refuses remote debugging on its default user data directory and
-    allows one browser per directory, so the recorder works on a copy.
-    """
-    snapshots = []
-
-    def copy(source, target):
-        try:
-            if snapshot(source, target):
-                snapshots.append(Path(target))
-            else:
-                shutil.copy2(source, target)
-        except FileNotFoundError:
-            pass  # Chrome removed the file while we copied it.
-
-    shutil.copy2(root / "Local State", destination / "Local State")
-    try:
-        shutil.copytree(root / name, destination / name, symlinks=True,
-                        ignore=lambda _directory, names: SKIPPED.intersection(names),
-                        copy_function=copy)
-    except shutil.Error as error:
-        print(f"browser-audio-record: some profile files were not copied: {error}",
-              file=sys.stderr)
-    # A copied journal would roll back or replay changes the snapshot already holds.
-    for database in snapshots:
-        for suffix in ("-journal", "-wal", "-shm"):
-            database.with_name(database.name + suffix).unlink(missing_ok=True)
-    # A profile copied from a running Chrome looks crashed: skip the restore prompt.
-    preferences = destination / name / "Preferences"
-    try:
-        settings = json.loads(preferences.read_text())
-        settings.setdefault("profile", {}).update(exit_type="Normal", exited_cleanly=True)
-        preferences.write_text(json.dumps(settings))
-    except (OSError, ValueError, AttributeError):
-        pass
-
-
-def snapshot(source, target):
-    """Copy a SQLite database consistently; False if it is not one or is locked.
-
-    Chrome keeps most of its databases locked: those are copied file by file,
-    together with their journals.
-    """
-    with open(source, "rb") as file:
-        if file.read(16) != b"SQLite format 3\0":
-            return False
-    try:
-        database = sqlite3.connect(f"{Path(source).as_uri()}?mode=ro", uri=True,
-                                   timeout=0.1, isolation_level=None)
-    except sqlite3.Error:
-        return False
-    try:
-        # Hold a read lock first, so the backup cannot wait on Chrome's writes.
-        database.execute("BEGIN")
-        database.execute("SELECT count(*) FROM sqlite_master").fetchone()
-        with sqlite3.connect(target) as copy:
-            database.backup(copy)
-        copy.close()
-        shutil.copystat(source, target)
-        return True
-    except sqlite3.Error:
-        Path(target).unlink(missing_ok=True)
-        return False
-    finally:
-        database.close()
+        chrome_helpers.stop_process(process)
 
 
 class Recording:
@@ -194,7 +90,7 @@ class Recording:
             raise RuntimeError("FFmpeg did not start capturing browser audio.")
         except (OSError, RuntimeError):
             if self.process is not None:
-                stop_process(self.process)
+                chrome_helpers.stop_process(self.process)
                 self.process.stdin.close()
             self.temporary.unlink()
             self.process = self.temporary = None
@@ -223,67 +119,15 @@ class Recording:
             print(output, flush=True)
             return output
         finally:
-            stop_process(process)
+            chrome_helpers.stop_process(process)
             temporary.unlink(missing_ok=True)
 
 
-class DevTools:
-    """Chrome uses NUL-delimited JSON on the two debugging pipes."""
-
-    def __init__(self, reader, writer):
-        self.reader = reader
-        self.writer = writer
-        self.buffer = bytearray()
-        self.events = deque()
-        self.sequence = 0
-        self.session = None
-
-    def send(self, method, params=None, session=None):
-        self.sequence += 1
-        message = {"id": self.sequence, "method": method, "params": params or {}}
-        if session:
-            message["sessionId"] = session
-        self.writer.write(json.dumps(message).encode() + b"\0")
-        self.writer.flush()
-        return self.sequence
-
-    def receive(self, timeout):
-        deadline = time.monotonic() + timeout
-        while (end := self.buffer.find(0)) == -1:
-            remaining = max(0, deadline - time.monotonic())
-            if not select.select([self.reader], [], [], remaining)[0]:
-                return None
-            chunk = os.read(self.reader.fileno(), 65536)
-            if not chunk:
-                raise EOFError("Chrome closed its debugging pipe.")
-            self.buffer.extend(chunk)
-        message = json.loads(self.buffer[:end])
-        del self.buffer[:end + 1]
-        return message
-
-    def call(self, method, params=None, session=None):
-        request = self.send(method, params, session)
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            message = self.receive(deadline - time.monotonic())
-            if message is None:
-                break
-            if message.get("id") == request:
-                if "error" in message:
-                    raise RuntimeError(f'{method}: {message["error"]["message"]}')
-                return message["result"]
-            if "method" in message:
-                self.events.append(message)
-        raise RuntimeError(f"Chrome did not respond to {method}.")
+class DevTools(chrome_helpers.DevTools):
+    """The tab of the recording, with the overlay and its buttons."""
 
     def prepare_page(self, script):
-        targets = self.call("Target.getTargets")["targetInfos"]
-        page = next((target for target in targets if target["type"] == "page"), None)
-        if page is None:
-            raise RuntimeError("Chrome did not open a tab.")
-        self.session = self.call("Target.attachToTarget", {
-            "targetId": page["targetId"], "flatten": True,
-        })["sessionId"]
+        self.attach_page()
         # Page events must be enabled for the new-document script to run.
         self.call("Page.enable", session=self.session)
         self.call("Runtime.enable", session=self.session)
@@ -300,58 +144,6 @@ class DevTools:
             "contextId": context,
             "expression": f"globalThis.setBrowserAudioStatus(...{state})",
         }, self.session)
-
-
-@contextmanager
-def chrome_session(chrome, profile, sink, profile_directory=None):
-    # Chrome expects its read pipe on FD 3 and its write pipe on FD 4.
-    with debugging_pipes() as (reader, writer, child_read, child_write), tempfile.TemporaryFile() as log:
-        process = subprocess.Popen(
-            ["/bin/bash", "-c",
-             'read_fd=$1 write_fd=$2; shift 2; '
-             'exec 3<&"$read_fd" 4>&"$write_fd"; '
-             'if (( read_fd > 4 )); then exec {read_fd}<&-; fi; '
-             'if (( write_fd > 4 )); then exec {write_fd}>&-; fi; '
-             'exec "$@"',
-             "chrome", str(child_read.fileno()), str(child_write.fileno()), chrome,
-             f"--user-data-dir={profile}", "--remote-debugging-pipe",
-             *([f"--profile-directory={profile_directory}", "--disable-sync"]
-               if profile_directory else []),
-             "--no-first-run", "--no-default-browser-check", "--new-window", "about:blank"],
-            pass_fds=(child_read.fileno(), child_write.fileno()),
-            env={**os.environ, "PULSE_SINK": sink},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-            start_new_session=True,
-        )
-        child_read.close()
-        child_write.close()
-        devtools = DevTools(reader, writer)
-        try:
-            yield devtools
-        except (EOFError, BrokenPipeError):
-            log.seek(0)
-            sys.stderr.write(log.read().decode(errors="replace"))
-            raise
-        finally:
-            if process.poll() is None:
-                try:
-                    devtools.send("Browser.close")
-                    process.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    stop_process(process)
-
-
-@contextmanager
-def debugging_pipes():
-    child_read, parent_write = os.pipe()
-    parent_read, child_write = os.pipe()
-    with (
-        os.fdopen(parent_read, "rb", buffering=0) as reader,
-        os.fdopen(parent_write, "wb") as writer,
-        os.fdopen(child_read, "rb") as child_input,
-        os.fdopen(child_write, "wb") as child_output,
-    ):
-        yield reader, writer, child_input, child_output
 
 
 def run_page(devtools, recording, sink_process):
@@ -423,27 +215,27 @@ def main():
     if not output.parent.is_dir():
         parser.error(f"output directory does not exist: {output.parent}")
 
-    chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+    chrome = chrome_helpers.find_chrome()
     missing = [tool for tool in ("pw-loopback", "pw-cli", "ffmpeg") if not shutil.which(tool)]
     if chrome is None:
         missing.insert(0, "Google Chrome")
     if missing:
         parser.error("missing dependencies: " + ", ".join(missing))
 
-    overlay = ROOT / "lib" / "cli-helpers" / OVERLAY
-    if not overlay.is_file():
-        overlay = Path("/usr/local/lib/cli-helpers") / OVERLAY
+    overlay = LIB / OVERLAY
     script = overlay.read_text()
-    source = None if args.clean else chrome_profile(args.profile)
+    source = None if args.clean else chrome_helpers.chrome_profile(args.profile)
     with tempfile.TemporaryDirectory(prefix="browser-audio-") as profile:
         profile_directory = None
         if source is not None:
-            copy_profile(*source, Path(profile))
+            chrome_helpers.copy_profile(*source, Path(profile), "browser-audio-record")
             profile_directory = source[1]
         sink = Path(profile).name
         recording = Recording(output, f"{sink}.monitor")
         with (audio_sink(sink) as sink_process,
-              chrome_session(chrome, profile, sink, profile_directory) as devtools):
+              chrome_helpers.chrome_session(chrome, profile, profile_directory,
+                                             env={**os.environ, "PULSE_SINK": sink},
+                                             devtools_class=DevTools) as devtools):
             devtools.prepare_page(script)
             try:
                 if args.auto_start:

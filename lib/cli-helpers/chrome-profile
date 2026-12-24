@@ -13,11 +13,14 @@ left alone as well, so a first start still sets up everything else.
 import argparse
 import json
 import os
-import socket
 import sqlite3
 import sys
 import time
 import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from chrome_helpers import chrome_running, user_data_dir  # noqa: E402
 
 
 # Chrome stores times as microseconds since 1601-01-01
@@ -32,24 +35,6 @@ def log(message):
 def fail(message):
     log(f"ERROR: {message}")
     sys.exit(1)
-
-
-def chrome_running(user_data_dir):
-    """Chrome links SingletonLock to <hostname>-<pid> while it runs."""
-    try:
-        target = os.readlink(os.path.join(user_data_dir, "SingletonLock"))
-    except OSError:
-        return False
-    host, _, pid = target.rpartition("-")
-    if host != socket.gethostname() or not pid.isdigit():
-        return False
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
 
 
 def merge(dst, src, path, changes):
@@ -133,8 +118,8 @@ def update_search_engines(profile_dir, engines_files, dry_run):
 def main():
     parser = argparse.ArgumentParser(description="Apply the shipped Chrome settings and search engines to a profile.")
     parser.add_argument("data_dir", help="the shipped preferences.json and search-engines.json")
-    parser.add_argument("--profile", default=os.path.expanduser("~/.config/google-chrome/Default"),
-                        help="the Chrome profile (default: ~/.config/google-chrome/Default)")
+    parser.add_argument("--profile", default=str(user_data_dir() / "Default"),
+                        help=f"the Chrome profile (default: {user_data_dir() / 'Default'})")
     parser.add_argument("-n", "--dry-run", action="store_true", help="only show what would change")
     args = parser.parse_args()
 

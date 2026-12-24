@@ -26,7 +26,10 @@ import shutil
 import struct
 import subprocess
 import sys
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from chrome_helpers import user_data_dir as chrome_user_data_dir  # noqa: E402
 
 CHROME = "/opt/google/chrome/google-chrome"
 APP_KEY_PREFIX = b"web_apps-dt-"
@@ -419,8 +422,8 @@ def refresh_caches(icons_dir, applications_dir):
 
 def main():
     parser = argparse.ArgumentParser(description="Write the desktop entries of the web apps installed in Chrome.")
-    parser.add_argument("--user-data-dir", default=os.path.expanduser("~/.config/google-chrome"),
-                        help="the data folder of Chrome with its profiles (default: ~/.config/google-chrome)")
+    parser.add_argument("--user-data-dir", default=str(chrome_user_data_dir()),
+                        help=f"the data folder of Chrome with its profiles (default: {chrome_user_data_dir()})")
     parser.add_argument("-n", "--dry-run", action="store_true", help="only show what would change")
     args = parser.parse_args()
 
