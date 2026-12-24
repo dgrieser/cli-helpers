@@ -1590,7 +1590,11 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
         restore_mode(term.in_fd, old_settings)
         if progress:
             try:
-                if args.follow_progress and not interrupted:
+                if args.follow_progress and not interrupted and not progress.done:
+                    if args.follow_title:
+                        title = ''.join(char for char in args.follow_title if char.isprintable())
+                        term.write('\033]2;' + title + '\a')
+                        term.flush()
                     progress.follow()
             except KeyboardInterrupt:
                 sys.exit(130)
@@ -1659,6 +1663,7 @@ def main():
     parser.add_argument('--until-readable', type=int, metavar='FD', help='Close the picker without selecting when FD becomes readable')
     parser.add_argument('--progress-fd', type=int, metavar='FD', help='Display progress from FD below the picker while waiting for --until-readable')
     parser.add_argument('--follow-progress', action='store_true', help='Keep displaying progress after closing the picker until --until-readable signals completion')
+    parser.add_argument('--follow-title', help='Set the terminal title when switching from the picker to --follow-progress')
     parser.add_argument('--timeout', type=int, help='Single-line mode only: accept the input (or the default) after this many seconds without a key press, with a countdown next to the input; the first key stops the countdown')
     parser.add_argument('--no-abort-message', dest='no_abort_message', action='store_true', help='Leave the terminal as it was when the prompt is aborted, instead of noting the abort on a line of its own; for a caller that asks the next question in its place')
     parser.add_argument('prompt_fallback', nargs='*', type=str, help=argparse.SUPPRESS)
@@ -1767,6 +1772,8 @@ def main():
         parser.error('--progress-fd requires --until-readable')
     if args.follow_progress and args.progress_fd is None:
         parser.error('--follow-progress requires --progress-fd')
+    if args.follow_title and not args.follow_progress:
+        parser.error('--follow-title requires --follow-progress')
     if (prompt_select or prompt_complete) and (prompt_protected or args.single_line):
         print('ERROR: --select and --complete cannot be combined with --protected or --single-line.', file=sys.stderr)
         sys.exit(1)

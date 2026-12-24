@@ -474,6 +474,7 @@ def test_terminal_progress(repo, monkeypatch, term, no_color, muted):
     result = subprocess.run(["script", "-qec", command, "/dev/null"],
                             capture_output=True, text=True, timeout=12)
     assert result.returncode == 2, result.stdout
+    assert "\033]2;" not in result.stdout and "\033[22;2t" not in result.stdout
     lines = result.stdout.splitlines()
     for line in ("Reviewing whole repository (--full)", "[Codex] reviewing", "[Claude] reviewing"):
         assert (f"\033[38;5;245m{line}\033[0m" if muted else line) in lines
@@ -495,6 +496,30 @@ def test_redirected_progress(repo, monkeypatch):
     assert "\033" not in result.stderr
 
 
+@pytest.mark.parametrize("term", ["xterm-256color", "dumb"])
+def test_interactive_title_uses_repo_root_and_stays_out_of_logs(repo, monkeypatch, term):
+    monkeypatch.setenv("TERM", term)
+    project = repo / "my\a \033project"
+    shutil.copytree(repo / ".git", project / ".git")
+    (project / "subdir").mkdir()
+    monkeypatch.chdir(project / "subdir")
+    for name in ("prompt", "prompt-no-yes", "prompt-select", "clip"):
+        stub(repo, name, "echo quit")
+    stub(repo, "glow", "cat")
+    stub(repo, "git-default", "echo main")
+    command = shlex.join([str(ROOT / "code-review"), "full"]) + " 2>progress.log"
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0 and "Verified report" in result.stdout, result.stdout
+    assert "\033" not in Path("progress.log").read_text()
+    if term == "dumb":
+        assert "\033]2;" not in result.stdout and "\033[22;2t" not in result.stdout
+    else:
+        assert result.stdout.count("\033[22;2t") == result.stdout.count("\033[23;2t") == 1
+        assert "\033]2;my project · code-review · Reviewing\a" in result.stdout
+        assert "\033]2;my project · code-review · Next action\a" in result.stdout
+        assert project.name not in result.stdout
+
+
 @pytest.mark.parametrize("mode", ["watch", "review", "print"])
 def test_progress_tracks_terminal_width_while_idle(repo, mode):
     pexpect = pytest.importorskip("pexpect")
@@ -508,8 +533,13 @@ def test_progress_tracks_terminal_width_while_idle(repo, mode):
                PROGRESS_DURING="watch" if mode == "watch" else "codex")
     env.pop("NO_COLOR", None)
     args = {"watch": ["--watch"], "review": ["full"], "print": ["--print", "full"]}[mode]
+    activity = "Watching" if mode == "watch" else "Reviewing"
+    prefix = f"\033]2;{repo.name} · code-review · "
     with pexpect.spawn(str(ROOT / "code-review"), args, encoding="utf-8", timeout=5,
                        dimensions=(16, 75), env=env) as child:
+        if mode != "print":
+            child.expect_exact("\033[22;2t")
+            child.expect_exact(prefix + f"Choose action · {activity} · MR !1\a")
         child.expect_exact("\033[38;5;245m" + line[:74] + "…\033[0m")
         if mode != "print":
             # The last redraw has the picker first and the live log below.
@@ -520,14 +550,17 @@ def test_progress_tracks_terminal_width_while_idle(repo, mode):
         if mode != "print":
             child.send("\r")
             child.expect_exact("Nothing")
+            child.expect_exact(prefix + f"{activity} · MR !1\a")
         child.setwinsize(16, 49)
         child.expect_exact("\033[38;5;245m" + line[:48] + "…\033[0m")
         (repo / "finish").touch()
         child.expect_exact("Watch stopped" if mode == "watch" else "Verified report")
         if mode == "review":
+            child.expect_exact(prefix + "Next action · MR !1\a")
             child.expect_exact("Quit")
             child.send("q")
         child.expect(pexpect.EOF)
+        assert ("\033[23;2t" in child.before) == (mode != "print")
 
 
 @pytest.mark.parametrize("args", [["full"], ["--print", "full"]])
@@ -546,6 +579,7 @@ def test_cancel_progress_after_picker(repo, args):
             child.expect_exact("After review: Nothing")
         child.sendcontrol("c")
         child.expect(pexpect.EOF)
+        assert ("\033[23;2t" in child.before) == ("--print" not in args)
     assert child.exitstatus == 130
 
 
@@ -1021,7 +1055,8 @@ def test_interactive_isolate_cleanup(tracking_branch, tmp_path_factory, monkeypa
     if interrupt:
         stub(repo, "claude", 'echo "$PWD" > "$LOG/claude.cwd"; echo "Waiting for Ctrl-C" >&2; exec sleep 30')
     with pexpect.spawn(str(ROOT / "code-review"), [str(repo)], encoding="utf-8", timeout=8,
-                       dimensions=(30, 80), env=dict(os.environ, NO_COLOR="1")) as child:
+                       dimensions=(30, 80), env=dict(os.environ, NO_COLOR="1", TERM="xterm-256color")) as child:
+        child.expect_exact(f"\033]2;{repo.name} · code-review · Isolating repository\a")
         if interrupt:
             child.expect_exact("Waiting for Ctrl-C")
             child.sendcontrol("c")
@@ -1029,6 +1064,7 @@ def test_interactive_isolate_cleanup(tracking_branch, tmp_path_factory, monkeypa
             child.expect_exact("Verified report")
         checkout = Path((repo / "claude.cwd").read_text().strip())
         child.expect_exact(f"Isolated worktree: {checkout}")
+        child.expect_exact(f"\033]2;{repo.name} · code-review · Confirm worktree cleanup\a")
         child.expect_exact("Delete isolated worktree? [Y/n]:")
         assert checkout.is_relative_to(temp) and checkout.is_dir()
         if answer == "interrupt":
@@ -1036,6 +1072,7 @@ def test_interactive_isolate_cleanup(tracking_branch, tmp_path_factory, monkeypa
         else:
             child.sendline(answer)
         child.expect(pexpect.EOF)
+        assert child.before.endswith("\033[23;2t")
         if answer:
             assert f"Kept isolated worktree at {checkout}" in child.before
     assert child.exitstatus == (130 if interrupt else 0)
@@ -1155,10 +1192,18 @@ def test_start_watching(remote_repo, monkeypatch):
     monkeypatch.setenv("UPDATED_HEAD", head)
     monkeypatch.setenv("AFTER_REVIEW", "approve-post")
     monkeypatch.setenv("OUTCOME", "clean")
+    monkeypatch.setenv("TERM", "xterm-256color")
     (repo / "choices").write_text("quit\n")
     command = shlex.join([str(ROOT / "code-review"), "--deep", "--watch", URL])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
     assert result.returncode == 0, result.stdout
+    output = result.stdout
+    for activity in ("Fetching request", "Watching", "Choose action · Watching", "Pulling",
+                     "Deep reviewing", "Approving", "Next action", "Confirm worktree cleanup"):
+        title = f"\033]2;repo · code-review · {activity} · MR !1\a"
+        assert title in output, output
+        output = output.split(title, 1)[1]
+    assert output.endswith("\033[23;2t")
     assert (repo / "calls").read_text().splitlines()[0] == "watch"
     assert (repo / "start-menus").read_text().count("After ") == 1
     assert "After watch and review:" in (repo / "start-menus").read_text()

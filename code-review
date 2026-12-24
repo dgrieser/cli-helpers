@@ -84,6 +84,36 @@ progress() {
     fi
 }
 
+# Keep titles out of captured menu answers and redirected progress. Save the
+# shell's title once, including when a picker stays open during a review.
+start_review_title() {
+    [[ "${print}" = 0 && -n "${TERM:-}" && "${TERM}" != dumb && "${TERM}" != linux ]] || return 0
+    exec {title_fd}>&1
+    printf '\033[22;2t' >&"${title_fd}"
+}
+
+set_title_repo() {
+    [ -n "${title_fd}" ] || return 0
+    # Repository names and remote metadata must not terminate the OSC string.
+    local repo="${1##*/}"
+    repo="${repo//[^[:print:]]/}"
+    title_prefix="${repo:+${repo} · }code-review · "
+}
+
+review_title() {
+    [ -n "${title_fd}" ] || return 0
+    title_activity="${1}"
+    if [ -n "${pr_url}" ]; then
+        title_activity+=" · ${pr_ref//[^[:print:]]/}"
+    fi
+    printf '\033]2;%s%s\a' "${title_prefix}" "${title_activity}" >&"${title_fd}"
+}
+
+restore_review_title() {
+    [ -n "${title_fd}" ] || return 0
+    printf '\033[23;2t' >&"${title_fd}"
+}
+
 error() {
     echo "ERROR: ${1}" 1>&2
 }
@@ -171,8 +201,13 @@ exit_on_disconnect() {
 
 ask_after_review() {
     local choice="${work_dir}/after-review" status
+    # prompt-select keeps the live log after an early choice. It switches
+    # back to the running title as soon as the picker closes.
+    if [ -n "${title_fd}" ]; then
+        printf '\033]2;%sChoose action · %s\a' "${title_prefix}" "${title_activity}" >&"${title_fd}"
+    fi
     prompt-select --prompt "${1}" --default nothing --no-abort-message \
-        --until-readable 3 --progress-fd 4 --follow-progress \
+        --until-readable 3 --progress-fd 4 --follow-progress --follow-title "${title_prefix}${title_activity}" \
         --cycle "comments|post-direct|approve-post" \
         "comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments" \
         "approve-post=Approve/Post ${pr_ref} comments" "nothing=Nothing" \
@@ -325,6 +360,11 @@ run_review() {
         after_review=nothing
         find_pull_request
     fi
+    if [ "${operation}" = recheck ]; then
+        review_title "Checking again"
+    else
+        review_title "${reviewing}"
+    fi
     run_worker "${operation}" "${tier}" "${standard_profile}" "${@}" </dev/null
     status=$?
     if [ "${status}" -eq 0 ] || [ "${status}" -eq 2 ]; then
@@ -348,6 +388,7 @@ run_review() {
 
 # The prompt goes through stdin, so text starting with "-" is no option.
 run_followup() {
+    review_title "Answering follow-up"
     progress "Sending follow-up"
     run_worker followup <<< "${1}"
 }
@@ -358,6 +399,7 @@ print_answer() {
 }
 
 show_answer() {
+    review_title "Showing response"
     if [ -t 1 ] && command -v glow >/dev/null 2>&1; then
         # Glow resolves links against the input file's directory. Render
         # from stdin with the checkout as the base, keeping Copy untouched.
@@ -381,6 +423,7 @@ ask_repeat() {
         cycles+=(--cycle "${key}:${initial_deep}|${key}:${other_deep}")
         choices+=("${key}:off=${label}" "${key}:on=Deep ${label,}")
     done
+    review_title "Choose review"
     prompt-select --prompt "Repeat (Tab toggles deep):" --no-abort-message \
         "${cycles[@]}" "${choices[@]}" </dev/tty
 }
@@ -407,6 +450,7 @@ ask_next() {
         fi
     fi
     choices+=("review=Repeat" "followup=Prompt" "quit=Quit")
+    review_title "Next action"
     prompt-select --prompt "Next:" --no-abort-message "${cycles[@]}" "${choices[@]}" </dev/tty
 }
 
@@ -488,6 +532,8 @@ isolate_repository() {
     local -a refs=('refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
                    'refs/remotes/*:refs/remotes/*' '^refs/remotes/origin/HEAD')
     source="$(git -C "${1}" rev-parse --show-toplevel)" || fail "Not in a Git repository: ${1}"
+    set_title_repo "${source}"
+    review_title "Isolating repository"
     head="$(git -C "${source}" rev-parse --verify HEAD)" || fail "No committed HEAD in ${source}"
     branch="$(git -C "${source}" branch --show-current)" || fail "Could not read the current branch"
     if [ -n "${branch}" ] && command -v git-worktree >/dev/null 2>&1; then
@@ -626,6 +672,7 @@ select_repository() {
         repository="${url}"
         pr_host="$(remote_host "${root}")"
         pr_path="$(remote_path "${root}")"
+        set_title_repo "${pr_path}"
         case "${ref}" in
             pull/*|merge_requests/*)
                 [ -z "${mode}" ] || fail "A request link already selects the review target"
@@ -642,15 +689,18 @@ select_repository() {
                     pr_repo="${root}"
                     pr_ref="MR !${pr_number}"
                 fi
+                review_title "Fetching request"
                 link_checkout "${root}"
                 request_checkout
                 ;;
             commit/*)
                 [ -z "${mode}" ] || fail "A commit link already selects the review target"
+                review_title "Fetching commit"
                 link_checkout "${root}"
                 commit_checkout "${ref#commit/}"
                 ;;
             tree/*)
+                review_title "Fetching branch"
                 ref="$(python3 -c '
 import sys
 from urllib.parse import unquote
@@ -679,6 +729,7 @@ find_pull_request() {
     # A linked request remains the only candidate, even on a detached HEAD.
     [ "${linked_mode}" != base ] || return 0
     pr_provider="" pr_host="" pr_path="" pr_number="" pr_url="" pr_repo="" pr_ref="" pr_approved=0
+    review_title "Finding PR/MR"
     branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || return 0
     pr_branch="${branch}"
     remote="$(git config --get "branch.${branch}.remote")"
@@ -828,11 +879,15 @@ approve_pull_request() {
     local head="${reviewed_head}" out
 
     [ -n "${head}" ] || { error "Approval requires a successful clean base or full review."; return 1; }
+    review_title "Checking approval"
     check_coverage || return 1
     if [ "${1}" != automatic ]; then
+        review_title "Confirm approval"
         prompt-no-yes "Approve ${pr_ref} at ${head:0:12} (${pr_url})?" </dev/tty || return 0
+        review_title "Checking approval"
         check_coverage || return 1
     fi
+    review_title "Approving"
     if [ "${pr_provider}" = github ]; then
         approve_github "${head}" || { error "Could not approve ${pr_ref}"; return 1; }
     elif ! out="$(glab mr approve "${pr_number}" --repo "${pr_repo}" --sha "${head}" 2>&1)"; then
@@ -846,6 +901,7 @@ approve_pull_request() {
 
 ask_followup() {
     local label="Follow-up prompt"
+    review_title "${label}"
     prompt --prompt "${label} (Ctrl-D sends):" --no-abort-message </dev/tty
 }
 
@@ -1002,6 +1058,7 @@ draft_comments() {
     write_comment_schema > "${work_dir}/comment-schema.json" || return 1
     while true; do
         if [ -z "${draft}" ] || [ -n "${revision}" ]; then
+            review_title "Drafting comments"
             if run_worker draft "${remote[@]}" <<< "$(comment_draft_prompt "${revision}" "${draft}")" &&
                 valid_comment_draft "${answer_file}"; then
                 mv "${work_dir}/remote.new" "${work_dir}/remote.json" || return 1
@@ -1023,6 +1080,7 @@ draft_comments() {
             jq -r '.notes[]' <<< "${draft}" >&2
             action=post
         else
+            review_title "Review draft comments"
             show_comment_draft "${draft}" || return 1
             choices=("prompt=Prompt to revise")
             if [ "${count}" -gt 0 ]; then
@@ -1033,11 +1091,13 @@ draft_comments() {
         fi
         case "${action}" in
             prompt)
+                review_title "Revise comments"
                 revision="$(prompt --prompt 'How should the draft change? (Ctrl-D sends)' \
                     --no-abort-message </dev/tty)" || revision=""
                 [ -n "${revision//[[:space:]]/}" ] || revision=""
                 ;;
             edit)
+                review_title "Edit comments"
                 if edited="$(edit_comment_draft "${draft}")"; then
                     draft="${edited}"
                 fi
@@ -1047,6 +1107,7 @@ draft_comments() {
                 ;;
             select)
                 local numbers
+                review_title "Select comments"
                 numbers="$(prompt --single-line --prompt 'Keep comment numbers (space-separated):' --no-abort-message </dev/tty)" || continue
                 if edited="$(jq -e --arg numbers "${numbers}" '
                     ($numbers | [scan("\\S+") | tonumber] | unique) as $ids |
@@ -1060,6 +1121,7 @@ draft_comments() {
                 fi
                 ;;
             post)
+                review_title "Posting comments"
                 run_worker post "${remote[@]}" <<< "${draft}" || error "Posting stopped. Check the PR/MR before retrying"
                 return 0
                 ;;
@@ -1071,6 +1133,7 @@ draft_comments() {
 offer_pull() {
     [ -n "${reviewed_branch}" ] && [ "$(clean_tracking_branch)" = "${reviewed_branch}" ] || return 0
     command -v prompt-yes-no >/dev/null 2>&1 || { error "prompt-yes-no not found. Skipping pull."; return 0; }
+    review_title "Confirm pull"
     prompt-yes-no "Run git pull --ff-only on ${reviewed_branch} first?" </dev/tty
     case $? in
         0) ;;
@@ -1082,6 +1145,7 @@ offer_pull() {
         error "Checkout changed while waiting for confirmation. Skipping pull and review."
         return 1
     fi
+    review_title "Pulling"
     git pull --ff-only >&2 || { error "Pull failed. Review skipped."; return 1; }
 }
 
@@ -1097,9 +1161,11 @@ watch_and_pull() {
     local before head base state base_ref tier=review
     before="$(git rev-parse --verify HEAD)" || return 1
     watch_checkout || { error "Watch requires the original clean checkout and remote."; return 1; }
+    review_title "Watching"
     progress "Watching ${pr_ref} in Codex every 5 minutes. Ctrl-C cancels."
     [ "${initial_deep}" = off ] || tier=review-deep
     run_worker watch "${pr_provider}" "${pr_url}" "${tier}" "${standard_profile}" </dev/null || return 1
+    review_title "Checking request"
     if ! read -r head base state base_ref < <(pull_request_refs) ||
         [[ "${state}" != OPEN && "${state}" != opened ]]; then
         error "Could not verify an open ${pr_ref}. Skipping pull and review."
@@ -1111,6 +1177,7 @@ watch_and_pull() {
     fi
     # Pull the request itself, including on a detached link or a branch
     # tracking the default branch instead of the PR/MR source.
+    review_title "Pulling"
     git pull --ff-only --no-tags "${pr_remote}" "$(request_head_ref)" >&2 ||
         { error "Pull failed. Review skipped."; return 1; }
     if [ "$(git rev-parse --verify HEAD)" != "${head}" ] || ! watch_checkout; then
@@ -1171,9 +1238,11 @@ review_again() {
             target=""
             case "${mode}" in
                 base)
+                    review_title "Choose base branch"
                     target="$(prompt --single-line --prompt "Base branch:" --default default --no-abort-message </dev/tty)" || return 130
                     ;;
                 commit)
+                    review_title "Choose commit"
                     target="$(prompt --single-line --prompt "Commit ref:" --default HEAD --no-abort-message </dev/tty)" || return 130
                     ;;
             esac
@@ -1209,6 +1278,7 @@ interactive_loop() {
         action="$(ask_next)" || return 0
         case "${action}" in
             copy)
+                review_title "Copying response"
                 clip "${answer_file}" && echo "Copied to clipboard." 1>&2
                 ;;
             followup)
@@ -1436,6 +1506,7 @@ cleanup() {
         if [[ "${print}" = 0 && "${disconnected}" = 0 && -t 1 ]]; then
             printf 'Isolated worktree: %s\n' "${isolated_checkout}" >&2
             isolated_checkout_clean || echo "Warning: worktree may contain uncommitted changes." >&2
+            review_title "Confirm worktree cleanup"
             prompt-yes-no "Delete isolated worktree?" </dev/tty
             answer=$?
             case "${answer}" in 129|143) disconnected=1 ;; esac
@@ -1452,7 +1523,10 @@ cleanup() {
     fi
     rm -rf -- "${temp_dir}"
 }
-trap cleanup EXIT
+title_fd=""
+title_prefix=""
+title_activity=""
+trap 'cleanup; restore_review_title' EXIT
 exit_on_disconnect
 mkdir "${work_dir}" || fail "Could not create review session directory"
 answer_file="${work_dir}/answer.md"
@@ -1471,6 +1545,7 @@ pr_remote=origin
 pr_remote_url=""
 pr_branch=""
 
+start_review_title
 if [ -n "${repository}" ]; then
     [ "${mode}" != uncommitted ] || fail "Run code-review uncommitted directly in the checkout to review local edits"
     # A caller such as a Git hook can pin Git to a different work tree even after cd.
@@ -1478,6 +1553,9 @@ if [ -n "${repository}" ]; then
     select_repository "${repository}" >&2
     isolated_checkout="${PWD}"
     git config remote.origin.pushurl file:///dev/null || fail "Could not disable pushes from the review checkout"
+elif [ -n "${title_fd}" ]; then
+    set_title_repo "$(git rev-parse --show-toplevel 2>/dev/null)"
+    review_title "Preparing review"
 fi
 [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || fail "Not in a Git repository"
 

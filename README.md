@@ -961,6 +961,8 @@ Without a target, the review is chosen from the state of the repository:
 
 Reviewer progress, commands and timings appear in muted grey below the action picker. Long agent lines end in `…` and redraw as the terminal changes width. Redirecting stderr keeps the full lines in plain text. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed.
 
+Interactive terminal titles start with the repository name and `code-review`, followed by the current activity and any PR/MR number. The title indicates when a picker is open and returns to the running activity after an early choice. On terminals that support saving titles, the previous title returns on exit, including Ctrl-C. `--print` leaves the title alone.
+
 For an open PR/MR, the **After review** picker appears while reviewers work. Without a request link, `gh` or `glab` looks for the request on the current branch's upstream remote (else `origin`). **Nothing** is the default. Move to the first row and press **Tab** to cycle through **Draft**, **Post** and **Approve/Post**. Press **Enter** to choose. Esc or leaving the picker open until the review finishes takes no action.
 
 **Draft** prepares comments for confirmed findings. **Post** publishes them immediately. **Approve/Post** publishes comments when there are findings or approves a clean review without a second prompt, subject to the same revision checks as manual approval. Incomplete reviews and results that don't match the selection return to the regular menu.
