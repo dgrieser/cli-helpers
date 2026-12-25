@@ -96,7 +96,10 @@ if Path(sys.argv[0]).name == "codex":
                 assert params["outputSchema"]["type"] == "object"
                 name = "draft"
             elif params.get("outputSchema") and "actions" in params["outputSchema"]["properties"]:
-                name = "auto-act" if prompt.startswith("Turn the verified full review") else "verify-update"
+                if prompt.startswith("Correct the previous action plan"):
+                    name = "correct-actions"
+                else:
+                    name = "auto-act" if prompt.startswith("Turn the verified full review") else "verify-update"
             elif prompt.startswith("Review independently. Read only."):
                 name = "update"
             elif prompt.startswith("Does this retained review"):
@@ -132,9 +135,11 @@ if Path(sys.argv[0]).name == "codex":
             text = "Assessment answer"
         if name == "update":
             text = "Update checked"
-        if name in ("verify-update", "auto-act"):
+        if name in ("verify-update", "auto-act", "correct-actions"):
             target = json.loads((log / "snapshot").read_text())["target"]
             actions = json.loads(os.environ.get("UPDATE_ACTIONS", "[]"))
+            if name == "correct-actions" and "CORRECTED_ACTIONS" in os.environ:
+                actions = json.loads(os.environ["CORRECTED_ACTIONS"])
             if name == "auto-act" and os.environ.get("AUTO_FIX") and (log / "posted").exists():
                 actions = [dict(action="resolve", root="42", evidence="Verified fix")]
             text = json.dumps(dict(head_sha=os.environ.get("UPDATED_HEAD",target["head_sha"]),
@@ -806,7 +811,7 @@ def test_native_thread_actions(provider):
                                         method="PUT", body={"resolved": True})
 
 
-@pytest.mark.parametrize("case", ["publish", "stale", "partial", "invalid", "uncertain"])
+@pytest.mark.parametrize("case", ["publish", "duplicates", "stale", "partial", "invalid", "uncertain"])
 def test_watch_actions_are_bound_to_live_threads_and_revision(tmp_path, case):
     request = PullRequest("gitlab", "example", "team/repo", "1", URL)
     data = snapshot()
@@ -824,6 +829,8 @@ def test_watch_actions_are_bound_to_live_threads_and_revision(tmp_path, case):
     new = dict(suggestion(), action="new_comment", root=None, evidence="Bug", replacement=None,
                start_line=3, end_line=3)
     actions = [reply, new]
+    if case == "duplicates":
+        actions += [dict(reply), dict(new, evidence="Same defect")]
     replied = notes + [dict(id=4, thread=1, discussion_id="thread1", body=reply["prose"], resolved=False)]
     posted = replied + [dict(id=5, thread=5, discussion_id="thread5", body=new["prose"], resolved=False)]
     snapshots = [data, data, dict(data, existing_comments=replied), dict(data, existing_comments=posted)]
@@ -846,12 +853,13 @@ def test_watch_actions_are_bound_to_live_threads_and_revision(tmp_path, case):
                 watch.process_update(tmp_path, request, review, print)
         else:
             watch.process_update(tmp_path, request, review, print)
-        assert send.call_count == int(case in ("publish", "partial"))
-        assert post.call_count == int(case == "publish")
+        assert send.call_count == int(case in ("publish", "duplicates", "partial"))
+        assert post.call_count == int(case in ("publish", "duplicates"))
     assert not (tmp_path / "watch-full.json").exists()
-    if case == "publish":
+    if case in ("publish", "duplicates"):
         assert post.call_args.args[0]["body"] == new["prose"]
         saved = json.loads(path.read_text())
+        assert saved["history"][-1]["actions"] == [reply, new]
         assert not saved["answered"]
         assert not watch.changes(saved["threads"], request.threads(posted))
         assert "5" in saved["threads"]
@@ -2314,6 +2322,69 @@ def test_auto_posts_watches_resolves_and_approves(resume_request, monkeypatch, f
     assert (repo / "claude-models").read_text().splitlines() == ["claude-fable-5-2", "claude-opus-5-5"]
     assert (repo / "calls").read_text().splitlines().count("auto-act") == 2
     assert all("Fixed" in (repo / f"{name}.prompt").read_text() for name in ("codex", "claude"))
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+def test_auto_conflicting_comments(resume_request, fast_watch, monkeypatch, corrected):
+    repo, _, _ = resume_request
+    rounds = 1 if corrected else 2
+    finding = dict(suggestion(), action="new_comment", root=None, evidence="Empty list")
+    other = dict(finding, prose="Andere Ursache.", evidence="Another defect")
+    monkeypatch.setenv("UPDATE_ACTIONS", json.dumps([finding, other]))
+    if corrected:
+        monkeypatch.setenv("CORRECTED_ACTIONS", json.dumps([dict(finding, prose="Beide Ursachen.")]))
+    stub(repo, "prompt-yes-no", 'echo "$1" >> "$LOG/questions"; exit 1')
+    output = run_auto(repo, "--rounds", str(rounds))
+    assert "Conflicting review actions" in output and "Review failed" not in output
+    assert "file.py" in (repo / "correct-actions.prompt").read_text()
+    assert (repo / "correct-actions.args").read_text() == (repo / "auto-act.args").read_text()
+    calls = (repo / "calls").read_text().splitlines()
+    assert calls.count("codex") == calls.count("auto-act") == calls.count("correct-actions") == rounds
+    assert (repo / "questions").read_text().splitlines() == [
+        "Continue Auto for another 1 round?" if corrected else "Continue Auto for another 2 rounds?"]
+    assert not (repo / "approved").exists()
+    if corrected:
+        assert output.count("Posted ") == 1
+        assert json.loads((repo / "posted").read_text())["body"].startswith("Beide Ursachen.")
+    else:
+        assert "Watching MR" in output
+        assert not (repo / "posted").exists()
+
+
+@pytest.mark.parametrize("case", ["resolve", "stale", "incomplete", "write_failure"])
+def test_auto_conflicting_thread_actions(tmp_path, case):
+    request = PullRequest("github", "github.com", "team/repo", "1", URL)
+    thread = dict(id=10, thread=10, discussion_id="discussion10", resolved=False, body="Issue")
+    data = dict(snapshot(), existing_comments=[thread])
+    latest = dict(data, existing_comments=[dict(thread, body="Edited")]) if case == "stale" else data
+    resolved = dict(data, existing_comments=[dict(thread, resolved=True)])
+    watch.save(tmp_path / "context.json", dict(outcome="clean"))
+    fix = dict(action="resolve", root="10", evidence="Verified fix")
+    reply = dict(action="reply", root="10", evidence="Incomplete", prose="Problem bleibt.")
+    prompts = []
+
+    def decide(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return dict(head_sha=HEAD, complete=True, actions=[fix, reply])
+        assert "thread 10" in prompt
+        return dict(head_sha=HEAD, complete=case != "incomplete", actions=[fix, dict(fix)])
+
+    with patch.object(watch, "check_checkout"), patch.object(request, "own_threads", return_value=["10"]), \
+            patch.object(request, "snapshot", side_effect=[data, latest, resolved]), \
+            patch.object(request, "resolve") as resolve, patch.object(request, "reply") as send:
+        if case == "write_failure":
+            resolve.side_effect = TimeoutError()
+            with pytest.raises(TimeoutError):
+                watch.auto_act(tmp_path, request, HEAD, "full", decide, print)
+        elif case == "incomplete":
+            with pytest.raises(ValueError, match="Incomplete"):
+                watch.auto_act(tmp_path, request, HEAD, "full", decide, print)
+        else:
+            assert watch.auto_act(tmp_path, request, HEAD, "full", decide, print) == (case == "resolve")
+        send.assert_not_called()
+        assert resolve.call_count == int(case in ("resolve", "write_failure"))
+        assert len(prompts) == 2
 
 
 @pytest.mark.parametrize("case", ["open", "uncertain", "other", "stale", "failure"])
