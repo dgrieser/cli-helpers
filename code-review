@@ -32,8 +32,10 @@ In a terminal with an open PR/MR, press Tab on Draft while the review runs
 to cycle through Post, Approve/Post and Auto. Nothing is the default.
 Post publishes comments for confirmed findings. Approve/Post also approves
 a complete review with no findings and matching revisions.
-With findings, Tab on Draft or Check again offers manual approval when
-available. Selecting Approve submits it without another prompt once the
+After a review, Tab on Draft or Check again offers manual approval for
+findings. Tab on Approve switches to Auto for the current review.
+Press Enter to accept the prefilled round count or edit it first.
+Selecting Approve submits it without another prompt once the
 revision checks pass. A stale manual approval offers to fetch the latest
 request and check again. After approval, the menu offers only Prompt and Quit.
 On interactive exit outside Auto, including Ctrl-C, confirm whether to delete the
@@ -219,33 +221,33 @@ exit_on_disconnect() {
     trap 'exit 143' TERM
 }
 
+# Both review pickers build their own options and choices.
+add_auto_action() {
+    options+=(--number-for auto "Auto rounds" "${rounds}")
+    choices+=("auto=Auto ${pr_ref} (post, watch and approve)")
+}
+
 ask_after_review() {
     local choice="${work_dir}/after-review" status running_title="${current_title}"
     local cycle="comments|post-direct|approve-post"
-    local -a options=() actions=()
+    local -a options=() choices=("comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments"
+                                "approve-post=Approve/Post ${pr_ref} comments")
     if [ "${auto_eligible}" = 1 ]; then
         cycle+="|auto"
-        options=(--number-for auto "Auto rounds" "${rounds}")
-        actions=("auto=Auto ${pr_ref} (post, watch and approve)")
+        add_auto_action
     fi
     # prompt-select keeps the live log after an early choice. It switches
     # back to the running title as soon as the picker closes.
     review_title "${1%:}"
     prompt-select --prompt "${1}" --default nothing --no-abort-message \
         --until-readable 3 --progress-fd 4 --follow-progress --follow-title "${running_title}" \
-        --cycle "${cycle}" "${options[@]}" \
-        "comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments" \
-        "approve-post=Approve/Post ${pr_ref} comments" "${actions[@]}" "nothing=Nothing" \
+        --cycle "${cycle}" "${options[@]}" "${choices[@]}" "nothing=Nothing" \
         </dev/tty >"${choice}" 3<"/dev/fd/${ready}" 4<&"${review_log}"
     status=$?
     if [ "${status}" = 130 ]; then
         interrupt_review 130
     elif [ "${status}" = 0 ]; then
         after_review="$(cat "${choice}")"
-        if [[ "${after_review}" =~ ^auto:([1-9][0-9]{0,8})$ ]]; then
-            rounds="${BASH_REMATCH[1]}"
-            after_review=auto
-        fi
     fi
 }
 
@@ -471,33 +473,39 @@ ask_repeat() {
 
 ask_next() {
     local approval="" checks=recheck
-    local -a cycles=() choices=()
+    local -a options=() choices=()
     if [ "${pr_approved}" = 0 ]; then
         [ "${copy_available}" = 0 ] || choices+=("copy=Copy response")
         if [[ -n "${pr_url}" && -n "${reviewed_head}" && "${outcome}" != incomplete ]]; then
-            approval="approve=Approve ${pr_ref}"
+            choices+=("approve=Approve ${pr_ref}")
+            approval=approve
+            if [ -n "${REVIEW_SESSION_PID:-}" ]; then
+                approval+="|auto"
+                add_auto_action
+            fi
         fi
         if [[ -n "${pr_url}" && "${comments_available}" = 1 && "${outcome}" = findings ]]; then
             choices+=("comments=Draft ${pr_ref} comments" "post-direct=Post ${pr_ref} comments")
-            cycles+=(--cycle "comments|post-direct${approval:+|approve}")
+            options+=(--cycle "comments|post-direct${approval:+|${approval}}")
         elif [[ "${outcome}" = findings && -n "${approval}" ]]; then
             # Drafting hides the comment actions but leaves the findings open.
-            checks+="|approve"
+            checks+="|${approval}"
+        elif [ "${approval}" = "approve|auto" ]; then
+            options+=(--cycle "${approval}")
         fi
-        [ -z "${approval}" ] || choices+=("${approval}")
         if [ -n "${REVIEW_SESSION_PID:-}" ]; then
             if [ -n "${pr_url}" ] && [ -s "${work_dir}/posted.jsonl" ]; then
                 checks="watch|${checks}"
                 choices+=("watch=Watch ${pr_ref}, pull and check again (auto-post and resolve)")
             fi
             choices+=("recheck=Check again")
-            [ "${checks}" = recheck ] || cycles+=(--cycle "${checks}")
+            [ "${checks}" = recheck ] || options+=(--cycle "${checks}")
         fi
         choices+=("review=Repeat")
     fi
     choices+=("followup=Prompt" "quit=Quit")
     review_title "Next action"
-    prompt-select --prompt "Next:" --no-abort-message "${cycles[@]}" "${choices[@]}" </dev/tty
+    prompt-select --prompt "Next:" --no-abort-message "${options[@]}" "${choices[@]}" </dev/tty
 }
 
 # The host and path of a remote URL (git@host:path, ssh://user@host:port/path,
@@ -1442,7 +1450,7 @@ auto_loop() {
     rm -f "${work_dir}/resume-watch.json"
     while true; do
         if [ "${auto_mode}" = 0 ]; then
-            # The picker opted in during an already running review.
+            # Both interactive pickers reuse the review that just finished.
             auto_mode=1
             progress "Auto round 1 of ${rounds} (current review)"
         else
@@ -1482,12 +1490,17 @@ auto_loop() {
     done
 }
 
-review_finished() {
-    show_answer
-    if [ "${after_review}" = auto ]; then
+start_selected_auto() {
+    if [[ "${1}" =~ ^auto:([1-9][0-9]{0,8})$ ]]; then
+        rounds="${BASH_REMATCH[1]}"
         auto_loop "${active_deep}"
         exit $?
     fi
+}
+
+review_finished() {
+    show_answer
+    start_selected_auto "${after_review}"
     comments_available=1
     copy_available=1
     case "${after_review}:${outcome}" in
@@ -1520,6 +1533,7 @@ interactive_loop() {
             action="$(ask_next)" || return 0
         fi
         case "${action}" in
+            auto:*) start_selected_auto "${action}" ;;
             copy)
                 review_title "Copying response"
                 clip "${answer_file}" && echo "Copied to clipboard." 1>&2

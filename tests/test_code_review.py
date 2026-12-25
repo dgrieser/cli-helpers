@@ -1021,7 +1021,7 @@ def test_draft_menu_and_approval(repo, request, deep):
     assert "Posted 1." in result.stdout, result.stdout
     last_menu = (repo / "menus").read_text().splitlines()[-1]
     assert "comments=" not in last_menu and "post-direct=" not in last_menu
-    assert "--cycle watch|recheck|approve " in last_menu and "copy=" not in last_menu
+    assert "--cycle watch|recheck|approve|auto " in last_menu and "copy=" not in last_menu
     assert suggestion()["prose"] in result.stdout and suggestion()["replacement"] not in result.stdout
     assert "Already raised" in (repo / "draft.prompt").read_text()
     assert "Claude finding" in (repo / "draft.prompt").read_text()
@@ -1311,7 +1311,7 @@ def test_comments_hidden_after_back_until_prompt_or_repeat(repo):
     menus = [line for line in (repo / "menus").read_text().splitlines() if "Next:" in line]
     for key in ("comments=", "post-direct=", "--cycle comments|post-direct|approve", "copy="):
         assert [key in line for line in menus] == [True, False, True, False, True]
-    assert all("--cycle recheck|approve " in line for line in menus[1::2])
+    assert all("--cycle recheck|approve|auto " in line for line in menus[1::2])
     assert all("approve=" in line for line in menus)
     assert not (repo / "posted").exists()
 
@@ -1343,6 +1343,8 @@ def test_tab_to_post_directly(repo, case):
         child.send("\t")
         child.expect_exact("Approve MR !1")
         child.send("\t")
+        child.expect_exact("Auto MR !1 (post, watch and approve)")
+        child.send("\t")
         child.expect_exact("Draft MR !1 comments")
         assert not (repo / "draft.args").exists()
         child.send("\t\r")
@@ -1359,6 +1361,8 @@ def test_tab_to_post_directly(repo, case):
             assert "❯ 1  Check again" in child.before and "Watch MR" not in child.before
         child.send("\t")
         child.expect_exact("❯ 1  Approve MR !1")
+        child.send("\t")
+        child.expect_exact("❯ 1  Auto MR !1 (post, watch and approve)")
         child.send("q")
         child.expect(pexpect.EOF)
     calls = (repo / "calls").read_text().splitlines()
@@ -1484,6 +1488,7 @@ head -1 choices;"""))
     assert all(line.endswith("recheck=Check again review=Repeat followup=Prompt quit=Quit") for line in menus)
     assert "comments=" not in menus[-3] and "comments=" in menus[-2]
     assert "approve=" in menus[-4] and "approve=" not in menus[-2]
+    assert "auto=" in menus[-4] and "auto=" not in menus[-2]
     assert "--cycle comments|post-direct " in menus[-2]
     args = json.loads((repo / "codex.args").read_text())
     assert args[0] == "review-deep"
@@ -1687,6 +1692,7 @@ def test_after_review_actions(repo, monkeypatch, selection, outcome, expected):
         assert (repo / "approved").read_text() == head
         assert menu == "--prompt Next: --no-abort-message followup=Prompt quit=Quit"
     assert ("approve=" in menu) == (expected != "approved" and outcome in ("clean", "findings"))
+    assert ("auto=" in menu) == ("approve=" in menu)
     assert ("copy=" in menu) == (expected is None)
     assert ("comments=" in menu) == ("post-direct=" in menu) == (outcome == "findings" and expected is None)
 
@@ -2229,7 +2235,14 @@ def test_select_auto_during_review(resume_request, answer, rounds):
         child.expect_exact("❯ 2  Nothing")
         child.send("1\t\t\t\r")
         child.expect_exact("❯ 1  Auto MR !1")
-        child.expect_exact("Auto rounds")
+        child.expect_exact("Auto rounds: 5")
+        child.expect_exact("\r\033[14C")
+        assert "▏" not in child.before
+        if not answer:
+            child.setwinsize(20, 50)
+            child.expect_exact("Auto rounds: 5")
+            child.expect_exact("[Codex] Waiting")
+            child.expect_exact("\r\033[14C")
         if answer:
             child.send(answer)
             child.expect_exact(f"Auto MR !1 (post, watch and approve) ({rounds})")
@@ -2242,13 +2255,59 @@ def test_select_auto_during_review(resume_request, answer, rounds):
     assert (repo / "tiers").read_text().splitlines() == ["review"]
 
 
-def test_auto_posts_watches_resolves_and_approves(resume_request, monkeypatch, fast_watch):
+def test_select_auto_after_clean_review(resume_request):
+    pexpect = pytest.importorskip("pexpect")
+    repo, _, head = resume_request
+    (repo / "bin/prompt-select").unlink()
+    (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+    env = dict(os.environ, NO_COLOR="1", OUTCOME="clean")
+    with pexpect.spawn(str(ROOT / "code-review"), ["--rounds", "12", URL], env=env,
+                       encoding="utf-8", timeout=10, dimensions=(30, 120)) as child:
+        child.expect_exact("Verified report")
+        child.expect_exact("Next:")
+        child.send("j\t\r")
+        child.expect_exact("❯ 2  Auto MR !1 (post, watch and approve)")
+        child.expect_exact("Auto rounds: 12\r\033[15C")
+        child.send("\033")
+        child.expect_exact("Next:")
+        assert not (repo / "auto-act.args").exists()
+        child.send("\r")
+        child.expect_exact("Auto rounds: 12")
+        child.send("\033[D\177\r")
+        child.expect_exact("Auto round 1 of 2 (current review)")
+        child.expect_exact("Approved MR !1.")
+        child.expect(pexpect.EOF)
+    assert child.exitstatus == 0
+    assert (repo / "approved").read_text() == head
+    assert (repo / "tiers").read_text().splitlines() == ["review"]
+
+
+@pytest.mark.parametrize("from_menu", [False, True])
+def test_auto_posts_watches_resolves_and_approves(resume_request, monkeypatch, fast_watch, from_menu):
     repo, _, head = resume_request
     monkeypatch.setenv("AUTO_FIX", "1")
     monkeypatch.setenv("COMMIT_ONLY", "1")
     finding = dict(suggestion(), action="new_comment", root=None, evidence="Empty list")
     monkeypatch.setenv("UPDATE_ACTIONS", json.dumps([finding]))
-    output = run_auto(repo, "--rounds", "2", "--deep")
+    if from_menu:
+        pexpect = pytest.importorskip("pexpect")
+        (repo / "bin/prompt-select").unlink()
+        (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
+        (repo / "choices").write_text("quit\n")
+        with pexpect.spawn(str(ROOT / "code-review"), ["--deep", URL], env=dict(os.environ, NO_COLOR="1"),
+                           encoding="utf-8", timeout=15, dimensions=(30, 120)) as child:
+            child.expect_exact("Verified report")
+            child.expect_exact("Next:")
+            child.send("j\t\t\t\r")
+            child.expect_exact("❯ 2  Auto MR !1 (post, watch and approve)")
+            child.expect_exact("Auto rounds: 5")
+            child.send("\1772\r")
+            child.expect_exact("Auto round 1 of 2 (current review)")
+            child.expect(pexpect.EOF)
+            output = child.before
+        assert child.exitstatus == 0
+    else:
+        output = run_auto(repo, "--rounds", "2", "--deep")
     assert output.index("Posted ") < output.index("Watching MR") < output.index("Resolved thread 42")
     assert "Approved MR !1." in output and (repo / "approved").read_text() == head
     assert (repo / "tiers").read_text().splitlines() == ["review-deep", "review"]

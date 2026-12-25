@@ -526,7 +526,7 @@ class Progress:
             return 'key'
         return 'redraw'
 
-    def draw(self, renderer, frame, size):
+    def draw(self, renderer, frame, size, cursor_col=0):
         width, rows = size
         available = max(0, rows - len(frame))
         if len(self.lines) > available:
@@ -536,7 +536,7 @@ class Progress:
                 self.term.write(progress_line(self.lines.popleft(), width) + '\r\n')
         frame.extend(progress_line(line, width) for line in self.lines)
         if frame:
-            renderer.draw(frame, cursor_line=0)
+            renderer.draw(frame, cursor_line=0, cursor_col=cursor_col)
 
     def follow(self):
         """Continue redrawing after a choice, or without a picker."""
@@ -994,17 +994,56 @@ def run_select(term, theme, prompt, header, items, rows, selection, pointer, ind
         term.flush()
 
 
+def edit_line(text, cursor, key, char):
+    if key == 'char':
+        text = text[:cursor] + char + text[cursor:]
+        cursor += 1
+    elif key == 'backspace':
+        if cursor > 0:
+            text = text[:cursor - 1] + text[cursor:]
+            cursor -= 1
+    elif key in ('delete', 'ctrl-d'):
+        if cursor < len(text):
+            text = text[:cursor] + text[cursor + 1:]
+    elif key == 'left':
+        cursor = max(0, cursor - 1)
+    elif key == 'right':
+        cursor = min(len(text), cursor + 1)
+    elif key == 'home':
+        cursor = 0
+    elif key == 'end':
+        cursor = len(text)
+    elif key == 'ctrl-u':
+        text = text[cursor:]
+        cursor = 0
+    elif key == 'ctrl-k':
+        text = text[:cursor]
+    elif key == 'ctrl-w':
+        head_text = text[:cursor].rstrip()
+        position = max(head_text.rfind(' '), head_text.rfind('/'))
+        text = text[:position + 1] + text[cursor:]
+        cursor = position + 1
+    return text, cursor
+
+
 def select_number(term, theme, progress, label, default):
-    """Ask for a positive count while the selected job is still running."""
+    """Edit a positive count, keeping any live progress below the input."""
     renderer = Renderer(term)
-    digits = ''
-    term.write(HIDE_CURSOR)
+    head = paint_prompt(theme, label.rstrip(': ') + ':') + ' '
+    digits = default
+    cursor = len(digits)
+    replace = True
     try:
         while True:
             size = term.size()
-            line = paint_prompt(theme, label, default) + ' ' + digits + '▏'
-            progress.draw(renderer, [truncate(line, max(1, size[0] - 1))], size)
-            if not term.reader.buffer:
+            prefix = truncate(head, size[0] - len(digits) - 1)
+            width = visible_length(prefix)
+            visible, offset = scroll_line(digits, cursor, max(1, size[0] - width))
+            if progress:
+                progress.draw(renderer, [prefix + visible], size, cursor_col=width + offset)
+            else:
+                renderer.draw([prefix + visible], cursor_line=0, cursor_col=width + offset)
+            if progress and not term.reader.buffer:
                 event = progress.wait(size, keyboard=True)
                 if event == 'done':
                     return default
@@ -1019,16 +1058,17 @@ def select_number(term, theme, progress, label, default):
                 if not digits or re.fullmatch('[1-9][0-9]{0,8}', digits):
                     return digits or default
                 term.write('\a')
-            elif key == 'backspace':
-                digits = digits[:-1]
-            elif key in ('ctrl-u', 'ctrl-w'):
-                digits = ''
-            elif key == 'char' and char in '0123456789':
-                digits += char
+                continue
+            if key == 'char':
+                if char not in '0123456789':
+                    continue
+                # Typing a new count replaces the prefill. Move first to edit it.
+                if replace:
+                    digits, cursor = '', 0
+            replace = False
+            digits, cursor = edit_line(digits, cursor, key, char)
     finally:
         renderer.clear()
-        term.write(SHOW_CURSOR)
-        term.flush()
 
 
 def scroll_line(text, cursor, available):
@@ -1315,40 +1355,11 @@ def run_complete(term, theme, prompt, prompt_display, prompt_char, provider, pre
         if menu and key in ('char', 'backspace', 'delete', 'left', 'right', 'home', 'end', 'ctrl-u', 'ctrl-k', 'ctrl-w', 'ctrl-d'):
             menu = None
 
-        if key == 'char':
-            text = text[:cursor] + char + text[cursor:]
-            cursor += 1
-        elif key == 'backspace':
-            if cursor > 0:
-                text = text[:cursor - 1] + text[cursor:]
-                cursor -= 1
-        elif key in ('delete', 'ctrl-d'):
-            if cursor < len(text):
-                text = text[:cursor] + text[cursor + 1:]
-        elif key == 'left':
-            cursor = max(0, cursor - 1)
-        elif key == 'right':
-            if cursor < len(text):
-                cursor += 1
-            else:
-                ghost = ghost_for(text)
-                if ghost:
-                    text += ghost
-                    cursor = len(text)
-        elif key == 'home':
-            cursor = 0
-        elif key == 'end':
+        if key == 'right' and cursor == len(text):
+            text += ghost_for(text)
             cursor = len(text)
-        elif key == 'ctrl-u':
-            text = text[cursor:]
-            cursor = 0
-        elif key == 'ctrl-k':
-            text = text[:cursor]
-        elif key == 'ctrl-w':
-            head_text = text[:cursor].rstrip()
-            position = max(head_text.rfind(' '), head_text.rfind('/'))
-            text = text[:position + 1] + text[cursor:]
-            cursor = position + 1
+        else:
+            text, cursor = edit_line(text, cursor, key, char)
 
 
 # run() turns this off for the module functions, which hand in their items
@@ -1581,7 +1592,8 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
     result = None
     interrupted = False
     try:
-        if select_mode:
+        number = None
+        while select_mode:
             choice = run_select(term, theme, prompt, header, items, rows, selection, prompt_char, index, args.show_keys, height,
                                 args.filter, checked, args.until_readable, progress)
             if choice is None:
@@ -1589,6 +1601,19 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
                     term.write(theme.paint('hint', 'Abort.') + '\r\n')
                     term.flush()
                 sys.exit(1)
+            if checked is not None:
+                break
+            chosen = rows[choice][selection[choice]]
+            key, title = items[chosen]
+            if not args.number_for or key != args.number_for[0]:
+                break
+            number = select_number(term, theme, progress, *args.number_for[1:])
+            if number is not None:
+                break
+            if progress:
+                sys.exit(1)
+            # Esc cancels the count and returns to the same menu row.
+            index = choice
         if select_mode and checked is not None:
             if prompt:
                 term.write(paint_prompt(theme, prompt) + ' ')
@@ -1597,14 +1622,9 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
             term.flush()
             result = ''.join(select_result(args.returns, items, chosen) + '\n' for chosen in choice)
         elif select_mode:
-            chosen = rows[choice][selection[choice]]
-            key, title = items[chosen]
             display = title + ('  (' + key + ')' if args.show_keys and key != title else '')
             result = select_result(args.returns, items, chosen)
-            if args.number_for and key == args.number_for[0]:
-                number = select_number(term, theme, progress, *args.number_for[1:])
-                if number is None:
-                    sys.exit(1)
+            if number is not None:
                 display += ' (' + number + ')'
                 result += ':' + number
             if prompt:
@@ -1693,7 +1713,7 @@ def main():
     parser.add_argument('--filter', action='store_true', help='Select mode only: typing filters the list (every word has to appear in an item, in any order, ignoring case) instead of the j/k, g/G, q and digit shortcuts; Backspace/Ctrl-W/Ctrl-U edit the filter, Esc clears it and aborts once it is empty')
     parser.add_argument('--cycle', action='append', default=[], metavar='KEY|KEY[|KEY...]', help='Select mode only: collapse the named items into one row that Tab (Shift-Tab backwards) cycles through, so a set of variants stays one line long; the row sits where the first of its items was and selecting it returns the one it currently shows. Items are named by key, title or number; repeatable for several groups')
     parser.add_argument('--number-for', nargs=3, metavar=('KEY', 'LABEL', 'DEFAULT'),
-                        help='With --progress-fd, ask for a positive count after selecting KEY. Return KEY:COUNT, using DEFAULT on completion.')
+                        help='After selecting KEY, edit a positive count prefilled with DEFAULT. Return KEY:COUNT. If the job finishes first, use DEFAULT.')
     parser.add_argument('--multi', '-m', action='store_true', help='Select mode only: check any number of items (Space toggles the one under the cursor, a toggles all) and print the checked ones, one per line, on Enter; nothing checked prints nothing. Not with --filter or --cycle')
     parser.add_argument('--checked', action='append', default=[], metavar='ITEM', help='With --multi: start with this item checked, named by key, title or number; repeatable')
     parser.add_argument('--header-lines', dest='header_lines', type=int, default=0, help='Select mode only: treat the first n items as a header, printed above the list, aligned with the item titles and not selectable; suppresses the default prompt')
@@ -1816,8 +1836,10 @@ def main():
     if args.progress_fd is not None and args.until_readable is None:
         parser.error('--progress-fd requires --until-readable')
     if args.number_for:
-        if args.progress_fd is None or args.multi or args.returns != 'key':
-            parser.error('--number-for requires single selection with --progress-fd and --return key')
+        if not prompt_select or args.multi or args.returns != 'key':
+            parser.error('--number-for requires single selection with --return key')
+        if args.until_readable is not None and args.progress_fd is None:
+            parser.error('--number-for with --until-readable requires --progress-fd')
         if not re.fullmatch('[1-9][0-9]{0,8}', args.number_for[2]):
             parser.error('--number-for requires a positive default of at most nine digits')
     if args.follow_progress and args.progress_fd is None:

@@ -43,6 +43,24 @@ def test_select_anchors_each_frame_before_waiting_for_input(color):
         assert child.before.endswith("recheck")
 
 
+def test_number_for_rejects_invalid_counts_and_edits_prefill():
+    args = ["--number-for", "auto", "Rounds", "15", "auto=Auto", "quit=Quit"]
+    with pexpect.spawn(str(ROOT / "prompt-select"), args, env=dict(os.environ, NO_COLOR="1"),
+                       encoding="utf-8", timeout=3) as child:
+        child.expect_exact("Choose:")
+        child.send("\r")
+        child.expect_exact("Rounds: 15\r\033[10C")
+        child.send("\033[H\033[3~")
+        child.expect_exact("Rounds: 5\r\033[8C")
+        child.send("0\r")
+        child.expect_exact("\a")
+        child.send("\033[F\0251234567890\r")
+        child.expect_exact("\a")
+        child.send("\0253\r")
+        child.expect(pexpect.EOF)
+        assert child.before.endswith("auto:3")
+
+
 def test_full_width_completion_highlight_preserves_last_cell():
     env = dict(os.environ, TERM="xterm-256color")
     env.pop("NO_COLOR", None)
