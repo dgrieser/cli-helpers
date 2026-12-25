@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""List, read, acknowledge and annotate the Opsgenie alerts of a schedule.
+
+Opsgenie stores the responders of an alert, not the schedule it reached. An
+alert usually responds to a team, whose routing rules then notify whoever is on
+call in the team's schedule. So the alerts of a schedule are those that respond
+to the schedule itself or to the team that owns it.
+
+Everything goes through the REST API with the key in $OPSGENIE_API_KEY. The API
+answers a change with "accepted" and applies it later, so ack and note wait for
+the result before they report anything.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+APP_NAME = os.path.basename(sys.argv[0])
+SCRIPT_PATH = os.path.realpath(__file__)
+SCRIPT_FOLDER = os.path.dirname(SCRIPT_PATH)
+
+API_URL = (os.environ.get("OPSGENIE_API_URL") or "https://api.opsgenie.com").rstrip("/")
+REQUEST_TIMEOUT = 20
+# a read is tried this often when Opsgenie is rate limiting or failing
+ATTEMPTS = 3
+RETRY_MAX_SECONDS = 10
+# the most entries the API returns at once, and the furthest it pages
+PAGE_SIZE = 100
+MAX_ALERTS = 20000
+# how long ack and note wait for Opsgenie to apply an accepted change
+RESULT_TIMEOUT = 15
+RESULT_POLL_SECONDS = 0.5
+# the pause after a failed look at the result
+RESULT_RETRY_SECONDS = 2
+# what Opsgenie shows as the origin of a change
+SOURCE = "cli-helpers"
+
+DEFAULT_LIMIT = 100
+LOG_LIMIT = 100
+PICKER_RELOAD_SECONDS = 60
+# the preview of the picker reuses a rendered alert for this long
+PREVIEW_CACHE_SECONDS = 60
+
+STATUS_QUERIES = {
+    "open": "status: open",
+    "unacked": "status: open AND acknowledged: false",
+    "acked": "status: open AND acknowledged: true",
+    "snoozed": "status: open AND snoozed: true",
+    "closed": "status: closed",
+    "all": "",
+}
+SORT_FIELDS = {"created": "createdAt", "updated": "updatedAt", "occurred": "lastOccurredAt", "count": "count"}
+PRIORITIES = ("P1", "P2", "P3", "P4", "P5")
+
+ALERT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-\d+")
+# a search word the query language takes without quotes, a trailing * included
+PLAIN_WORD = re.compile(r"\w+\*?", re.ASCII)
+URL_PATTERN = re.compile(r"https?://\S+")
+# alerts carry text of other systems, which must not control the terminal
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+RESET = "\033[0m"
+C_BOLD = "\033[1m"
+C_MUTED = "\033[90m"
+C_HEADER = "\033[38;5;250;1m"
+C_ID = "\033[38;5;110m"
+C_OWNER = "\033[38;5;141m"
+C_URL = "\033[38;5;67m"
+C_ERROR = "\033[38;5;160;1m"
+C_PRIORITIES = {
+    "P1": "\033[38;5;231;48;5;160;1m",
+    "P2": "\033[38;5;208;1m",
+    "P3": "\033[38;5;178m",
+    "P4": "\033[38;5;75m",
+    "P5": "\033[38;5;245m",
+}
+C_STATES = {
+    "open": "\033[38;5;203;1m",
+    "acked": "\033[38;5;40m",
+    "snoozed": "\033[38;5;75m",
+    "closed": "\033[38;5;245m",
+}
+
+
+class OpsgenieError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def log(message):
+    print(message, file=sys.stderr)
+
+
+def warning(message):
+    log(f"WARNING: {message}")
+
+
+def fail(message):
+    log(f"ERROR: {message}")
+    sys.exit(1)
+
+
+def load_module(name):
+    """A module of cli-helpers: NAME.py on sys.path when installed, else the
+    command NAME next to this script (a checkout before make install)."""
+    try:
+        return __import__(name)
+    except ImportError:
+        pass
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(SCRIPT_FOLDER, name)
+    if not os.path.isfile(path):
+        fail(f"{name} of cli-helpers not found")
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    sys.modules[name] = module
+    return module
+
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+# ---------- API ----------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the API key along to wherever a redirect points."""
+    def redirect_request(self, *_args):
+        return None
+
+
+class Client:
+    def __init__(self):
+        self.key = os.environ.get("OPSGENIE_API_KEY", "").strip()
+        if not self.key:
+            raise OpsgenieError("No API key, set $OPSGENIE_API_KEY")
+        self.opener = urllib.request.build_opener(NoRedirect)
+
+    def request(self, path, query=None, body=None, attempts=ATTEMPTS, timeout=REQUEST_TIMEOUT):
+        url = f"{API_URL}/v2/{path}"
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        headers = {"Authorization": f"GenieKey {self.key}", "Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        for attempt in range(1, attempts + 1):
+            try:
+                request = urllib.request.Request(url, data=data, headers=headers)
+                with self.opener.open(request, timeout=timeout) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                # a change that failed on the server may have been applied, so
+                # only one that was turned away by the rate limit is sent again
+                again = error.code == 429 or (error.code >= 500 and body is None)
+                if again and attempt < attempts:
+                    time.sleep(retry_delay(error, attempt))
+                    continue
+                raise OpsgenieError(error_message(error), error.code) from None
+            except (OSError, ValueError) as error:
+                # a change may have arrived even though its answer did not
+                hint = "" if body is None else ". Check the alert before trying again"
+                raise OpsgenieError(f"Cannot reach Opsgenie: {getattr(error, 'reason', error)}{hint}") from None
+
+    def pages(self, path, query, limit):
+        """Up to limit entries of a paged listing."""
+        entries = []
+        query = dict(query, limit=min(limit, PAGE_SIZE))
+        while True:
+            answer = self.request(path, query)
+            page = answer.get("data") or []
+            entries += page
+            following = (answer.get("paging") or {}).get("next")
+            if len(entries) >= limit or len(page) < int(query["limit"]) or not following:
+                return entries[:limit]
+            # the link names another host, so only its query is used
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(following).query))
+
+    def schedules(self):
+        return self.request("schedules").get("data") or []
+
+    def schedule(self, name):
+        try:
+            return self.request(f"schedules/{urllib.parse.quote(name, safe='')}",
+                                {"identifierType": "name"})["data"]
+        except OpsgenieError as error:
+            if error.status != 404:
+                raise
+        names = ", ".join(sorted(schedule["name"] for schedule in self.schedules()))
+        raise OpsgenieError(f"No schedule \"{name}\", available: {names or 'none'}", 404)
+
+    def alerts(self, query, limit, sort="created"):
+        return self.pages("alerts", {"query": query, "sort": SORT_FIELDS[sort], "order": "desc"}, limit)
+
+    def count(self, query):
+        return self.request("alerts/count", {"query": query})["data"]["count"]
+
+    def alert(self, reference):
+        identifier, kind = alert_identifier(reference)
+        return self.request(f"alerts/{identifier}", {"identifierType": kind})["data"]
+
+    def notes(self, alert):
+        return self.pages(f"alerts/{alert['id']}/notes", {"identifierType": "id", "order": "asc"}, MAX_ALERTS)
+
+    def logs(self, alert):
+        """The latest log entries, oldest first."""
+        entries = self.pages(f"alerts/{alert['id']}/logs", {"identifierType": "id", "order": "desc"}, LOG_LIMIT)
+        return entries[::-1]
+
+    def change(self, alert, action, body):
+        """Send a change and wait until Opsgenie applied it."""
+        answer = self.request(f"alerts/{alert['id']}/{action}?identifierType=id", body=body)
+        deadline = time.monotonic() + RESULT_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                # this loop is what asks again, so no request outlasts the deadline
+                result = self.request(f"alerts/requests/{answer['requestId']}", attempts=1,
+                                      timeout=min(remaining, REQUEST_TIMEOUT))["data"]
+            except OpsgenieError as error:
+                # 404 means not processed yet; without a status the network failed
+                if error.status and error.status < 500 and error.status not in (404, 429):
+                    raise OpsgenieError(f"Sent, but the result is unknown: {error}. "
+                                        "Check the alert before trying again") from None
+                pause = RESULT_POLL_SECONDS if error.status == 404 else RESULT_RETRY_SECONDS
+                time.sleep(max(0, min(pause, deadline - time.monotonic())))
+                continue
+            if not result.get("isSuccess", result.get("success")):
+                raise OpsgenieError(result.get("status") or "Opsgenie rejected the change")
+            return
+        raise OpsgenieError(f"Sent, but Opsgenie did not confirm it within {RESULT_TIMEOUT}s. "
+                            "Check the alert before trying again")
+
+
+def retry_delay(error, attempt):
+    try:
+        seconds = float(error.headers.get("Retry-After") or "")
+    except ValueError:
+        seconds = 2 ** (attempt - 1)
+    return min(max(seconds, 0), RETRY_MAX_SECONDS)
+
+
+def error_message(error):
+    try:
+        message = json.loads(error.read(10000)).get("message") or error.reason
+    except (OSError, ValueError, AttributeError):
+        message = error.reason
+    hint = ", check $OPSGENIE_API_KEY" if error.code == 401 else ""
+    return f"Opsgenie: {message} (HTTP {error.code}){hint}"
+
+
+def alert_identifier(reference):
+    """(identifier, type for the API) of a short ID, a full ID or a link."""
+    reference = reference.strip()
+    match = ALERT_ID.search(reference)
+    if match:
+        return match.group(0), "id"
+    short = reference.removeprefix("#")
+    if short.isascii() and short.isdigit():
+        return short, "tiny"
+    raise OpsgenieError(f"Not an alert ID: {reference}")
+
+
+# ---------- query ----------
+
+def quote(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def search_term(text):
+    if PLAIN_WORD.fullmatch(text) and text.upper() not in ("AND", "OR", "NOT"):
+        return text
+    return quote(text)
+
+
+def schedule_query(schedule):
+    parts = [f"responders: {quote(schedule['name'])}"]
+    team = schedule.get("ownerTeam") or {}
+    if team.get("id"):
+        parts.append(f"responders: {team['id']}")
+    return f"({' OR '.join(parts)})"
+
+
+def filter_query(filters):
+    """The filters of list and browse in the query language of Opsgenie."""
+    parts = [STATUS_QUERIES[filters["status"]]]
+    if filters["priority"]:
+        parts.append(f"priority: ({' OR '.join(filters['priority'])})")
+    if filters["since"]:
+        parts.append(f"createdAt >= {parse_moment(filters['since'])}")
+    if filters["until"]:
+        parts.append(f"createdAt < {parse_moment(filters['until'])}")
+    if filters["owner"]:
+        parts.append(f"owner: {quote(filters['owner'])}")
+    parts += [f"tag: {quote(tag)}" for tag in filters["tag"]]
+    parts += [search_term(text) for text in filters["text"]]
+    if filters["query"]:
+        parts.append(f"({filters['query']})")
+    return " AND ".join(part for part in parts if part)
+
+
+def alerts_query(scope, filters):
+    return " AND ".join(part for part in (scope, filter_query(filters)) if part)
+
+
+def parse_moment(value):
+    """Milliseconds of "2h" ago, or of a local date or time."""
+    toage = load_module("toage")
+    try:
+        seconds = toage.parse_span(value)
+        if seconds is None:
+            raise ValueError
+        moment = time.time() - seconds
+    except ValueError:
+        try:
+            moment = toage.parse_time(value).timestamp()
+        except (ValueError, OverflowError):
+            raise argparse.ArgumentTypeError(
+                f"not a span (2h, 1d12h) or a date (2026-12-24, 2026-12-24T18:00): {value}") from None
+    return int(moment * 1000)
+
+
+def moment_text(value):
+    """Check a moment, but keep it as text: the picker reads "2h" anew for
+    every list it loads."""
+    parse_moment(value)
+    return value
+
+
+def parse_priorities(value):
+    priorities = [priority for priority in re.split(r"[\s,]+", value.upper()) if priority]
+    unknown = [priority for priority in priorities if priority not in PRIORITIES]
+    if unknown or not priorities:
+        raise argparse.ArgumentTypeError(f"not a priority of {', '.join(PRIORITIES)}: {value}")
+    return priorities
+
+
+def parse_limit(value):
+    if value.isascii() and value.isdigit() and 0 < int(value) <= MAX_ALERTS:
+        return int(value)
+    raise argparse.ArgumentTypeError(f"not a number from 1 to {MAX_ALERTS}: {value}")
+
+
+# ---------- output ----------
+
+def clean(text):
+    return CONTROL_CHARS.sub("", str(text or "").replace("\r\n", "\n"))
+
+
+def one_line(text):
+    return " ".join(clean(text).split())
+
+
+def paint(text, code, color):
+    return f"{code}{text}{RESET}" if color and text else text
+
+
+def colors_enabled(stream):
+    return load_module("prompt").colors_enabled(stream)
+
+
+def print_json(value):
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def alert_state(alert):
+    if alert.get("status") == "closed":
+        return "closed"
+    if alert.get("snoozed"):
+        return "snoozed"
+    return "acked" if alert.get("acknowledged") else "open"
+
+
+def age(timestamp):
+    return load_module("toage").toage(timestamp, minimum=1) if timestamp else ""
+
+
+def local_time(timestamp):
+    if not timestamp:
+        return ""
+    moment = load_module("toage").parse_time(timestamp).astimezone()
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def table_lines(alerts, color):
+    """The header and one aligned line per alert."""
+    rows = [("ID", "PRIO", "STATE", "AGE", "COUNT", "OWNER", "MESSAGE")]
+    rows += [(one_line(alert.get("tinyId")), one_line(alert.get("priority")), alert_state(alert),
+              age(alert.get("createdAt")), str(alert.get("count") or 1),
+              one_line(alert.get("owner")).split("@")[0], one_line(alert.get("message")))
+             for alert in alerts]
+    widths = [max(len(row[column]) for row in rows) for column in range(6)]
+    lines = []
+    for number, row in enumerate(rows):
+        cells = [cell.rjust(width) if column in (3, 4) else cell.ljust(width)
+                 for column, (cell, width) in enumerate(zip(row, widths))]
+        if number == 0:
+            lines.append(paint("  ".join([*cells, row[6]]), C_HEADER, color))
+            continue
+        codes = [C_ID, C_PRIORITIES.get(row[1], ""), C_STATES[row[2]], C_MUTED, C_MUTED, C_OWNER]
+        # the padding stays outside of the color, which may have a background
+        cells = [cell.replace(cell.strip(), paint(cell.strip(), code, color), 1) if cell.strip() else cell
+                 for cell, code in zip(cells, codes)]
+        lines.append("  ".join([*cells, row[6]]))
+    return lines
+
+
+def print_table(alerts):
+    color = colors_enabled(sys.stdout)
+    width = shutil.get_terminal_size().columns
+    truncate = load_module("prompt").truncate
+    for line in table_lines(alerts, color):
+        print(truncate(line, width))
+
+
+def print_rows(alerts):
+    for alert in alerts:
+        print("\t".join(one_line(value) for value in (
+            alert.get("tinyId"), alert.get("priority"), alert_state(alert), alert.get("createdAt"),
+            alert.get("count"), alert.get("owner"), alert.get("message"))))
+
+
+def span_of(milliseconds):
+    return load_module("toage").format_span(milliseconds / 1000, minimum=1)
+
+
+def render_alert(alert, color):
+    """The alert for reading, with its notes and logs where they were fetched."""
+    state = alert_state(alert)
+    report = alert.get("report") or {}
+    priority = one_line(alert.get("priority"))
+    lines = [" ".join([paint(f"#{alert.get('tinyId')}", C_ID, color),
+                       paint(priority, C_PRIORITIES.get(priority, ""), color),
+                       paint(state, C_STATES[state], color)]),
+             paint(one_line(alert.get("message")), C_BOLD, color), ""]
+
+    def moment(timestamp):
+        return f"{local_time(timestamp)} ({age(timestamp)} ago)" if timestamp else ""
+
+    def handled(key, by):
+        if not report.get(by) and not report.get(key):
+            return ""
+        after = f" after {span_of(report[key])}" if report.get(key) else ""
+        return f"{one_line(report.get(by)) or 'unknown'}{after}"
+
+    count = alert.get("count") or 1
+    rows = [
+        ("Created", moment(alert.get("createdAt"))),
+        ("Last seen", moment(alert.get("lastOccurredAt")) if count > 1 else ""),
+        ("Count", str(count) if count > 1 else ""),
+        ("Snoozed until", local_time(alert.get("snoozedUntil")) if alert.get("snoozed") else ""),
+        ("Owner", one_line(alert.get("owner"))),
+        ("Acked by", handled("ackTime", "acknowledgedBy")),
+        ("Closed by", handled("closeTime", "closedBy")),
+        ("Tags", ", ".join(one_line(tag) for tag in alert.get("tags") or [])),
+        ("Entity", one_line(alert.get("entity"))),
+        ("Integration", one_line((alert.get("integration") or {}).get("name"))),
+        ("Source", one_line(alert.get("source"))),
+        ("ID", one_line(alert.get("id"))),
+    ]
+    lines += [f"{paint(name.ljust(13), C_MUTED, color)}  {value}" for name, value in rows if value]
+
+    def section(title):
+        lines.extend(["", paint(title, C_HEADER, color)])
+
+    def text(value, indent=""):
+        for line in clean(value).strip().split("\n"):
+            line = URL_PATTERN.sub(lambda match: paint(match.group(0), C_URL, color), line)
+            lines.append(f"{indent}{line}" if line else "")
+
+    details = alert.get("details") or {}
+    if details:
+        section("DETAILS")
+        width = max(len(one_line(key)) for key in details)
+        lines += [f"{paint(one_line(key).ljust(width), C_MUTED, color)}  {one_line(details[key])}"
+                  for key in sorted(details)]
+    if alert.get("description"):
+        section("DESCRIPTION")
+        text(alert["description"])
+    if "notes" in alert:
+        section(f"NOTES ({len(alert['notes'])})")
+        for note in alert["notes"]:
+            lines.append(f"{paint(local_time(note.get('createdAt')), C_MUTED, color)}  "
+                         f"{paint(one_line(note.get('owner')), C_OWNER, color)}")
+            text(note.get("note"), "  ")
+    if "logs" in alert:
+        section(f"LOG (latest {LOG_LIMIT})" if len(alert["logs"]) >= LOG_LIMIT else "LOG")
+        lines += [f"{paint(local_time(entry.get('createdAt')), C_MUTED, color)}  {one_line(entry.get('log'))}"
+                  for entry in alert["logs"]]
+    return "\n".join(lines)
+
+
+# ---------- changes ----------
+
+def change_body(user, note=None):
+    body = {"source": SOURCE}
+    if user:
+        body["user"] = user
+    if note:
+        body["note"] = note
+    return body
+
+
+def apply_changes(client, references, change):
+    """Run change(alert) for each alert; a failed one does not stop the others.
+    One result per alert, for --json."""
+    results = []
+    for reference in dict.fromkeys(references):
+        result = {"alert": reference}
+        try:
+            alert = client.alert(reference)
+            result.update(id=alert["id"], tinyId=alert["tinyId"], message=alert.get("message", ""))
+            result.update(success=True, result=change(alert))
+        except OpsgenieError as error:
+            result.update(success=False, error=str(error))
+        results.append(result)
+    return results
+
+
+def acknowledge(client, references, user, note=None):
+    def change(alert):
+        if alert.get("status") == "closed":
+            raise OpsgenieError("The alert is closed")
+        if alert.get("acknowledged"):
+            # an acknowledgement would be ignored, and the note with it
+            if note:
+                client.change(alert, "notes", change_body(user, note))
+            by = (alert.get("report") or {}).get("acknowledgedBy") or alert.get("owner") or "someone"
+            return f"already acknowledged by {by}" + (", note added" if note else "")
+        client.change(alert, "acknowledge", change_body(user, note))
+        return "acknowledged"
+    return apply_changes(client, references, change)
+
+
+def annotate(client, references, user, note):
+    def change(alert):
+        client.change(alert, "notes", change_body(user, note))
+        return "note added"
+    return apply_changes(client, references, change)
+
+
+def report_changes(results, as_json):
+    if as_json:
+        print_json(results)
+    for result in results:
+        name = f"#{result['tinyId']} {one_line(result['message'])}" if "tinyId" in result else result["alert"]
+        if not result["success"]:
+            log(f"ERROR: {name}: {result['error']}")
+        elif not as_json:
+            print(f"{name}: {one_line(result['result'])}")
+    if not all(result["success"] for result in results):
+        sys.exit(1)
+
+
+# ---------- commands ----------
+
+def filters_of(args):
+    return {"status": args.status, "priority": sorted({p for group in args.priority or [] for p in group}),
+            "since": args.since, "until": args.until, "owner": args.owner, "tag": args.tag or [],
+            "query": args.query, "text": args.text}
+
+
+def schedule_name(args):
+    name = args.schedule or os.environ.get("OPSGENIE_SCHEDULE_NAME", "").strip()
+    if not name:
+        fail(f"No schedule, use --schedule or set $OPSGENIE_SCHEDULE_NAME ({APP_NAME} schedules lists them)")
+    return name
+
+
+def limit_remark(client, query, alerts, limit):
+    """What to say about the alerts that --limit cut off, if any."""
+    if len(alerts) < limit:
+        return ""
+    try:
+        total = client.count(query)
+    except OpsgenieError:
+        # the alerts themselves are fine, only their number is not known
+        return f"Only the first {len(alerts)} alerts are listed, there may be more"
+    if total <= len(alerts):
+        return ""
+    return f"Only the first {len(alerts)} of {total} alerts are listed, raise --limit for more"
+
+
+def command_list(args):
+    client = Client()
+    query = alerts_query(schedule_query(client.schedule(schedule_name(args))), filters_of(args))
+    alerts = client.alerts(query, args.limit, args.sort)
+    if args.json:
+        print_json(alerts)
+    elif not sys.stdout.isatty():
+        print_rows(alerts)
+    elif alerts:
+        print_table(alerts)
+    else:
+        log("No alerts.")
+    remark = limit_remark(client, query, alerts, args.limit)
+    if remark:
+        warning(remark)
+
+
+def choose_alerts(client, args, status, multiple=False):
+    """The alerts picked from the schedule, for a command called without one."""
+    if not interactive():
+        fail("No alert given")
+    query = " AND ".join([schedule_query(client.schedule(schedule_name(args))), STATUS_QUERIES[status]])
+    alerts = client.alerts(query, DEFAULT_LIMIT)
+    if not alerts:
+        log("No alerts.")
+        sys.exit(0)
+    prompt = load_module("prompt")
+    header, *lines = table_lines(alerts, False)
+    entries = [f"\t{header}"] + [f"{alert['id']}\t{line}" for alert, line in zip(alerts, lines)]
+    # a list with several choices cannot be filtered by typing
+    name, options = ("prompt-multiselect", []) if multiple else ("prompt-select", ["--filter"])
+    status_code, output = prompt.run(
+        ["--prompt", "Alerts:" if multiple else "Alert:", "--delimiter", "\\t", "--return", "key",
+         "--header-lines", "1", *options, "--", *entries], name, stdin_items=False)
+    chosen = output.split()
+    if status_code != 0 or not chosen:
+        sys.exit(1)
+    return chosen
+
+
+def command_show(args):
+    client = Client()
+    alert = client.alert(args.alert or choose_alerts(client, args, "open")[0])
+    alert["notes"] = client.notes(alert)
+    if args.logs:
+        alert["logs"] = client.logs(alert)
+    if args.json:
+        print_json(alert)
+    else:
+        print(render_alert(alert, colors_enabled(sys.stdout)))
+
+
+def command_ack(args):
+    client = Client()
+    references = args.alerts or choose_alerts(client, args, "unacked", multiple=True)
+    report_changes(acknowledge(client, references, args.user, args.note), args.json)
+
+
+def command_note(args):
+    client = Client()
+    reference = args.alert or choose_alerts(client, args, "open")[0]
+    text = args.text
+    if text is None and sys.stdin.isatty():
+        text = load_module("prompt").multiline("Note (Ctrl-D sends it)")
+        if text is None:
+            sys.exit(1)
+    elif text in (None, "-"):
+        text = sys.stdin.read()
+    if not text.strip():
+        fail("The note is empty")
+    report_changes(annotate(client, [reference], args.user, text.strip()), args.json)
+
+
+def command_schedules(args):
+    schedules = sorted(Client().schedules(), key=lambda schedule: schedule["name"].casefold())
+    if args.json:
+        print_json(schedules)
+        return
+    for schedule in schedules:
+        print("\t".join([one_line(schedule["name"]), one_line((schedule.get("ownerTeam") or {}).get("name")),
+                         "enabled" if schedule.get("enabled") else "disabled"]))
+
+
+# ---------- picker ----------
+
+# fzf runs this script again for its list, its preview, its questions and its
+# keys. They share the folder in $OPSGENIE_PICKER: state.json says what is
+# listed, alerts.json holds the last list and targets.json the alerts an open
+# question is about, so exactly those are changed that it named.
+
+PICKER_COLOR = "NO_COLOR" not in os.environ
+
+
+def picker_file(name):
+    return os.path.join(os.environ["OPSGENIE_PICKER"], name)
+
+
+def picker_read(name, default=None):
+    try:
+        with open(picker_file(name), encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return default
+
+
+def picker_write_text(name, text):
+    # fzf runs several of these at once and ends some of them early, so no one
+    # ever reads half a file
+    partial = picker_file(f"{name}.{os.getpid()}")
+    with open(partial, "w", encoding="utf-8") as file:
+        file.write(text)
+    os.replace(partial, picker_file(name))
+
+
+def picker_write(name, value):
+    picker_write_text(name, json.dumps(value))
+
+
+def picker_prompt(state):
+    return f"{one_line(state['schedule'])} · {state['filters']['status']} ❯ "
+
+
+def picker_list():
+    state = picker_read("state.json")
+    remark = ""
+    try:
+        client = Client()
+        query = alerts_query(state["scope"], state["filters"])
+        alerts = client.alerts(query, state["limit"], state["sort"])
+        picker_write("alerts.json", alerts)
+        remark = limit_remark(client, query, alerts, state["limit"])
+    except OpsgenieError as error:
+        # the last list is still worth more than an empty one, as long as it is
+        # marked as such
+        alerts = picker_read("alerts.json", [])
+        remark = f"NOT CURRENT: {one_line(error)}"
+    header, *lines = table_lines(alerts, PICKER_COLOR)
+    if remark:
+        header += "  " + paint(remark, C_ERROR, PICKER_COLOR)
+    print(f"{header}\t")
+    for alert, line in zip(alerts, lines):
+        print(f"{line}\t{alert['id']}")
+
+
+def picker_preview(identifier):
+    name = f"preview-{identifier}"
+    path = picker_file(name)
+    try:
+        if time.time() - os.path.getmtime(path) < PREVIEW_CACHE_SECONDS:
+            with open(path, encoding="utf-8") as file:
+                print(file.read())
+            return
+    except OSError:
+        pass
+    try:
+        client = Client()
+        alert = client.alert(identifier)
+        alert["notes"] = client.notes(alert)
+    except OpsgenieError as error:
+        print(paint(f"ERROR: {one_line(error)}", C_ERROR, PICKER_COLOR))
+        return
+    text = render_alert(alert, PICKER_COLOR)
+    picker_write_text(name, text)
+    print(text)
+
+
+def picker_question(action, identifiers):
+    picker_write("targets.json", identifiers)
+    if len(identifiers) == 1:
+        names = [f"#{alert['tinyId']}" for alert in picker_read("alerts.json", []) if alert["id"] == identifiers[0]]
+        target = names[0] if names else "alert"
+    else:
+        target = f"{len(identifiers)} alerts"
+    print(f"Acknowledge {target}?" if action == "ack" else f"Note for {target}: ", end="")
+
+
+def picker_key(payload):
+    key, _, line = payload.partition("\n")
+    state = picker_read("state.json")
+    if key == "alt-s":
+        steps = list(STATUS_QUERIES)
+        filters = state["filters"]
+        filters["status"] = steps[(steps.index(filters["status"]) + 1) % len(steps)]
+        picker_write("state.json", state)
+        return
+    identifier = line.rpartition("\t")[2].strip()
+    if not identifier:
+        return
+    if key == "enter":
+        # the preview of this alert, over the whole screen
+        shown = subprocess.run([SCRIPT_PATH, "--picker", "preview", identifier], stdout=subprocess.PIPE, check=False)
+        subprocess.run(["less", "-R", "-+F", "-c"], input=shown.stdout, check=False)
+        return
+    targets = picker_read("targets.json", [])
+    if key == "alt-a":
+        results = acknowledge(Client(), targets, state["user"])
+    elif key == "alt-n":
+        note = os.environ.get("FZF_WITH_HEADER_ANSWER", "").strip()
+        if not note:
+            return
+        results = annotate(Client(), targets, state["user"], note)
+    else:
+        return
+    for target in targets:
+        try:
+            os.remove(picker_file(f"preview-{target}"))
+        except OSError:
+            pass
+    # fzf-with-header shows stderr above the list
+    for result in results:
+        if not result["success"]:
+            log(f"#{result.get('tinyId', result['alert'])}: {result['error']}")
+
+
+def picker_action(action, *arguments):
+    if action == "list":
+        picker_list()
+    elif action == "prompt":
+        print(picker_prompt(picker_read("state.json")), end="")
+    elif action == "preview":
+        picker_preview(arguments[0])
+    elif action == "question":
+        picker_question(arguments[0], arguments[1:])
+    elif action == "key":
+        try:
+            picker_key(arguments[0])
+        except OpsgenieError as error:
+            fail(str(error))
+
+
+def command_browse(args):
+    if not interactive():
+        fail(f"browse needs a terminal, use: {APP_NAME} list")
+    if re.search(r"[^\w@%+=:,./-]", SCRIPT_PATH):
+        # fzf-with-header splits its key command into words without a shell
+        fail(f"Cannot run the picker from this path: {SCRIPT_PATH}")
+    picker = os.path.join(SCRIPT_FOLDER, "fzf-with-header")
+    if not os.path.isfile(picker):
+        picker = shutil.which("fzf-with-header")
+    for command, found in (("fzf-with-header", picker), ("fzf", shutil.which("fzf")), ("less", shutil.which("less"))):
+        if not found:
+            fail(f"{command} not found, use: {APP_NAME} list")
+    name = schedule_name(args)
+    state = {"schedule": name, "scope": schedule_query(Client().schedule(name)), "filters": filters_of(args),
+             "limit": args.limit, "sort": args.sort, "user": args.user}
+    with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}.") as folder:
+        os.environ["OPSGENIE_PICKER"] = folder
+        picker_write("state.json", state)
+        internal = f"{SCRIPT_PATH} --picker"
+        result = subprocess.run([
+            picker,
+            "--command", f"{internal} list",
+            "--key-command", f"{internal} key",
+            "--watch", str(PICKER_RELOAD_SECONDS),
+            "--delimiter", "\t", "--columns", "1", "--filter-columns", "1",
+            "--exec-keys", "enter",
+            "--reload-keys", "alt-a,alt-n,alt-s",
+            "--confirm", "alt-a:Acknowledge?",
+            "--question-command", f"alt-a:{internal} question ack {{+2}}",
+            "--ask", "alt-n:Note:",
+            "--question-command", f"alt-n:{internal} question note {{+2}}",
+            "--prompt-command", f"{internal} prompt",
+            "--key-descriptions", "enter:read,alt-a:acknowledge,alt-n:note,alt-s:status,tab:mark,esc:exit",
+            "--",
+            # the list starts at the bottom, so marking walks up
+            "--multi", "--no-sort", "--bind", "tab:toggle+up", "--bind", "shift-tab:toggle+down",
+            # a reload drops the marks, so each one puts the next reload off
+            "--bind", "multi:execute-silent(touch \"$FZF_WITH_HEADER_WATCH_RESET\")",
+            "--prompt", picker_prompt(state),
+            "--preview", f"{internal} preview {{2}}",
+            "--preview-window", "down,60%,wrap",
+        ], check=False)
+    # esc and ctrl-c are how the picker is left
+    sys.exit(0 if result.returncode in (0, 1, 130) else result.returncode)
+
+
+# ---------- command line ----------
+
+def build_parser():
+    schedule = argparse.ArgumentParser(add_help=False)
+    schedule.add_argument("-s", "--schedule", metavar="NAME",
+                          help="schedule whose alerts to use (default: $OPSGENIE_SCHEDULE_NAME)")
+
+    filters = argparse.ArgumentParser(add_help=False, parents=[schedule])
+    filters.add_argument("text", nargs="*", metavar="TEXT",
+                         help="only alerts with all of these words or phrases; a word may end in *")
+    filters.add_argument("-S", "--status", choices=list(STATUS_QUERIES), default="open",
+                         help="open includes acked and snoozed alerts (default: open)")
+    filters.add_argument("-p", "--priority", type=parse_priorities, action="append", metavar="P1,P2",
+                         help="only these priorities, P1 to P5")
+    filters.add_argument("--since", type=moment_text, metavar="WHEN",
+                         help="only alerts created since a span (2h, 1d12h) or a local date "
+                              "(2026-12-24, 2026-12-24T18:00)")
+    filters.add_argument("--until", type=moment_text, metavar="WHEN", help="only alerts created before that")
+    filters.add_argument("-o", "--owner", metavar="USER", help="only alerts owned by this user (e-mail address)")
+    filters.add_argument("-t", "--tag", action="append", metavar="TAG", help="only alerts with this tag, repeatable")
+    filters.add_argument("-q", "--query", metavar="QUERY",
+                         help="more conditions in the query language of Opsgenie, e.g. 'message: disk* OR count > 5'")
+    filters.add_argument("--sort", choices=list(SORT_FIELDS), default="created",
+                         help="newest or highest first by this (default: created)")
+    filters.add_argument("-n", "--limit", type=parse_limit, default=DEFAULT_LIMIT, metavar="N",
+                         help=f"at most N alerts (default: {DEFAULT_LIMIT})")
+
+    as_json = argparse.ArgumentParser(add_help=False)
+    as_json.add_argument("-j", "--json", action="store_true", help="print JSON")
+
+    user = argparse.ArgumentParser(add_help=False)
+    user.add_argument("-u", "--user", default=os.environ.get("OPSGENIE_USER", "").strip(), metavar="USER",
+                      help="who Opsgenie names for the change, an e-mail address "
+                           "(default: $OPSGENIE_USER, else the API)")
+
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="List, read, acknowledge and annotate the Opsgenie alerts of a schedule: those that\n"
+                    "respond to the schedule or to the team that owns it.\n\n"
+                    "Without a command it opens the picker in a terminal and lists the alerts elsewhere.\n"
+                    "ALERT is the short ID (502884), the full ID or a link to the alert.",
+        epilog=f"examples:\n  {APP_NAME}\n  {APP_NAME} list --status unacked --priority P1,P2\n"
+               f"  {APP_NAME} list --status all --since 12h --json\n  {APP_NAME} show 502884 --json\n"
+               f"  {APP_NAME} ack 502884 502883 --note 'Looking into it'\n"
+               f"  {APP_NAME} note 502884 'Restarted the pod'\n  report | {APP_NAME} note 502884\n\n"
+               "environment:\n  OPSGENIE_API_KEY        API key (required)\n"
+               "  OPSGENIE_SCHEDULE_NAME  default of --schedule\n"
+               "  OPSGENIE_USER           default of --user\n"
+               "  OPSGENIE_API_URL        API address (default: https://api.opsgenie.com)",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
+
+    def add(name, function, text, parents):
+        command = commands.add_parser(name, help=text, description=text, parents=parents)
+        command.set_defaults(func=function)
+        return command
+
+    add("browse", command_browse, "pick alerts in a terminal to read, acknowledge and annotate them",
+        [filters, user])
+    add("list", command_list, "list alerts, newest first; tab-separated when piped", [filters, as_json])
+    show = add("show", command_show, "show an alert with its details and notes", [schedule, as_json])
+    show.add_argument("alert", nargs="?", metavar="ALERT", help="asked for in a terminal when missing")
+    show.add_argument("-l", "--logs", action="store_true", help=f"add the latest {LOG_LIMIT} log entries")
+    ack = add("ack", command_ack, "acknowledge alerts", [schedule, user, as_json])
+    ack.add_argument("alerts", nargs="*", metavar="ALERT", help="asked for in a terminal when missing")
+    ack.add_argument("-m", "--note", metavar="TEXT", help="add this note as well")
+    note = add("note", command_note, "add a note to an alert", [schedule, user, as_json])
+    note.add_argument("alert", nargs="?", metavar="ALERT", help="asked for in a terminal when missing")
+    note.add_argument("text", nargs="?", metavar="TEXT",
+                      help="the note; read from stdin when missing or -, asked for in a terminal")
+    add("schedules", command_schedules, "list the schedules the API key can see", [as_json])
+    return parser, commands.choices
+
+
+def complete(previous, words):
+    """Completion candidates for bash_completion/cli-helpers."""
+    commands = build_parser()[1]
+    command = next((word for word in words[:-1] if word in commands), None)
+    if command is None:
+        return [*commands, "-h", "--help"]
+    actions = commands[command]._actions
+    for action in actions:
+        if previous in action.option_strings and action.nargs != 0:
+            return PRIORITIES if action.dest == "priority" else action.choices or []
+    return [option for action in actions for option in action.option_strings]
+
+
+def main():
+    arguments = sys.argv[1:]
+    if arguments[:1] == ["--picker"]:
+        picker_action(*arguments[1:])
+        return
+    # options alone belong to the default command
+    if not arguments or (arguments[0].startswith("-") and arguments[0] not in ("-h", "--help")):
+        arguments.insert(0, "browse" if interactive() else "list")
+    parser, commands = build_parser()
+    if arguments[0] in commands:
+        # subparsers cannot take words on both sides of an option themselves
+        args = commands[arguments[0]].parse_intermixed_args(arguments[1:])
+    else:
+        args = parser.parse_args(arguments)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--bash-completion"]:
+        print("\n".join(complete(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3:])))
+        sys.exit(0)
+    try:
+        main()
+        sys.stdout.flush()
+    except OpsgenieError as error:
+        fail(str(error))
+    except KeyboardInterrupt:
+        log("Abort.")
+        sys.exit(130)
+    except BrokenPipeError:
+        # the reader is gone, e.g. head; nothing is left to flush at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

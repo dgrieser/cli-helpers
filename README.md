@@ -2260,6 +2260,65 @@ perplexity-invoices send -n
 perplexity-invoices send
 ```
 
+### `opsgenie`
+Lists, reads, acknowledges and annotates the [Opsgenie](https://www.atlassian.com/software/opsgenie) alerts of a schedule, in a picker, as plain commands and with JSON output for scripts and AI agents. It needs an API key in `$OPSGENIE_API_KEY`; the key of a team integration is enough. `$OPSGENIE_SCHEDULE_NAME` sets the default schedule.
+
+Opsgenie does not store on an alert which schedule it reached. Alerts usually respond to a team, whose routing rules notify whoever is on call in its schedule. The alerts of a schedule are therefore those that respond to the schedule itself or to the team that owns it, so two schedules of one team list the same alerts of that team.
+
+Without a command it opens the picker in a terminal and lists the alerts everywhere else. The picker needs `fzf` and `less`, shows the details and notes of the selected alert below the list and reloads every 60 seconds:
+
+| Key | Action |
+|---|---|
+| `enter` | Read the alert in `less`. |
+| `alt-a` | Acknowledge the marked alerts, or the selected one, after a confirmation. |
+| `alt-n` | Add a note to the marked alerts, or to the selected one. |
+| `alt-s` | Walk through the states: `open`, `unacked`, `acked`, `snoozed`, `closed`, `all`. |
+| `tab`, `shift-tab` | Mark the alert. |
+| `ctrl-r`, `esc` | Reload, exit. |
+
+The header of the list says when more alerts match than `--limit` allows. When a reload fails, the picker keeps the last list and the header shows `NOT CURRENT` with the error.
+
+**Usage:** `opsgenie [browse|list|show|ack|note|schedules] [OPTIONS]`
+
+`ALERT` is the short ID (`502884`), the full ID or a link to the alert. In a terminal, `show`, `ack` and `note` ask for a missing `ALERT`, and `note` for a missing text.
+
+| Command | Description |
+|---|---|
+| `browse [FILTERS] [TEXT ...]` | Open the picker (the default in a terminal). |
+| `list [FILTERS] [TEXT ...]` | Print the alerts, newest first: a table in a terminal, otherwise tab-separated short ID, priority, state, creation time, count, owner and message. |
+| `show [ALERT]` | Print an alert with its details, description and notes. `-l, --logs` adds the latest 100 log entries. |
+| `ack [ALERT ...]` | Acknowledge alerts. `-m, --note TEXT` adds a note as well, also to an alert that was acknowledged before. A closed alert is an error. |
+| `note [ALERT] [TEXT]` | Add a note, read from stdin when `TEXT` is missing or `-`. |
+| `schedules` | Print the name, the team and the state of every schedule the key can see. |
+
+| Argument / Flag | Description |
+|---|---|
+| `-s, --schedule NAME` | Schedule whose alerts to use (default: `$OPSGENIE_SCHEDULE_NAME`). |
+| `TEXT` | Filter: only alerts with all of these words or phrases. A word may end in `*`. |
+| `-S, --status STATUS` | Filter: `open` (default, includes acked and snoozed alerts), `unacked`, `acked`, `snoozed`, `closed` or `all`. |
+| `-p, --priority P1,P2` | Filter: only these priorities. |
+| `--since WHEN`, `--until WHEN` | Filter by creation time: a span back from now (`2h`, `1d12h`) or a local date (`2026-12-24`, `2026-12-24T18:00`). |
+| `-o, --owner USER`, `-t, --tag TAG` | Filter by owner or tag. `--tag` is repeatable. |
+| `-q, --query QUERY` | More conditions in the [query language](https://support.atlassian.com/opsgenie/docs/search-queries-for-alerts/) of Opsgenie. |
+| `--sort FIELD` | `created` (default), `updated`, `occurred` or `count`, highest first. |
+| `-n, --limit N` | At most `N` alerts (default: 100). A warning on stderr says when there are more. |
+| `-u, --user USER` | `browse`, `ack`, `note`: who Opsgenie names for the change, usually an e-mail address (default: `$OPSGENIE_USER`; without either it names the API). |
+| `-j, --json` | All commands but `browse`: print the data of the API as JSON. `show` adds `notes` and `logs`, `ack` and `note` print one result per alert with `success` and `result` or `error`. |
+
+Opsgenie accepts a change first and applies it later. `ack` and `note` wait up to 15 seconds for the result and only then report it. They exit with 1 when any alert failed. Warnings and errors go to stderr, so stdout stays valid JSON.
+
+**Examples:**
+```bash
+opsgenie                                    # the picker
+opsgenie --status unacked --priority P1,P2  # the picker, filtered
+opsgenie list --status all --since 12h --json
+opsgenie list 'disk*' --sort count
+opsgenie show 502884 --json
+opsgenie ack 502884 502883 --note "Looking into it"
+opsgenie note 502884 "Restarted the pod"
+report | opsgenie note 502884
+```
+
 ## Interactive Input Prompts
 
 ### `prompt`
