@@ -1095,6 +1095,32 @@ code-review > review.md      # Print only the response
 code-review --print commit HEAD~1
 ```
 
+### `review-feedback`
+Waits for review feedback on an open GitHub PR or GitLab MR, answers it and resolves threads. It is the author's side of `code-review --watch` and the tool behind the [`address-review`](lib/cli-helpers/claude/skills/address-review/SKILL.md) skill of Claude Code. Output is JSON.
+
+**Usage:** `review-feedback [--url URL] COMMAND`
+
+| Command / Flag | Description |
+|---|---|
+| `show` | Print the title, description, reviews and all comments of the request. |
+| `wait` | Block until there is unhandled feedback and no more has followed for 1 minute, then print it. Exits with `"status": "closed"` once the request is merged or closed. |
+| `reply ID [--resolve]` | Answer a conversation with the text on stdin: one line of at most 20 words. `--resolve` also resolves the thread. Posts immediately. |
+| `resolve ID` | Resolve a thread without another reply. |
+| `skip ID...` | Mark feedback of the last `wait` as handled without an answer. |
+| `--url URL` | PR or MR link. The default is the open request of the current branch in the repository of its remote, so pass the link for a request from a fork or one that may be merged or closed by now. |
+
+`wait` checks once a minute while idle and every 15 seconds once feedback comes in. It reports new and edited comments, reviews with a text, replies in resolved threads and threads that were opened again. The first call includes open threads and general comments that already exist, but not threads that are already resolved. Each conversation comes back until it is answered or skipped, so an interrupted session loses nothing. Failed reads are retried for about 30 minutes.
+
+`reply` and `resolve` refuse to act on a conversation with activity that `wait` has not printed yet. `reply --resolve` checks again after posting and leaves the thread open if something changed in the meantime. Resolving also requires the local `HEAD` to be the head of the request, so the fix has to be pushed first. GitHub has no replies to reviews and general comments, so the answer becomes a new comment with a link to the original.
+
+The handled comments are recorded as IDs and hashes in `$XDG_STATE_HOME/review-feedback` (default `~/.local/state/review-feedback`), one file per request.
+
+```bash
+review-feedback wait
+review-feedback reply 123456 --resolve <<< 'Leere Eingaben werden jetzt geprüft.'
+review-feedback --url https://github.com/owner/project/pull/42 show
+```
+
 ### `opencode-run`
 Starts an interactive OpenCode session that immediately runs a slash command or submits a prompt, so a command like `lintfix` can be kicked off from the shell and then be watched and worked with in the TUI.
 
@@ -2847,6 +2873,8 @@ Every software belongs to at least one group (`base`, `dev`, `k8s`, `mw`, `agent
 Some software also gets its settings: the configs shipped in `$(LIBDIR)/<name>` (Terminator, yazi, Zed, Gradia, GIMP, RQuickShare, vim, git, himalaya and its jq module, glow, Sublime Text, the Qwen commands, Zoom, Spotify, the default apps, ...) are merged into the user's with `config-merge`, which keeps everything else in those files (`@HOME@` in a shipped file is the user's home), and the dconf dumps in `$(LIBDIR)/dconf` set the keys that differ, e.g. of the Random Wallpaper and Unblank extensions (`@HOME@` and `@PICTURES@` in a value are the user's home and pictures folder). `--no-config` skips both, and WirePlumber is not restarted then.
 
 Claude Code and Codex share [one instruction template](lib/cli-helpers/agent-instructions.md.in). Every `make install` and `make install-*` command regenerates both Markdown files first, replacing `@AGENT@` with `Claude Code` or `Codex`. To refresh existing links without installing anything, run `make agent-instructions`. Keep both generated files in Git alongside the template.
+
+The skills that publish PR, MR or issue comments share [one comment style](lib/cli-helpers/comment-style.md.in): `address-review` of Claude Code and `post-comments`, `post-issue-update`, `post-update` and `reply-comments` of Codex. The same make commands copy it into each skill folder as `comment-style.md`. To use it in another skill, link the file in its `SKILL.md` and add the folder to `COMMENT_STYLE_SKILLS` in the `Makefile`.
 
 With `make install-links`, `updater claude` links `~/.claude/CLAUDE.md`, the status line and skill folders to `lib/cli-helpers/claude`. `updater codex` links `~/.codex/AGENTS.md`, `~/.codex/hooks.json`, the `review` and `review-deep` profiles and skill folders to `lib/cli-helpers/codex`. Existing files that differ move to `FILE.before-link`, and skill folders move to `skills.before-link/NAME`. After `make install`, the updater copies both agents' instruction files in full, replacing any local edits, and merges supported settings into the user's config.
 

@@ -81,7 +81,7 @@ list:
 	@printf '  sudo make setup-dirs          Create the install folders as root:$(INSTALL_GROUP), group-writable (once)\n'
 	@printf '  make extension-zip            Package the GNOME extension\n'
 	@printf '  make update                   Run updater (pass options with UPDATE_ARGS="...")\n'
-	@printf '  make agent-instructions       Regenerate CLAUDE.md and AGENTS.md from the shared template\n'
+	@printf '  make agent-instructions       Regenerate CLAUDE.md, AGENTS.md and the comment style of the skills\n'
 	@printf '  make install-gnome-extension  Install the packaged GNOME extension (skipped without GNOME)\n'
 	@printf '  sudo make install-completions Install bash completion for all commands\n'
 	@printf '  sudo make install-desktop     Install desktop entries (URL handlers, launcher-terminal)\n'
@@ -124,11 +124,18 @@ setup-dirs:
 update:
 	./updater $(UPDATE_ARGS)
 
+# the skills that publish comments; each gets its own copy of the comment style, since
+# agents load a skill folder on its own and make install skips symlinks inside it
+COMMENT_STYLE_SKILLS := claude/skills/address-review codex/skills/post-comments codex/skills/post-issue-update \
+	codex/skills/post-update codex/skills/reply-comments
 # Keep the rendered files in Git so existing home-directory links work on checkout.
 .PHONY: agent-instructions
-agent-instructions: $(SHAREDDIR)/agent-instructions.md.in
+agent-instructions: $(SHAREDDIR)/agent-instructions.md.in $(SHAREDDIR)/comment-style.md.in
 	sed 's/@AGENT@/Claude Code/g' "$<" > "$(SHAREDDIR)/claude/CLAUDE.md"
 	sed 's/@AGENT@/Codex/g' "$<" > "$(SHAREDDIR)/codex/AGENTS.md"
+	for skill in $(COMMENT_STYLE_SKILLS); do \
+		cat "$(SHAREDDIR)/comment-style.md.in" > "$(SHAREDDIR)/$$skill/comment-style.md" || exit 1; \
+	done
 
 # Standalone installs regenerate too. Recursive installs already did this in the parent.
 ifeq ($(MAKELEVEL),0)

@@ -5,14 +5,14 @@ description: Draft and publish very short German replies to open GitHub PR or Gi
 
 # German replies to open threads
 
-Keep each reply to one short German sentence, ideally 5–12 words and at most 20. State what changed or what remains open. Use backticks for identifiers, paths, flags, and literals. Keep progress updates, preview labels, approval prompts, and the final report in English.
+Read [comment-style.md](comment-style.md) next to this file before drafting. It defines the language, wording and length of thread replies.
 
 ## Match feedback to changes
 
 - Identify the requested PR or MR and threads. If the user supplies no target, use the open PR or MR for the current branch. Prefer connected host tools and use `gh` or `glab` as needed. Ask if multiple targets remain plausible.
 - Read general conversation comments and inline discussions, including later replies and resolution status where available. A comment without a resolution state can still need a response. Skip unrelated, resolved, or already answered discussions unless the user requests a specific follow-up. Summarize any skipped requested threads in English.
 - Check the feedback against the changes. Use the current remote head for published changes and inspect relevant unpushed commits and local edits when the checkout belongs to the PR or MR branch. Compare against the version discussed when available. Distinguish a complete fix from partial work and say when a fix exists only locally. Report checks only when verified.
-- Draft one reply per relevant thread. Name the concrete change, for example “`parseConfig` prüft jetzt leere Eingaben.” For a local fix, use wording such as “Die Prüfung auf leere Eingaben ist bisher nur lokal ergänzt.” If evidence is insufficient, explain the gap in the preview and withhold any completion claim.
+- Draft one reply per relevant thread. Name the concrete change. If evidence is insufficient, explain the gap in the preview and withhold any completion claim.
 
 ## Preview and approve
 

@@ -18,6 +18,10 @@ THREADS = """query($id: ID!, $endCursor: String) {
 }"""
 
 
+class RequestClosed(ValueError):
+    """The request was merged or closed."""
+
+
 class PullRequest:
     def __init__(self, provider, host, path, number, url):
         self.github = provider == "github"
@@ -65,12 +69,17 @@ class PullRequest:
     def open_request(self):
         request = self.api(self.endpoint)
         if self.github:
-            if request["state"] != "open" or request["html_url"] != self.url:
-                raise ValueError("PR closed or changed")
+            if request["state"] != "open":
+                raise RequestClosed("PR merged" if request.get("merged") else "PR closed")
+            if request["html_url"] != self.url:
+                raise ValueError("PR changed")
             head = request["head"]["sha"]
         else:
+            if request["state"] in ("merged", "closed"):
+                raise RequestClosed(f"MR {request['state']}")
+            # A merge in progress locks the MR for a moment.
             if request["state"] != "opened" or request["web_url"] != self.url:
-                raise ValueError("MR closed or changed")
+                raise ValueError("MR locked or changed")
             head = request["sha"]
         if not head:
             raise ValueError("Missing request head")
@@ -113,6 +122,50 @@ class PullRequest:
     def poll(self):
         request, head = self.open_request()
         return head, self.threads(self.discussions(request))
+
+    def conversations(self):
+        """Return the head and every discussion by ID, including general comments without a thread."""
+        request, head = self.open_request()
+        # Reviews and general comments have their own ID spaces on GitHub.
+        notes = [dict(note, key=str(note["id"])) for note in self.discussions(request)]
+        if self.github:
+            notes += [dict(r, key=f"review-{r['id']}") for r in self.pages("/reviews")
+                      if r["state"] != "PENDING" and r.get("body")]
+            notes += [dict(c, key=f"comment-{c['id']}")
+                      for c in self.api(self.issue + "/comments?per_page=100", pages=True)]
+        result = {}
+        for note in notes:
+            root = note["key"] if note.get("thread") is None else str(note["thread"])
+            position = (not self.github and note.get("position")) or {}
+            # Lines belong to one commit. GitHub drops the current ones once a comment is outdated.
+            if self.github:
+                original = "" if note.get("line") else "original_"
+                start, line, commit = (note.get(original + key) for key in ("start_line", "line", "commit_id"))
+                commit = commit or note.get("commit_id")
+            else:
+                start = ((position.get("line_range") or {}).get("start") or {}).get("new_line")
+                line = position.get("new_line") or position.get("old_line")
+                commit = position.get("head_sha")
+            conversation = result.setdefault(root, dict(
+                id=root, thread=note.get("thread") is not None, resolved=note.get("resolved", False),
+                discussion_id=note.get("discussion_id"),
+                url=note.get("html_url") or f"{self.url}#note_{note['id']}",
+                path=note.get("path") or position.get("new_path"), start_line=start, line=line, commit=commit,
+                side=note.get("side") or ("LEFT" if position and not position.get("new_line") else "RIGHT"),
+                notes=[]))
+            author = note.get("user") or note.get("author") or {}
+            conversation["notes"].append(dict(id=note["key"], body=note.get("body") or "",
+                                              author=author.get("login") or author.get("username"),
+                                              created_at=note.get("created_at") or note.get("submitted_at")))
+        return head, result
+
+    def answer(self, conversation, prose):
+        """Reply where the host supports it, otherwise link the general comment. Return the note ID."""
+        if self.github and not conversation["thread"]:
+            body = f"Zu [diesem Kommentar]({conversation['url']}): {prose}"
+            return f"comment-{self.api(self.issue + '/comments', body={'body': body})['id']}", body
+        thread = dict(id=conversation["discussion_id"])
+        return str(self.reply(conversation["id"], thread, prose)), prose
 
     def own_threads(self, notes):
         user = self.api("user").get("id")

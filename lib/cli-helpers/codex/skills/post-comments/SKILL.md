@@ -7,9 +7,7 @@ description: Draft extremely short German inline review comments with applicable
 
 Turn review findings into very short German inline comments, each with a directly applicable fix. Preview only the German comment prose and its code location; do not display suggestion code unless asked. Prepare applicable fixes internally and obtain approval before creating anything remotely, including pending reviews or draft comments.
 
-## Language
-
-Keep all conversation, progress updates, preview labels, explanations, approval questions and choices, and final reports in English. Only the review comment prose is German, including when shown in the preview. Keep code in its original language.
+Read [comment-style.md](comment-style.md) next to this file before drafting. It defines the language, wording and length of review findings. The prose stays German when shown in the preview.
 
 ## Identify the review
 
@@ -19,8 +17,8 @@ Keep all conversation, progress updates, preview labels, explanations, approval 
 
 ## Compose
 
-- One defect per comment. German prose: one short sentence, aim for 5–12 words, maximum 20 words excluding code. State the concrete problem or effect. No greeting, title, severity prefix, background essay, or review summary in the posted body.
-- Put code identifiers, paths, flags, and literals in Markdown backticks. Keep code in its original language and preserve project style and indentation.
+- One defect per comment, worded as a review finding in the comment style.
+- Preserve project style and indentation in suggested code.
 - Every posted comment MUST include a native, applicable `suggestion` code block containing the exact replacement, not a patch, pseudocode, ellipsis, or instructions. Include the complete replacement for the anchored range, preserving any necessary surrounding lines.
 - Use the smallest contiguous range that correctly fixes the defect. Validate that replacing those exact lines produces valid, appropriate code. Run a focused check when needed; do not claim checks that were not run.
 - GitHub: anchor the comment to the correct diff side and line, using a multiline range when necessary; the suggestion replaces that anchored range.

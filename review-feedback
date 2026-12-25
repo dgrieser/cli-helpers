@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Wait for review feedback on an open PR/MR, answer it and resolve threads.
+
+The author's side of code-review --watch: prints new comments, reviews, edits
+and reopened threads as JSON until each one is answered or skipped.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from urllib.parse import quote, urlsplit
+
+APP_NAME = "review-feedback"
+ROOT = Path(__file__).resolve().parent
+LIB = ROOT / "lib" / "cli-helpers"
+if not LIB.is_dir():
+    LIB = Path("/usr/local/lib/cli-helpers")
+sys.path.insert(0, str(LIB))
+from review_comments import PullRequest, RequestClosed, validate_prose  # noqa: E402
+from review_watch import POLL_SECONDS, save  # noqa: E402
+
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+# Further comments of the same review arrive within this time of each other.
+QUIET_SECONDS = 60
+IDLE_POLL_SECONDS = 60
+# Reads can fail for a while, e.g. on a suspended laptop or without the VPN.
+MAX_FAILURES = 30
+REQUEST_URL = re.compile(r"/(?P<path>.+?)(?:/pull|/-/merge_requests)/(?P<number>\d+)(?:/.*)?")
+
+
+def log(message):
+    print(f"{APP_NAME}: {message}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------- request
+
+def output(*command):
+    return subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True).stdout.strip()
+
+
+def config(name):
+    return subprocess.run(["git", "config", "--get", name], text=True, stdout=subprocess.PIPE).stdout.strip()
+
+
+def is_default_branch(remote, branch):
+    """Ask git-default from dev-helpers when the clone does not know the HEAD of its remote."""
+    for command in (["git", "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"], ["git-default"]):
+        try:
+            result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            continue
+        if result.returncode == 0 and result.stdout.strip():
+            return branch == result.stdout.strip().removeprefix(f"{remote}/")
+    return branch in ("main", "master")
+
+
+def remote_location(url):
+    """Split an HTTP(S), ssh:// or scp-like remote URL into host and path."""
+    if "://" in url:
+        parts = urlsplit(url)
+        # Only the port of a web URL is also the port of the API.
+        host = parts.netloc.rpartition("@")[2] if parts.scheme in ("https", "http") else parts.hostname
+        path = parts.path
+    else:
+        host, _, path = url.rpartition("@")[2].partition(":")
+    path = path.strip("/").removesuffix(".git")
+    if not host or not path:
+        raise ValueError(f"No GitHub or GitLab remote: {url}")
+    return host, path
+
+
+def is_github(host):
+    if "github" in host:
+        return True
+    try:
+        return subprocess.run(["gh", "auth", "token", "--hostname", host], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def find_url():
+    """The open request whose source is the current branch, as code-review finds it."""
+    branch = output("git", "branch", "--show-current")
+    if not branch:
+        raise ValueError("No branch checked out")
+    remote = config(f"branch.{branch}.remote")
+    remote = "origin" if remote in ("", ".") else remote
+    # The upstream names the source branch, unless it is the base of a feature branch.
+    upstream = config(f"branch.{branch}.merge").removeprefix("refs/heads/")
+    if upstream and not is_default_branch(remote, upstream):
+        branch = upstream
+    url = output("git", "remote", "get-url", remote)
+    host, path = remote_location(url)
+    if is_github(host):
+        found = json.loads(output("gh", "pr", "list", "--repo", f"{host}/{path}", "--head", branch, "--state", "open",
+                                  "--json", "url,headRefName,headRepositoryOwner"))
+        owner = path.split("/")[0].lower()
+        urls = [r["url"] for r in found if r["headRefName"] == branch
+                and (r["headRepositoryOwner"] or {}).get("login", "").lower() == owner]
+    else:
+        scheme = "http" if url.startswith("http://") else "https"
+        found = json.loads(output("glab", "mr", "list", "--repo", f"{scheme}://{host}/{path}",
+                                  "--source-branch", branch, "--output", "json"))
+        urls = [r["web_url"] for r in found if r["state"] == "opened" and r["source_branch"] == branch
+                and r["source_project_id"] == r["target_project_id"]]
+    if not urls:
+        raise ValueError(f"No open PR/MR for branch {branch} in {host}/{path}. Pass --url for another repository")
+    if len(urls) > 1:
+        raise ValueError("Several open PRs/MRs, choose one with --url: " + " ".join(urls))
+    return urls[0]
+
+
+def open_request(url):
+    parts = urlsplit(url)
+    match = REQUEST_URL.fullmatch(parts.path)
+    if parts.scheme not in ("https", "http") or not match:
+        raise ValueError("Expected a GitHub pull request or GitLab merge request link")
+    gitlab = "/-/merge_requests/" in parts.path
+    kind = "-/merge_requests" if gitlab else "pull"
+    return PullRequest("gitlab" if gitlab else "github", parts.netloc, match["path"], match["number"],
+                       f"{parts.scheme}://{parts.netloc}/{match['path']}/{kind}/{match['number']}")
+
+
+def adopt_canonical_url(request):
+    """A typed link can differ in case, while the state file and all checks need the host's spelling."""
+    request.url = request.api(request.endpoint)["html_url" if request.github else "web_url"]
+
+
+# ----------------------------------------------------------------------- state
+#
+# handled: note ID -> digest of the text that was answered, skipped or is our own
+# shown:   conversation ID -> the same for the notes the last wait printed, and whether it was resolved
+# started: the threads that were resolved before the first read are recorded as handled
+# closed:  conversations last seen resolved, to notice when one is reopened
+
+def state_path(request):
+    return Path(STATE_HOME) / APP_NAME / (quote(request.url.partition("://")[2], safe="") + ".json")
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return dict(started=False, handled={}, shown={}, closed=[])
+
+
+def store(path, state):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    save(path, state)
+
+
+def digest(body):
+    return hashlib.sha256(body.strip().encode()).hexdigest()[:16]
+
+
+def digests(conversation):
+    return {note["id"]: digest(note["body"]) for note in conversation["notes"]}
+
+
+def unhandled(state, conversations):
+    """Select the conversations with anything new and mark the new notes."""
+    handled, closed = state["handled"], set(state["closed"])
+    result = {}
+    for root, conversation in conversations.items():
+        notes = digests(conversation)
+        if conversation["resolved"]:
+            closed.add(root)
+            if not state["started"]:
+                # Settled before we came. Only a later reply or a reopening matters.
+                handled.update(notes)
+        new = [note for note, text in notes.items() if handled.get(note) != text]
+        reopened = root in closed and not conversation["resolved"]
+        if new or reopened:
+            result[root] = dict(conversation, reopened=reopened,
+                                notes=[dict(note, new=note["id"] in new) for note in conversation["notes"]])
+    state.update(started=True, closed=sorted(closed))
+    return result
+
+
+def settle(state, root, notes, resolved):
+    state["handled"].update(notes)
+    state["shown"].pop(root, None)
+    # Keep the resolution that was dealt with, so that reopening it later counts as feedback.
+    state["closed"] = [other for other in state["closed"] if other != root] + [root] * resolved
+
+
+# -------------------------------------------------------------------- commands
+
+def read(function, clock=time):
+    """Retry a read while the network or the login is gone."""
+    for failures in range(1, MAX_FAILURES + 1):
+        try:
+            return function()
+        except RequestClosed:
+            raise
+        except (subprocess.CalledProcessError, ValueError, KeyError) as exc:
+            log(f"Read failed ({failures}/{MAX_FAILURES}), retrying: {exc!r}")
+            clock.sleep(IDLE_POLL_SECONDS)
+    return function()
+
+
+def wait(request, path, clock=time):
+    """Block until there is feedback and none has followed for a minute, or the request closes."""
+    previous, quiet_since = None, 0
+    while True:
+        try:
+            head, conversations = read(request.conversations, clock)
+        except RequestClosed as exc:
+            return dict(status="closed", reason=str(exc), url=request.url)
+        state = load(path)
+        pending = unhandled(state, conversations)
+        store(path, state)
+        if not pending:
+            previous = None
+            clock.sleep(IDLE_POLL_SECONDS)
+            continue
+        current = {root: (digests(c), c["resolved"]) for root, c in pending.items()}
+        now = clock.monotonic()
+        if current != previous:
+            previous, quiet_since = current, now
+        remaining = quiet_since + QUIET_SECONDS - now
+        if remaining > 0:
+            clock.sleep(min(remaining, POLL_SECONDS))
+            continue
+        state["shown"] = {root: dict(notes=digests(c), resolved=c["resolved"]) for root, c in pending.items()}
+        store(path, state)
+        return dict(status="feedback", url=request.url, head=head, conversations=list(pending.values()))
+
+
+def current(request, state, root, resolve):
+    """Read a conversation right before a write. Refuse if anything in it was not printed yet."""
+    head, conversations = request.conversations()
+    if root not in conversations:
+        raise ValueError(f"No conversation {root}")
+    conversation = conversations[root]
+    if resolve and not conversation["thread"]:
+        raise ValueError(f"{root} is a general comment without a resolution state")
+    if resolve and output("git", "rev-parse", "HEAD") != head:
+        raise ValueError(f"The request head is {head}, not the local HEAD. Push the fix before resolving")
+    notes = digests(conversation)
+    shown = state["shown"].get(root, dict(notes={}, resolved=True))
+    seen = {**state["handled"], **shown["notes"]}
+    reopened = root in state["closed"] and not conversation["resolved"] and shown["resolved"]
+    if reopened or any(seen.get(note) != text for note, text in notes.items()):
+        raise ValueError(f"New activity in {root}. Run {APP_NAME} wait again")
+    return conversation, notes
+
+
+def act(request, path, root, prose=None, resolve=False):
+    """Answer a conversation, then resolve it unless something happened in the meantime."""
+    state = load(path)
+    conversation, notes = current(request, state, root, resolve)
+    if prose is not None:
+        note, body = request.answer(conversation, prose)
+        notes[note] = digest(body)
+        # Record the reply first: resolving can fail and must not lead to a second one.
+        settle(state, root, notes, conversation["resolved"])
+        store(path, state)
+    if resolve:
+        try:
+            if prose is not None:
+                conversation, _ = current(request, state, root, resolve)
+            if not conversation["resolved"]:
+                request.resolve(dict(id=conversation["discussion_id"]))
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            if prose is None:
+                raise
+            raise RuntimeError(f"Reply posted, but {root} is not resolved: {exc}") from exc
+        settle(state, root, notes, True)
+        store(path, state)
+    return dict(id=root, url=conversation["url"], replied=prose is not None, resolved=resolve)
+
+
+def skip(path, roots):
+    state = load(path)
+    unknown = [root for root in roots if root not in state["shown"]]
+    if unknown:
+        raise ValueError(f"Not in the last feedback: {' '.join(unknown)}")
+    for root in roots:
+        settle(state, root, **state["shown"][root])
+    store(path, state)
+    return dict(skipped=roots)
+
+
+def arguments():
+    parser = argparse.ArgumentParser(prog=APP_NAME, description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--url", help="PR/MR link (default: the open request of the current branch)")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    commands.add_parser("show", help="print the request with its description, reviews and all comments")
+    commands.add_parser("wait", help="wait for unanswered feedback, then until none follows for a minute")
+    reply = commands.add_parser("reply", help="answer a conversation with the text on stdin")
+    reply.add_argument("id")
+    reply.add_argument("--resolve", action="store_true", help="also resolve the thread, once the fix is pushed")
+    commands.add_parser("resolve", help="resolve a thread without another reply").add_argument("id")
+    commands.add_parser("skip", help="mark feedback of the last wait that needs no answer").add_argument(
+        "id", nargs="+")
+    return parser.parse_args()
+
+
+def main():
+    args = arguments()
+    # Check the text before any request, so a rejected one changes nothing.
+    prose = None
+    if args.command == "reply":
+        prose = sys.stdin.read().strip()
+        validate_prose(prose)
+    request = open_request(args.url or find_url())
+    if args.url and args.command == "wait":
+        read(lambda: adopt_canonical_url(request))
+    elif args.url:
+        adopt_canonical_url(request)
+    path = state_path(request)
+    if args.command == "show":
+        result = request.snapshot(assessment=True)
+    elif args.command == "wait":
+        log(f"Waiting for feedback on {request.url}")
+        result = wait(request, path)
+    elif args.command == "skip":
+        result = skip(path, args.id)
+    else:
+        result = act(request, path, args.id, prose, args.command == "resolve" or args.resolve)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
+        log(f"ERROR: {exc}")
+        sys.exit(1)

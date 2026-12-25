@@ -5,6 +5,8 @@ description: Draft and publish a short German top-level GitHub PR or GitLab MR c
 
 # Post a change update
 
+Read [comment-style.md](comment-style.md) next to this file before drafting. It defines the language, wording and length of top-level updates.
+
 ## Find what is new
 
 - Use the requested PR or MR, or find the open one for the current branch. Prefer connected host tools, with `gh` or `glab` as needed. Ask if the target is ambiguous.
@@ -13,7 +15,7 @@ description: Draft and publish a short German top-level GitHub PR or GitLab MR c
 
 ## Draft and approve
 
-- Draft one concise, top-level comment in German. Use a sentence for one change or short bullets for several. Describe concrete outcomes that matter to someone reading the PR or MR. Keep the surrounding conversation in English.
+- Draft one top-level comment for someone reading the PR or MR.
 - Show the PR or MR link and exact comment body. Wait for explicit approval before posting. Preview any revised body or target for fresh approval.
 
 ## Publish

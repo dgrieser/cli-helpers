@@ -5,6 +5,8 @@ description: Draft and publish a short German top-level comment on a GitLab work
 
 # Post a work item or issue update
 
+Read [comment-style.md](comment-style.md) next to this file before drafting. It defines the language, wording and length of top-level updates.
+
 ## Find what is new
 
 - Use the requested GitLab work item or GitHub issue. If none is specified, look for a clear link from the current task, branch, PR or MR. Verify the host, project, item type and title. Ask if the target is missing or ambiguous. Prefer connected host tools, with `glab` or `gh` as needed.
@@ -13,7 +15,7 @@ description: Draft and publish a short German top-level comment on a GitLab work
 
 ## Draft and approve
 
-- Draft one concise German comment. Use a sentence for one change or short bullets for several. Describe what now works or changed for the people following the item. Keep the surrounding conversation in English.
+- Draft one comment about what now works or changed for the people following the item.
 - Show the work item or issue link and exact comment body. Wait for explicit approval before posting. Preview any revised body or target for fresh approval.
 
 ## Publish
