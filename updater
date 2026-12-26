@@ -1060,6 +1060,34 @@ user_service_enable() {
     ${SUDO_USER} "${session_env[@]}" systemctl --user enable --now "${unit}"
 }
 
+# claude_display_update: sets WAYLAND_DISPLAY of the user's desktop session in the Claude
+# Code settings. Background sessions inherit the environment of the Claude daemon, which
+# has no display when it was started over SSH, and then copy only with OSC 52, not with
+# wl-copy. Changes nothing without a Wayland session.
+claude_display_update() {
+    # rewritten by make install to $(LIBDIR)
+    local lib_dir="/usr/local/lib/cli-helpers"
+    # systemctl --user talks to the user's session
+    local session_env=("env" "XDG_RUNTIME_DIR=/run/user/${CURRENT_USER_ID}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus")
+    local merge_args=()
+    local display
+    local tmp
+    local status
+
+    [ "${no_config}" -eq 1 ] && return 0
+    display="$(${SUDO_USER} "${session_env[@]}" systemctl --user show-environment 2>/dev/null | sed -n 's/^WAYLAND_DISPLAY=//p')"
+    [ -n "${display}" ] || return 0
+    needs packages jq || return $(( $? == 3 ? 0 : 1 ))
+    [ "${dry_run}" -eq 1 ] && merge_args+=("--dry-run")
+    tmp="$(${SUDO_USER} mktemp -d)" || return 1
+    jq -n --arg display "${display}" '{env: {WAYLAND_DISPLAY: $display}}' | ${SUDO_USER} tee "${tmp}/settings.json" > /dev/null
+    verbose "${SUDO_USER:+${SUDO_USER} }${lib_dir}/config-merge ${merge_args[*]} ${tmp} ${CURRENT_USER_HOME}/.claude"
+    ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${tmp}" "${CURRENT_USER_HOME}/.claude"
+    status=$?
+    ${SUDO_USER} rm -r -- "${tmp}"
+    return "${status}"
+}
+
 # claude_plugins_update SETTINGS: adds the GitHub marketplaces and installs the
 # plugins that the Claude Code settings file enables but are missing
 claude_plugins_update() {
@@ -2302,6 +2330,7 @@ software-080-claude@dev@agents() {
     # the shipped settings merged in, the model and its effort stay the machine's own,
     # as do settings.local.json and the plugin store
     config_link claude "${CURRENT_USER_HOME}/.claude" settings.json || return 1
+    claude_display_update || return 1
     claude_plugins_update "${lib_dir}/claude/settings.json"
 }
 software-100-kubectl-mw@dev@k8s@mw() {
