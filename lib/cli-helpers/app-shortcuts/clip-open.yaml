@@ -1,0 +1,4 @@
+description: Open copied path, URL or image
+bindings: ['<Control><Alt>o']
+launch:
+  command: [clip-open]

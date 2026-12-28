@@ -2056,7 +2056,7 @@ software-030-npm@dev@base() {
     npm_update npm
 }
 software-031-desktop-tools@base@gui() {
-    apt_upgrade xclip wl-clipboard xdotool wmctrl xinput xkbset v4l-utils pamixer w3m-img || return 1
+    apt_upgrade xclip wl-clipboard python3-gi gir1.2-adw-1 xdotool wmctrl xinput xkbset v4l-utils pamixer w3m-img || return 1
     # the presets of cam-settings (v4l2-ctl) and the monitor colors of screen-color
     config_update cam-settings "${CURRENT_USER_HOME}/.config/cam-settings" || return 1
     config_update screen-color "${CURRENT_USER_HOME}/.config/screen-color" || return 1

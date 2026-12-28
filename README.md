@@ -560,7 +560,7 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 
 | Command / Flag | Description |
 |---|---|
-| `select [QUERY]` | Pick an entry and copy it into the clipboard and the primary selection (the default command). The picker is [fzf-with-header](#fzf-with-header), like the other pickers of cli-helpers: the newest entry at the bottom next to the query, a header row (age, size, type, text) in the terminal's faded color (palette color 8, so a colored background like the launcher's keeps it readable), no marker and no gutter in front of the rows, secrets as `******` (their text lies 1000 columns to the right of the stars, where the list neither scrolls nor wraps, so typing still finds them), the selection over the whole row, the keys listed at the top (`enter` copy, `alt-enter` print, `ctrl-e` edit, `ctrl-d` delete, `ctrl-z` undo delete, `ctrl-o` plugins, `ctrl-s` show secret, `esc` exit; `ctrl-z` brings back the entries `ctrl-d` removed, the last one first, at their old place, for as long as the picker runs: they wait in `$XDG_RUNTIME_DIR`, so a secret never lands on disk), and the preview on the right (60 % of the width), with the whole text rendered by its type (`ctrl-p` hides it, `ctrl-g` gives it more room); it is rendered in Python with `rich` (`python3-rich`, through `$(LIBDIR)/clip-preview`): Markdown with headings on the left the way `glow` shows them, code highlighted by `pygments` on the background of the terminal, JSON pretty-printed, CSV and TSV as a table, with no margins or padding, so the text starts at the edge of the preview. Without `rich`, `glow` (with its dark style without margins, `$(LIBDIR)/clip-history/glow-preview.json`, unless `GLOW_STYLE` names another), `jq` and `column` render it. |
+| `select [QUERY]` | Pick an entry and copy it into the clipboard and the primary selection (the default command). The picker is [fzf-with-header](#fzf-with-header), like the other pickers of cli-helpers: the newest entry at the bottom next to the query, a header row (age, size, type, text) in the terminal's faded color (palette color 8, so a colored background like the launcher's keeps it readable), no marker and no gutter in front of the rows, secrets as `******` (their text lies 1000 columns to the right of the stars, where the list neither scrolls nor wraps, so typing still finds them), the selection over the whole row, the keys listed at the top (`enter` copy, `alt-enter` print, `ctrl-o` open, `ctrl-e` edit, `ctrl-d` delete, `ctrl-z` undo delete, `ctrl-p` plugins, `alt-m` MR/PR message when available, `ctrl-s` show secret, `esc` exit; `ctrl-z` brings back the entries `ctrl-d` removed, the last one first, at their old place, for as long as the picker runs: they wait in `$XDG_RUNTIME_DIR`, so a secret never lands on disk), and the preview on the right (60 % of the width), with the whole text rendered by its type (`alt-p` hides it, `ctrl-g` gives it more room); it is rendered in Python with `rich` (`python3-rich`, through `$(LIBDIR)/clip-preview`): Markdown with headings on the left the way `glow` shows them, code highlighted by `pygments` on the background of the terminal, JSON pretty-printed, CSV and TSV as a table, with no margins or padding, so the text starts at the edge of the preview. Without `rich`, `glow` (with its dark style without margins, `$(LIBDIR)/clip-history/glow-preview.json`, unless `GLOW_STYLE` names another), `jq` and `column` render it. |
 | `-p, --print` | `select`: print the entry instead of copying it. |
 | `list` | List the entries, newest first: index, age, size, type, and the start of the text, with `↵` for line breaks. |
 | `-n, --limit N` | `list`: only the newest `N` entries. |
@@ -578,14 +578,19 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 |---|---|
 | `enter` | Copy the entry. |
 | `alt-enter` | Print the entry. |
+| `ctrl-o` | Close the picker and send the selected path or URL to [open-confirm](#open-confirm). Confirm with Enter or cancel with Esc. The clipboard stays unchanged. |
+| `alt-p` | Hide or show the preview. |
 | `ctrl-e` | Edit a copy in Vim. Save and quit (`:wq`) to add the changed text at the bottom of the picker. The original entry and clipboard stay unchanged. Quit without saving (`:q!`) to return to the same entry. |
 | `ctrl-d` | Remove the entry. |
 | `ctrl-z` | Bring back the entry removed last, while the picker runs. |
-| `ctrl-o` | Run a plugin on the entry (see below). |
+| `ctrl-p` | Run a plugin on the entry (see below). |
+| `alt-m` | Run `mr-message` on a GitLab merge request or GitHub pull request URL to create and copy its channel message. |
 | `ctrl-s` | Show the secret in the preview, or hide it again. |
 | `esc` | Exit. |
 
-**Plugins:** `ctrl-o` lists the plugins that fit the entry, with name and description; `esc` aborts, `enter` asks the plugin's questions and runs it. A plugin only says what it asks and what should happen; `clip-history` does it: it changes the entry (the new text keeps the entry's place, unless it is copied too: a copy is the newest entry, like any copy), saves the new text as an entry of its own, copies it into the clipboard, and runs a command in a new window of the default terminal (`xdg-terminal-exec`). A message of the plugin waits for a key before the picker comes back.
+**Plugins:** `ctrl-p` lists the plugins that fit the entry, with name and description; `esc` aborts, `enter` asks the plugin's questions and runs it. A plugin only says what it asks and what should happen; `clip-history` does it: it changes the entry (the new text keeps the entry's place, unless it is copied too: a copy is the newest entry, like any copy), saves the new text as an entry of its own, copies it into the clipboard, and runs a command in a new window of the default terminal (`xdg-terminal-exec`). A message of the plugin waits for a key before the picker comes back.
+
+A plugin can include a `shortcut` in its `describe` JSON, for example `"shortcut": "alt-m"`. The picker shows available shortcuts alongside its own keys. A shortcut skips the plugin list and keeps the entry checks and questions. Use a lowercase `ctrl-` letter, an `alt-` letter or digit, or `f1` through `f12`. The key must work in the installed fzf and be free. Picker keys, fzf defaults and user bindings take precedence. For example, `ctrl-m` is Enter. Shipped plugins get first choice, followed by user plugins in display order. A conflicting or invalid shortcut leaves the plugin available through `ctrl-p`.
 
 A plugin is an executable file in `~/.config/cli-helpers/clip-history/plugins` (yours, which win over shipped ones of the same name) or `$(LIBDIR)/clip-history/plugins` (shipped). `lib/cli-helpers/clip-plugins` runs them:
 
@@ -607,7 +612,8 @@ The text and the new text go through `$XDG_RUNTIME_DIR` only, so a secret never 
 # ~/.config/cli-helpers/clip-history/plugins/upper
 import json, os, sys
 if sys.argv[1:] == ['describe']:
-    print(json.dumps({'name': 'Upper case', 'description': 'Copy the text in upper case', 'types': ['text']}))
+    print(json.dumps({'name': 'Upper case', 'description': 'Copy the text in upper case',
+                      'types': ['text'], 'shortcut': 'alt-u'}))
     sys.exit()
 open(os.environ['CLIP_PLUGIN_OUTPUT'], 'w').write(sys.stdin.read().upper())
 print(json.dumps({'action': 'none', 'copy': True}))
@@ -637,6 +643,27 @@ Takes no arguments; requires a file path piped in on stdin.
 echo /path/to/screenshot.png | clip-image
 clip-paste-image | clip-image
 ```
+
+### `clip-open`
+Copy an image, a path or a URL and press **Ctrl+Alt+O** anywhere in GNOME. The dialog shows the target and app. Press **Enter** to open it or **Esc** to cancel. Changing the clipboard while the dialog is open leaves the displayed target unchanged.
+
+Copied images show a thumbnail and dimensions. Confirming saves a private PNG in Gradia's runtime directory for the session and opens it in the Gradia Flatpak. Copying an image's **path** opens it in the default viewer, such as Eye of GNOME.
+
+For paths and URLs, `clip-open` reads `clip-paste --clipboard` and uses the same confirmation dialog as [open-confirm](#open-confirm).
+
+After `make install` or `make install-links`, run `app-shortcut --bind clip-open` to enable just this shortcut. Run `clip-open` to show the same dialog from a terminal.
+
+### `open-confirm`
+Preview one path or URL and its default app. Press Enter to open the displayed target or Esc to cancel. Pass the target as an argument or use `-` to read it from stdin. [clip-history](#clip-history) uses stdin for Ctrl+O so it can open an older entry without replacing the clipboard.
+
+```bash
+open-confirm "$HOME/Downloads"
+printf '%s' 'https://example.org' | open-confirm -
+```
+
+The dialog shows `~` for your home directory and expands to fit the text up to about 70% of the screen width. Paths can contain spaces and start with `~/`. Local `file://` URLs work too. For links handled by [Browser Router](#browser-router), the dialog shows where the router will send the link. If a local server's response determines the app, both possibilities appear until you confirm.
+
+Requires `python3-gi` and libadwaita 1.5 or later (`gir1.2-adw-1`).
 
 ### `clip-paste`
 Prints the current clipboard or primary-selection contents to stdout or a file, on either Wayland or X11, with an option to ensure a trailing newline.
@@ -2582,7 +2609,7 @@ By default, spaces in the key description become hyphens. For example, `alt-r:re
 
 Whenever a preview window is configured, `shift-left`/`shift-right` turn its line wrapping on and off, `ctrl-p` hides and shows the preview pane and `ctrl-g` cycles how much room it gets (70 %, 85 %, 40 %, then the size the caller asked for again, in the position the caller put it); all of them are listed in the key list. The `ctrl-p` and `ctrl-g` bindings are skipped when the caller uses those keys itself, be it through `--bind`/`--expect` or one of the keys handled inside `fzf`.
 
-**Usage:** `fzf-with-header [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--key-commands <key>:<name>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-action <action>] [--preview-key-command <command>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--columns <cols>] [--filter-columns <cols>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]`
+**Usage:** `fzf-with-header [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--key-commands <key>:<name>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-toggle-key <key>] [--preview-action <action>] [--preview-key-command <command>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--columns <cols>] [--filter-columns <cols>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]`
 
 Rows stay left-aligned and clip on the right by default. Pass `--hscroll` before the `--` separator to let fzf shift rows sideways to reveal matches.
 
@@ -2620,7 +2647,8 @@ Since `enter` and `esc` answer the question, they are routed through `fzf-with-h
 | `--prompt-command <command>` | Command printing the prompt, asked again after every key handled inside `fzf` - the answered questions included, so a prompt naming what the picker shows names it again once a key changed it. The caller sets the initial prompt itself (`--prompt`). |
 | `--footer-prefix <command>` | Command whose output leads the key list, in front of the `↻ <n>s` indicator, separated by ` · `. For a caller with a state of its own to name there, e.g. the sorting a picker is showing. The command is asked again whenever the footer is rebuilt: on every reload (through the `load` event, so a key that changes the state shows it right away) and on every footer the watcher posts. The room the prefix takes is reserved on the first footer line, measured on what the command prints each time with its colors stripped. The `load` binding is skipped when the caller uses that event itself. |
 | `--preview-key-command <command>` | Keep a preview running across list reloads. The command prints a stable identity for the selected row, for example `echo {1}`. Include the namespace or view when needed. A changed identity starts the caller’s `--preview` command, empty output hides it, and an empty result clears it. An optional second line sets the preview window, for example `right,55%,follow`. Use `trigger(focus)` after changing views. |
-| `--preview-action <action>` | fzf action run right after the preview was toggled (`ctrl-p`) or given another width (`ctrl-g`) by the keys of this picker, before the footer is packed again, and after a resize of the terminal. For a caller that runs its preview itself through the `preview(...)` action and passes `--preview ''`: fzf then has no command it could run again for the window, which keeps such a preview - and where it was scrolled to - alive over every reload of the list, but leaves it to the caller to start the preview again for another width and to bring the window back once it was toggled away (the action sees `FZF_ACTION=toggle-preview` and the key in `FZF_KEY` then). |
+| `--preview-toggle-key <key>` | Change the preview toggle from `ctrl-p` to another key. [clip-history](#clip-history) uses `alt-p` to keep `ctrl-p` free for plugins. |
+| `--preview-action <action>` | fzf action run right after the preview was toggled or given another width (`ctrl-g`) by the keys of this picker, before the footer is packed again, and after a resize of the terminal. For a caller that runs its preview itself through the `preview(...)` action and passes `--preview ''`: fzf then has no command it could run again for the window, which keeps such a preview - and where it was scrolled to - alive over every reload of the list, but leaves it to the caller to start the preview again for another width and to bring the window back once it was toggled away (the action sees `FZF_ACTION=toggle-preview` and the key in `FZF_KEY` then). |
 | `--watch <seconds>` | Reload command output every `n` seconds (non-negative integer; requires `--command`). A leading `↻ <n>s` indicator in the key list names the current reload interval (the delay until the first reload, then the interval); `ctrl-r` restarts the interval. |
 | `--watch-delay <seconds>` | Delay before the first reload (default: the `--watch` interval, so the first reload comes no sooner than every one after it). For a caller whose list is worth having earlier than the interval - or later, e.g. one whose first list comes from the start event anyway. |
 | `--watch-command <command>` | Command the watched list is reloaded with, instead of `--command` (requires `--watch`). For a caller that can refresh a list it already made cheaper than it can make one, e.g. from a snapshot the first listing left behind. The command takes the placeholders of an `fzf` binding, so it can be told the line under the cursor. |
@@ -3407,7 +3435,7 @@ find:
   name: 'Outlook*'
 ```
 
-Shipped apps: `chrome`, `chrome-new`, `clip-history`, `files`, `launcher-terminal`, `mic-toggle`, `outlook`, `screenshot`, `slack`, `teams`, `terminal`, `wallpaper`, `yazi`, `zed`.
+Shipped apps include `chrome`, `chrome-new`, `clip-history`, [`clip-open`](#clip-open), `files`, `launcher-terminal`, `mic-toggle`, `outlook`, `screenshot`, `slack`, `teams`, `terminal`, `wallpaper`, `yazi` and `zed`.
 
 **Usage:** `app-shortcut [-l] [-p] [-e] [-b] [-n] [APP]`
 
@@ -3447,6 +3475,7 @@ Register it as the default browser with `browser-router --set-default` or `make 
 - `-a`, `--auth` — treat every URL as an authentication URL
 - `-r`, `--regular` — treat every URL as a regular URL
 - `-d`, `--dry-run` — print the routing decision without opening anything
+- `--preview` — read one URL from stdin and name its destination without contacting the server, logging the URL or launching an app
 - `-n`, `--no-probe` — never probe loopback URLs
 - `--set-default` — make browser-router the default browser of the current user and install the Chrome policy (with `--dry-run`, only show what it would do)
 - `-h`, `--help` — show the help message and exit

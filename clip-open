@@ -1,0 +1,87 @@
+#!/usr/bin/python3
+"""Preview a copied path, URL or image and its app. Enter opens it, Esc cancels."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from gi.repository import GLib
+
+LIB = Path(__file__).resolve().parent / "lib" / "cli-helpers"
+if not LIB.is_dir():
+    LIB = Path("/usr/local/lib/cli-helpers")
+sys.path.insert(0, str(LIB))
+import open_confirm  # noqa: E402
+
+GRADIA = "be.alexandervanhee.gradia"
+
+
+def clipboard_image():
+    # Request only image data. clip-paste-image also downloads copied URLs.
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        if not shutil.which("wl-paste"):
+            return None  # The GNOME clipboard bridge can still read text.
+        command = ["wl-paste", "--no-newline", "--type", "image"]
+    else:
+        command = ["xclip", "-selection", "clipboard", "-o", "-t"]
+        types = subprocess.run([*command, "TARGETS"], capture_output=True).stdout.splitlines()
+        mime = next((t for t in types if t.startswith(b"image/")), None)
+        if not mime:
+            return None
+        command.append(mime)
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode or not result.stdout:
+        return None
+    from gi.repository import Gdk
+    return Gdk.Texture.new_from_bytes(GLib.Bytes.new(result.stdout))
+
+
+def open_image(image):
+    if not shutil.which("flatpak") or subprocess.run(["flatpak", "info", GRADIA], capture_output=True).returncode:
+        raise ValueError("Install the Gradia Flatpak to open copied images.")
+    size = f"Clipboard image · {image.get_width()} × {image.get_height()}"
+    if not open_confirm.dialog("Open with Gradia?", size, confirm=True, image=image):
+        return
+    # Flatpak shares this private runtime directory with all running Gradia
+    # windows. Inside the sandbox the runtime directory is always /run/user/UID.
+    directory = Path(GLib.get_user_runtime_dir()) / "app" / GRADIA
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = tempfile.NamedTemporaryFile(dir=directory, prefix="clip-open-", suffix=".png", delete=False)
+    path = Path(file.name)
+    try:
+        with file:
+            file.write(image.save_to_png_bytes().get_data())
+        sandbox_path = f"/run/user/{os.getuid()}/app/{GRADIA}/{path.name}"
+        subprocess.Popen(["flatpak", "run", GRADIA, sandbox_path], stdin=subprocess.DEVNULL)
+    except (ValueError, OSError, GLib.Error):
+        path.unlink(missing_ok=True)
+        raise
+
+
+def open_clipboard(display):
+    try:
+        image = clipboard_image()
+        if image is not None:
+            open_image(image)
+            return 0
+        paste = subprocess.run(["clip-paste", "--clipboard"], capture_output=True, text=True)
+        if paste.returncode:
+            raise ValueError("Could not read the clipboard.")
+        open_confirm.open_target(display, paste.stdout)
+    except (ValueError, OSError, GLib.Error) as error:
+        open_confirm.dialog("Cannot Open Clipboard", error.message if isinstance(error, GLib.Error) else str(error))
+        return 1
+    return 0
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    return open_clipboard(open_confirm.init_display("Open Clipboard"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

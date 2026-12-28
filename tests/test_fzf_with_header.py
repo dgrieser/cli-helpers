@@ -163,6 +163,17 @@ def test_stable_preview_across_reload_and_filter(picker, tmp_path):
     assert (tmp_path / "starts").read_text().splitlines() == ["first", "second/path", "first"]
 
 
+def test_custom_preview_toggle_leaves_ctrl_p_to_caller(picker):
+    child, result = picker(
+        "--preview-toggle-key", "alt-p", "--",
+        "--preview", "echo viewing-{1}", "--preview-window", "right,50%,hidden",
+        "--bind", "ctrl-p:print(plugins)+accept",
+    )
+    child.send("\x1bp")
+    child.expect_exact("viewing-first")
+    assert finish(child, result, "\x10") == "plugins\nfirst\n"
+
+
 def test_keyed_preview_hidden_until_requested(picker, tmp_path):
     child, result = picker(
         "--preview-key-command", "echo {1}", "--",

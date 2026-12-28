@@ -4,7 +4,8 @@ ask its questions and run it.
 
 Usage:
   clip-plugins list [TYPE FILE]
-  clip-plugins choose TYPE FILE OUTPUT
+  clip-plugins shortcuts
+  clip-plugins choose TYPE FILE OUTPUT [SHORTCUT PLUGIN_ID]
 
 A plugin is an executable file in ~/.config/cli-helpers/clip-history/plugins or
 in the plugins folder next to this file (a plugin of yours wins over a shipped
@@ -13,6 +14,8 @@ one of the same file name). It is called in two ways:
   PLUGIN describe   prints a JSON object:
       name          the name shown in the list (required)
       description   one line shown next to it (required)
+      shortcut      optional fzf key to skip the plugin list, e.g. "alt-m".
+                    An invalid or taken key leaves the plugin in the list.
       types         the entry types it is offered for, e.g. ["json", "text"]
                     (optional, default: all)
       match         a Python regular expression that has to be found in the
@@ -49,6 +52,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -60,6 +64,18 @@ ID = re.compile(r'^[A-Za-z0-9_]+$')
 ACTIONS = ('modify', 'new', 'none')
 TIMEOUT = 5
 MAX_MATCH_BYTES = 1_000_000
+# Only single, unambiguous key names can go into a binding. fzf also accepts
+# events (start, focus, ...), literal query characters and whole action lists.
+SHORTCUT = re.compile(r'ctrl-[a-z]|alt-[a-z0-9]|f(?:[1-9]|1[0-2])')
+# Keys in the above set already used by clip-history, fzf-with-header or fzf
+# itself. In particular ctrl-m is Enter and ctrl-i is Tab.
+RESERVED = {
+    'ctrl-d', 'ctrl-e', 'ctrl-o', 'ctrl-p', 'ctrl-s', 'ctrl-z',
+    'alt-p', 'ctrl-g', 'ctrl-r',
+    'ctrl-a', 'ctrl-b', 'ctrl-c', 'ctrl-f', 'ctrl-h', 'ctrl-i', 'ctrl-j', 'ctrl-k',
+    'ctrl-l', 'ctrl-m', 'ctrl-n', 'ctrl-q', 'ctrl-u', 'ctrl-w', 'ctrl-y',
+    'alt-b', 'alt-d', 'alt-f',
+}
 
 
 def fail(message):
@@ -146,7 +162,54 @@ def describe(path):
     return info
 
 
-def fitting(kind, path):
+def default_keys():
+    """Keep keys the user has bound or expects in fzf's default options."""
+    defaults = os.environ.get('FZF_DEFAULT_OPTS', '')
+    path = os.environ.get('FZF_DEFAULT_OPTS_FILE')
+    if path and os.path.isfile(path):
+        with open(path, encoding='utf-8') as handle:
+            defaults += '\n' + handle.read()
+    keys = set()
+    # fzf starts a comment only at a token boundary. Protect embedded hashes
+    # (e.g. --color=fg:#ffffff) so shlex still sees later keys on that line.
+    defaults = re.sub(r'(?<=\S)#', r'\\#', defaults)
+    options = iter(shlex.split(defaults, comments=True))
+    for option in options:
+        flag, sep, spec = option.partition('=')
+        if flag in ('--bind', '--expect', '--toggle-sort'):
+            if not sep:
+                spec = next(options, '')
+            keys.update(part.partition(':')[0].strip().lower() for part in spec.split(','))
+    return keys
+
+
+def shortcuts():
+    """Print free keys with a stable plugin ID and a label for the picker."""
+    try:
+        used = RESERVED | default_keys()
+    except (OSError, ValueError) as error:
+        print(f'WARNING: cannot check fzf defaults: {error}', file=sys.stderr)
+        return
+    # Keep shipped shortcuts unless the user replaced that plugin by name.
+    # Allocate globally, before filtering by the selected entry.
+    plugins = fitting('', None)
+    for _, executable, info in sorted(plugins, key=lambda p: os.path.dirname(p[1]) != FOLDERS[1]):
+        if 'shortcut' not in info:
+            continue
+        key = info['shortcut']
+        if not isinstance(key, str) or not SHORTCUT.fullmatch(key):
+            print(f'WARNING: plugin {executable}: invalid shortcut {key!r}', file=sys.stderr)
+        elif key in used:
+            print(f'WARNING: plugin {executable}: shortcut {key} already in use', file=sys.stderr)
+        else:
+            used.add(key)
+            # Only the key and hex ID enter the fzf command. Neither a change
+            # in availability nor a duplicate can redirect a live binding.
+            label = re.sub(r'[^\w ./+-]+', ' ', info['name']).strip() or 'plugin'
+            print(f'{key}\t{os.fsencode(executable).hex()}\t{label}')
+
+
+def fitting(kind, path, shortcut=None, plugin_id=None):
     """The plugins that fit the entry of type KIND in the file PATH (all of them
     without an entry): [(file name, executable, description)]."""
     text = None
@@ -155,8 +218,12 @@ def fitting(kind, path):
             text = handle.read(MAX_MATCH_BYTES)
     plugins = []
     for name, executable in plugin_files().items():
+        if plugin_id is not None and os.fsencode(executable).hex() != plugin_id:
+            continue
         info = describe(executable)
         if info is None or not info.get('available', True):
+            continue
+        if shortcut is not None and info.get('shortcut') != shortcut:
             continue
         if text is not None:
             if 'types' in info and kind not in info['types']:
@@ -221,27 +288,34 @@ def run(executable, kind, path, output, answers):
 
 def main():
     arguments = sys.argv[1:]
+    if arguments == ['shortcuts']:
+        shortcuts()
+        return 0
     if arguments[:1] == ['list'] and len(arguments) in (1, 3):
         kind, path = (arguments[1], arguments[2]) if len(arguments) == 3 else ('', None)
         for name, executable, info in fitting(kind, path):
             print(f'{name}\t{info["name"]}\t{info["description"]}\t{executable}')
         return 0
-    if arguments[:1] != ['choose'] or len(arguments) != 4:
+    if arguments[:1] != ['choose'] or len(arguments) not in (4, 6):
         print(__doc__.split('\n\n')[1], file=sys.stderr)
         return 2
-    kind, path, output = arguments[1:]
-    plugins = fitting(kind, path)
+    kind, path, output = arguments[1:4]
+    shortcut = arguments[4] if len(arguments) == 6 else None
+    plugins = fitting(kind, path, *arguments[4:])
     if not plugins:
-        print('No plugin fits this entry', file=sys.stderr)
+        print(f'{shortcut} does not fit this entry' if shortcut else 'No plugin fits this entry', file=sys.stderr)
         return 3
     prompt = prompt_module()
     try:
-        width = max(len(info['name']) for _, _, info in plugins)
-        chosen = prompt.select('Plugin:', [(name, f'{info["name"]:<{width}}  {info["description"]}')
-                                           for name, _, info in plugins])
-        if chosen is None:
-            return 0
-        _, executable, info = next(plugin for plugin in plugins if plugin[0] == chosen)
+        if shortcut is None:
+            width = max(len(info['name']) for _, _, info in plugins)
+            chosen = prompt.select('Plugin:', [(name, f'{info["name"]:<{width}}  {info["description"]}')
+                                               for name, _, info in plugins])
+            if chosen is None:
+                return 0
+            _, executable, info = next(plugin for plugin in plugins if plugin[0] == chosen)
+        else:
+            _, executable, info = plugins[0]
         answers = ask(prompt, info['questions'])
     except KeyboardInterrupt:
         return 0

@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+"""Show a path or URL and its default app. Enter opens it, Esc cancels."""
+
+import argparse
+from pathlib import Path
+import sys
+
+from gi.repository import GLib
+
+LIB = Path(__file__).resolve().parent / "lib" / "cli-helpers"
+if not LIB.is_dir():
+    LIB = Path("/usr/local/lib/cli-helpers")
+sys.path.insert(0, str(LIB))
+import open_confirm  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", metavar="PATH_OR_URL", help="one path or URL, or - to read it from stdin")
+    args = parser.parse_args()
+    display = open_confirm.init_display("Confirm Open")
+    try:
+        text = sys.stdin.read() if args.target == "-" else args.target
+        open_confirm.open_target(display, text)
+    except (ValueError, OSError, GLib.Error) as error:
+        open_confirm.dialog("Cannot Open Target", error.message if isinstance(error, GLib.Error) else str(error))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

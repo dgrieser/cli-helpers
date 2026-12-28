@@ -39,7 +39,7 @@ EXTENSION_UUIDS := cli-helpers-window-bridge@dgrieser.de cli-helpers-overview-ti
 EXTENSION_ZIPDIR ?= /tmp
 SHAREDDIR := lib/cli-helpers
 SHARED := lib-desktop lib-clipboard lib-curl gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config review-agents review-models.json review_comments.py review_assessment.py review_watch.py opencode-mittwald-models pip-packages chrome-profile chrome_helpers.py claude_browser.py browser-audio-record.js codex-argv0.mjs \
-	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview clip-plugins
+	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview clip-plugins open_confirm.py
 # the app definitions of app-shortcut, one YAML file per app
 APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
 # the data folders: the Ptyxis and Terminator files of launcher-terminal, the glow

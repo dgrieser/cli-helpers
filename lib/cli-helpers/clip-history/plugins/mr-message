@@ -38,6 +38,7 @@ if sys.argv[1:] == ['describe']:
     print(json.dumps({
         'available': missing() is None,
         'name': 'MR/PR channel message',
+        'shortcut': 'alt-m',
         'description': 'Make the channel message of git-mr for the request into a new entry, and copy it',
         'match': URL,
     }))

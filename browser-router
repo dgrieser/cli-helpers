@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${0}")" && pwd)"
 usage() {
     cat <<EOF 1>&2
 usage: ${APP_NAME} [OPTIONS] [URL ...]
+       ${APP_NAME} --preview < URL_FILE
        ${APP_NAME} --set-default [--dry-run]
 
 Open URLs in the regular browser, except interactive authentication
@@ -38,6 +39,8 @@ Options:
   -a, --auth            Treat every URL as an authentication URL
   -r, --regular         Treat every URL as a regular URL
   -d, --dry-run         Print the routing decision without opening anything
+  --preview             Read one URL from stdin and name its destination
+                        without probing, logging or opening the URL
   -n, --no-probe        Never probe loopback URLs
   --set-default         Make ${APP_NAME} the default browser of the current user
                         and, when Google Chrome is installed, install the Chrome
@@ -157,6 +160,10 @@ probe_auth_redirect() {
 
     [ "${probe}" -eq 1 ] || return 1
     command -v curl >/dev/null 2>&1 || return 1
+    if [ "${preview}" -eq 1 ]; then
+        needs_probe=1
+        return 1
+    fi
 
     redirect="$(curl -s -o /dev/null \
         --max-time "${BROWSER_ROUTER_PROBE_TIMEOUT}" \
@@ -335,8 +342,19 @@ force_auth=0
 force_regular=0
 dry_run=0
 probe=1
+preview=0
+needs_probe=0
 set_default=0
 urls=()
+
+# Keep the clipboard out of process arguments until the user confirms.
+if [ "${#}" -eq 1 ] && [ "${1}" = --preview ]; then
+    preview=1
+    IFS= read -r url
+    [ -n "${url}" ] || fail "--preview needs a URL on stdin"
+    urls+=("${url}")
+    shift
+fi
 
 while [ "${#}" -gt 0 ]; do
     case "${1}" in
@@ -421,6 +439,19 @@ for url in "${urls[@]}"; do
         regular_urls+=("${url}")
     fi
 done
+
+if [ "${preview}" -eq 1 ]; then
+    if [ "${#auth_urls[@]}" -gt 0 ]; then
+        echo "${auth_command##*/}"
+    elif [ "${#teams_links[@]}" -gt 0 ]; then
+        echo "Microsoft Teams (fallback: ${browser##*/})"
+    elif [ "${needs_probe}" -eq 1 ]; then
+        echo "${browser##*/} or ${auth_command##*/}"
+    else
+        echo "${browser##*/}"
+    fi
+    exit 0
+fi
 
 status=0
 
