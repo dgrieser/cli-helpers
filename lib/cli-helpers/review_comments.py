@@ -22,6 +22,22 @@ class RequestClosed(ValueError):
     """The request was merged or closed."""
 
 
+def gitlab_pages(output):
+    """glab api --paginate can emit adjacent JSON arrays, one per page."""
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"[ \t\r\n]*")
+    items = []
+    start = whitespace.match(output).end()
+    while True:
+        page, end = decoder.raw_decode(output, start)
+        if not isinstance(page, list):
+            raise json.JSONDecodeError("Expected a GitLab page array", output, start)
+        items.extend(page)
+        start = whitespace.match(output, end).end()
+        if start == len(output):
+            return items
+
+
 class PullRequest:
     def __init__(self, provider, host, path, number, url):
         self.github = provider == "github"
@@ -43,8 +59,10 @@ class PullRequest:
             command.extend(["--method", method, "--input", "-"])
         result = subprocess.run(command, input=json.dumps(body) if body is not None else "",
                                 text=True, stdout=subprocess.PIPE, check=True)
+        if pages and not self.github:
+            return gitlab_pages(result.stdout)
         data = json.loads(result.stdout)
-        if pages and self.github:
+        if pages:
             return [item for page in data for item in page]
         return data
 

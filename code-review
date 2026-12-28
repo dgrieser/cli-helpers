@@ -907,7 +907,14 @@ approve_github() {
     if ! id="$(gh api --hostname "${pr_host}" --method POST \
         "repos/${pr_path}/pulls/${pr_number}/reviews" \
         -f commit_id="${head}" -f event=APPROVE --jq .id 2>&1)"; then
-        printf '%s\n' "${id}" >&2
+        # gh appends its own "gh: ..." diagnostic to the JSON error body.
+        if jq -e '(.status | tostring) == "422" and .errors == ["Review Can not approve your own pull request"]' \
+                <<< "${id%gh:*}" >/dev/null 2>&1; then
+            echo "Approval skipped for ${pr_ref}. You can't approve your own pull request." >&2
+        else
+            printf '%s\n' "${id}" >&2
+            error "Could not approve ${pr_ref}"
+        fi
         return 1
     fi
     if [ "$(pull_request_head)" = "${head}" ]; then
@@ -945,7 +952,7 @@ approve_pull_request() {
     check_coverage || return $?
     review_title "Approving"
     if [ "${pr_provider}" = github ]; then
-        approve_github "${head}" || { error "Could not approve ${pr_ref}"; return 1; }
+        approve_github "${head}" || return 1
     elif ! out="$(glab mr approve "${pr_number}" --repo "${pr_repo}" --sha "${head}" 2>&1)"; then
         [ -z "${out}" ] || printf '%s\n' "${out}" >&2
         error "Could not approve ${pr_ref}"
