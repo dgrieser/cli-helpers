@@ -4,9 +4,6 @@ sort_by      = "natural"
 sort_reverse = false
 linemode     = "size_and_mtime"
 
-[preview]
-image        = true
-
 # which-key popup: candidates shown after a prefix key (g, c, m, t, ,)
 [which]
 sort_by        = "key"

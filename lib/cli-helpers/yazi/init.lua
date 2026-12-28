@@ -20,25 +20,6 @@ require("copy-file-contents"):setup {
 
 require("downloads-sort"):setup()
 
-th.git = th.git or {}
-th.git.unknown_sign = "  "
-th.git.modified_sign = "✎ "
-th.git.ignored_sign = "* "
-th.git.untracked_sign = "? "
-th.git.deleted_sign = "✘ "
-th.git.updated_sign = "☑ "
-th.git.clean_sign = "  "
-th.git.added_sign = "✔ "
-
-th.git.unknown = ui.Style():fg("darkgray")
-th.git.ignored = ui.Style():fg("darkgray")
-th.git.untracked = ui.Style():fg("red"):bold()
-th.git.modified = ui.Style():fg("lightyellow"):bold()
-th.git.added = ui.Style():fg("green"):bold()
-th.git.deleted = ui.Style():fg("red"):bold()
-th.git.updated = ui.Style():fg("yellow")
-th.git.clean = ui.Style():fg("darkgray")
-
 require("git"):setup {
 	-- Order of status signs showing in the linemode
 	order = 900,

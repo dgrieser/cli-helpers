@@ -22,6 +22,8 @@ expand to model and reasoning arguments from the shipped Codex review profiles.
   own profiles and layouts are kept; values are compared as written
 - *.lua in the top directory: the top-level statements are matched by what they define (function
   NAME, variable NAME, require("NAME")) and replaced or appended
+- Yazi: remove the old preview.image default and move literal Git signs and
+  styles from init.lua to theme.toml, keeping existing theme settings
 - keyfile (GLib's keyfile settings backend, e.g. of a Flatpak app in
   ~/.var/app/ID/config/glib-2.0/settings), mimeapps.list and zoomus.conf: the
   shipped keys are set in their [groups], every other line stays as it is
@@ -133,12 +135,15 @@ def merge_table(dst, src, path, changes):
             changes.append(f"set {key_path}")
 
 
-def merge_toml(dst_text, src_text):
+def merge_toml(dst_text, src_text, rel):
     if tomlkit is None:
         fail(f"python3-tomlkit is required to merge TOML: {TOMLKIT_ERROR}")
     dst = tomlkit.parse(dst_text)
     src = tomlkit.parse(src_text)
     changes = []
+    if rel == "yazi.toml" and is_table(dst.get("preview")) and dst["preview"].get("image") is True:
+        del dst["preview"]["image"]
+        changes.append("remove obsolete preview.image")
     merge_table(dst, src, "", changes)
     return tomlkit.dumps(dst), changes
 
@@ -371,6 +376,74 @@ def lua_key(chunk):
     if chunk["comment"]:
         return "comment " + " ".join(" ".join(chunk["comment"]).split())
     return "statement " + " ".join(" ".join(chunk["lines"]).split())
+
+
+# With [git] in theme.toml, th.git is read-only. Move the old init.lua
+# assignments, including custom signs and colors, before installing the theme.
+def yazi_git_settings(text):
+    chunks = [c for c in lua_chunks(text) if c["key"] == "variable th.git"
+              or c["key"].startswith("variable th.git.")]
+    styles = {}
+    for chunk in chunks:
+        line = "\n".join(chunk["lines"])
+        if line == "th.git = th.git or {}":
+            continue
+        sign = re.fullmatch(r"""th\.git\.(\w+_sign)\s*=\s*(["'])([^"'\\\n]*)\2""", line)
+        style = re.fullmatch(r"""th\.git\.(\w+)\s*=\s*ui\.Style\(\):fg\((["'])([\w#]+)\2\)(:bold\(\))?""", line)
+        if sign:
+            styles[sign[1]] = sign[3]
+        elif style:
+            value = tomlkit.inline_table()
+            value["fg"] = style[3]
+            if style[4]:
+                value["bold"] = True
+            styles[style[1]] = value
+        else:
+            # Do not evaluate user Lua or install a conflicting read-only section.
+            return text, None
+    for suffix in ("", "_sign"):
+        old = styles.pop("modified" + suffix, None)
+        if old is not None:
+            for status in ("staged", "unstaged"):
+                styles.setdefault(status + suffix, old)
+    lines = text.splitlines(keepends=True)
+    for chunk in reversed(chunks):
+        end = chunk["end"]
+        if lines[end:end + 1] == ["\n"]:
+            end += 1
+        del lines[chunk["start"]:end]
+    remaining = "".join(lines)
+    if re.search(r"""\bth\s*(?:\.\s*git\b|\[\s*["']git["']\s*\])""", remaining):
+        # Nested assignments and computed keys also need a writable th.git.
+        return text, None
+    return remaining, styles
+
+
+def merge_yazi_theme(dst, src_text):
+    if tomlkit is None:
+        fail(f"python3-tomlkit is required to merge TOML: {TOMLKIT_ERROR}")
+    theme = tomlkit.parse(src_text)
+    init = os.path.join(os.path.dirname(dst), "init.lua")
+    if os.path.isfile(init):
+        with open(init, encoding="utf-8") as handle:
+            _, styles = yazi_git_settings(handle.read())
+        if styles is None:
+            print(f"Skipping theme.toml: custom Git code in {init}", file=sys.stderr)
+            return None, []
+        for key, value in styles.items():
+            if plain(theme["git"].get(key)) != plain(value):
+                theme["git"][key] = value
+
+    if not os.path.exists(dst):
+        return tomlkit.dumps(theme), ["create"]
+    with open(dst, encoding="utf-8") as handle:
+        current = tomlkit.load(handle)
+    # Explicit settings take precedence over migrated styles on every update.
+    for key in current.get("git", {}):
+        theme["git"].pop(key, None)
+    changes = []
+    merge_table(current, theme, "", changes)
+    return (tomlkit.dumps(current) if changes else None), changes
 
 
 def merge_lua(dst_text, src_text):
@@ -874,6 +947,11 @@ def merge_file(src, dst, rel):
         # @HOME@ stands for the user's home, e.g. in a path the tool keys its state by
         src_text = handle.read().replace("@HOME@", os.path.expanduser("~"))
     src_text = expand_codex_review_presets(src, src_text)
+    yazi = rel in ("init.lua", "theme.toml") and all(
+        os.path.isfile(os.path.join(os.path.dirname(src), name)) for name in ("yazi.toml", "theme.toml")
+    )
+    if yazi and rel == "theme.toml":
+        return merge_yazi_theme(dst, src_text)
     if not os.path.exists(dst):
         return src_text, ["create"]
     with open(dst, encoding="utf-8") as handle:
@@ -881,13 +959,18 @@ def merge_file(src, dst, rel):
     if rel == CODEX_DEFAULT_RULES:
         new_text, changes = merge_codex_rules(dst_text, src_text)
     elif src.endswith(".toml"):
-        new_text, changes = merge_toml(dst_text, src_text)
+        new_text, changes = merge_toml(dst_text, src_text, rel)
     elif src.endswith((".json", ".jsonc")) or (src.endswith(".config") and src_text.lstrip().startswith("{")):
         new_text, changes = merge_json(dst_text, src_text)
     elif is_configobj(rel):
         new_text, changes = merge_configobj(dst_text, src_text)
     elif rel.endswith(".lua") and os.sep not in rel:
-        new_text, changes = merge_lua(dst_text, src_text)
+        lua_text = dst_text
+        if yazi:
+            lua_text, _ = yazi_git_settings(dst_text)
+        new_text, changes = merge_lua(lua_text, src_text)
+        if lua_text != dst_text:
+            changes.append("move Git styles to theme.toml")
     elif is_keyfile(rel):
         new_text, changes = merge_keyfile(dst_text, src_text)
     elif is_gimp_rc(rel):
@@ -917,7 +1000,8 @@ def main():
     changed = False
     for root, dirs, files in os.walk(args.source, followlinks=True):
         dirs.sort()
-        for name in sorted(files):
+        # Save migrated styles before removing the old Lua assignments.
+        for name in sorted(files, key=lambda n: (n != "theme.toml", n)):
             src = os.path.join(root, name)
             if "__pycache__" in src.split(os.sep):
                 continue

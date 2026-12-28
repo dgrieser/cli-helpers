@@ -1,0 +1,20 @@
+[git]
+unknown_sign   = "  "
+ignored_sign   = "* "
+untracked_sign = "? "
+unstaged_sign  = "✎ "
+staged_sign    = "✎ "
+added_sign     = "✔ "
+deleted_sign   = "✘ "
+updated_sign   = "☑ "
+clean_sign     = "  "
+
+unknown   = { fg = "darkgray" }
+ignored   = { fg = "darkgray" }
+untracked = { fg = "red", bold = true }
+unstaged  = { fg = "lightyellow", bold = true }
+staged    = { fg = "lightyellow", bold = true }
+added     = { fg = "green", bold = true }
+deleted   = { fg = "red", bold = true }
+updated   = { fg = "yellow" }
+clean     = { fg = "darkgray" }

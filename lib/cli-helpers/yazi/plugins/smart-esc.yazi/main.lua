@@ -1,3 +1,4 @@
+--- @since 26.8.15
 --- @sync entry
 --- Smart <Esc>: cancel whatever is active (visual mode, selection, filter,
 --- find, search); quit only when there is nothing left to cancel.
@@ -12,7 +13,7 @@ local function active()
 		return true -- find in progress
 	elseif tab.current.files.filter then
 		return true -- filter applied
-	elseif tab.current.cwd.is_search then
+	elseif tab.current.cwd.spec.is_search then
 		return true -- search results
 	end
 	return false
