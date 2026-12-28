@@ -1,0 +1,216 @@
+#!/usr/bin/python3
+"""Bring back mouse clicks in a GTK 4 app that only reacts to the keyboard.
+
+GTK can keep the input grab of a menu that never appeared, because the compositor
+rejected it. It then drops every click in all windows of the app, although
+hovering, the keyboard and raising its windows still work
+(https://gitlab.gnome.org/GNOME/gtk/-/work_items/8540). The grab of a new menu
+replaces the stale one, so this opens and closes a menu, without restarting the
+app. It focuses the app for a second, so do not type meanwhile.
+"""
+
+import argparse
+import configparser
+import contextlib
+import functools
+import json
+from pathlib import Path
+import sys
+import time
+import warnings
+
+try:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, Gio, GLib
+except (ImportError, ValueError):
+    sys.exit("ERROR: fix-gtk-clicks needs python3-gi and gir1.2-atspi-2.0")
+
+BRIDGE = "de.david.grieser.CliHelpers.WindowBridge"
+REMOTE = "org.gnome.Mutter.RemoteDesktop"
+SHIFT = 0xffe1
+TIMEOUT = 2
+# for a key press to reach the app, and for a menu to be mapped by the compositor
+SETTLE = 0.3
+OPEN_STATES = (Atspi.StateType.PRESSED, Atspi.StateType.CHECKED, Atspi.StateType.EXPANDED)
+
+
+@functools.cache
+def session_bus():
+    # kept for the whole run: Mutter ends a remote session with the connection of its owner
+    return Gio.bus_get_sync(Gio.BusType.SESSION)
+
+
+def call(name, path, interface, method, signature=None, *args):
+    parameters = GLib.Variant(signature, args) if signature else None
+    return session_bus().call_sync(name, path, interface, method, parameters, None,
+                                   Gio.DBusCallFlags.NONE, 5000, None).unpack()
+
+
+def bridge(method, *args):
+    path = "/" + BRIDGE.replace(".", "/")
+    try:
+        return call(BRIDGE, path, BRIDGE, method, f"({'s' * len(args)})", *args)[0]
+    except GLib.Error:
+        raise RuntimeError("The window bridge does not answer. This needs GNOME on Wayland with the "
+                           "extension cli-helpers-window-bridge@dgrieser.de enabled.") from None
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        if result := condition():
+            return result
+        time.sleep(0.02)
+    return None
+
+
+def has_state(widget, *states):
+    # the cached states lag behind
+    widget.clear_cache_single()
+    current = widget.get_state_set()
+    return any(current.contains(state) for state in states)
+
+
+def widgets(widget):
+    yield widget
+    for child in widget:
+        if child is not None:
+            yield from widgets(child)
+
+
+def menu_button(window):
+    """Find a menu by its role and state, as its name depends on the language."""
+    return next((w for w in widgets(window)
+                 if w.get_role() == Atspi.Role.TOGGLE_BUTTON
+                 and has_state(w, Atspi.StateType.HAS_POPUP)
+                 and has_state(w, Atspi.StateType.SHOWING)
+                 and has_state(w, Atspi.StateType.SENSITIVE)
+                 and w.get_n_actions()), None)
+
+
+def sandbox_id(pid):
+    """The app ID of a Flatpak process, or None."""
+    info = configparser.ConfigParser(interpolation=None)
+    try:
+        info.read_string(Path(f"/proc/{pid}/root/.flatpak-info").read_text())
+    except (OSError, configparser.Error):
+        return None
+    return info.get("Application", "name", fallback=None)
+
+
+def windows_of(app, windows):
+    pid = app.get_process_id()
+    if own := [window for window in windows if window["pid"] == pid]:
+        return own
+    # a Flatpak app is on the accessibility bus with the process ID of its D-Bus proxy
+    app_id = sandbox_id(pid)
+    return [window for window in windows if app_id and window.get("sandboxed_app_id") == app_id]
+
+
+def gtk4_apps(windows):
+    """The GTK 4 apps with their windows. GTK 3 calls itself gtk."""
+    apps = [(app, windows_of(app, windows)) for app in Atspi.get_desktop(0)
+            if app is not None and app.get_toolkit_name() == "GTK"]
+    return [(app, own) for app, own in apps if own]
+
+
+def is_called(app, own, name):
+    # the name on the accessibility bus or the last part of the app ID, e.g. Nautilus
+    names = [app.get_name()] + [(window.get("wm_class") or "").rpartition(".")[2] for window in own]
+    return name.lower() in map(str.lower, names)
+
+
+def find_app(name, windows, active):
+    apps = gtk4_apps(windows)
+    if name:
+        matches = [(app, own) for app, own in apps if is_called(app, own, name)]
+        wanted = f"called {name}"
+    else:
+        matches = [(app, own) for app, own in apps if active in [window["id"] for window in own]]
+        wanted = "active, name one"
+    if len(matches) != 1:
+        problem = "Several GTK 4 apps are" if matches else "No GTK 4 app is"
+        running = ", ".join(sorted(app.get_name() for app, _ in apps)) or "none"
+        raise RuntimeError(f"{problem} {wanted}. Running: {running}")
+    return matches[0]
+
+
+def tap_shift(session):
+    for pressed in (True, False):
+        call(REMOTE, session, f"{REMOTE}.Session", "NotifyKeyboardKeysym", "(ub)", SHIFT, pressed)
+    time.sleep(SETTLE)
+
+
+def set_open(button, opened):
+    if has_state(button, *OPEN_STATES) == opened:
+        return
+    if not button.do_action(0) or not wait_for(lambda: has_state(button, *OPEN_STATES) == opened):
+        raise RuntimeError(f"The menu did not {'open' if opened else 'close'}")
+
+
+def replace_grab(app, window_id):
+    window = wait_for(lambda: next((w for w in app if w is not None
+                                    and has_state(w, Atspi.StateType.ACTIVE)), None))
+    if window is None or bridge("GetActiveWindow") != window_id:
+        raise RuntimeError("Could not focus the app. Close open dialogs and the overview, then try again.")
+    button = menu_button(window)
+    if button is None:
+        raise RuntimeError("No menu button found. Open and close any menu of the app with the keyboard instead.")
+
+    # The compositor only accepts a menu that follows input to the same app. It
+    # rejects others, and GTK then leaks the grab that this is meant to remove.
+    session = call(REMOTE, "/" + REMOTE.replace(".", "/"), REMOTE, "CreateSession")[0]
+    try:
+        call(REMOTE, session, f"{REMOTE}.Session", "Start")
+        set_open(button, False)
+        tap_shift(session)
+        if bridge("GetActiveWindow") != window_id:
+            raise RuntimeError("The app lost the focus, try again")
+        set_open(button, True)
+        time.sleep(SETTLE)
+        set_open(button, False)
+    finally:
+        # Mutter also ends the session when this process exits, so report only errors from above
+        with contextlib.suppress(GLib.Error):
+            call(REMOTE, session, f"{REMOTE}.Session", "Stop")
+
+
+def fix(name):
+    windows = json.loads(bridge("ListWindows"))
+    active = bridge("GetActiveWindow")
+    app, own = find_app(name, windows, active)
+    target = next((window["id"] for window in own if window["id"] == active), own[0]["id"])
+    if target != active:
+        bridge("FocusWindow", target)
+        wait_for(lambda: bridge("GetActiveWindow") == target)
+    try:
+        replace_grab(app, target)
+    finally:
+        if active and target != active:
+            with contextlib.suppress(RuntimeError):
+                bridge("FocusWindow", active)
+    print(f"Done, {app.get_name()} should react to clicks again")
+
+
+def main():
+    # an app that lost its private accessibility socket is still reachable over the bus
+    GLib.log_set_handler("dbind", GLib.LogLevelFlags.LEVEL_WARNING, lambda *_: None, None)
+    if sys.argv[1:2] == ["--bash-completion"]:
+        print("--help")
+        print("\n".join(app.get_name() for app, _ in gtk4_apps(json.loads(bridge("ListWindows")))))
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("app", nargs="?", help="name of the app, e.g. nautilus (default: the app of the active window)")
+    args = parser.parse_args()
+    try:
+        fix(args.app)
+    except (GLib.Error, RuntimeError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
+    sys.exit(main())

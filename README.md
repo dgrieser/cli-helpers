@@ -3062,6 +3062,26 @@ Brings back an I2C-HID touchpad (e.g. of a Framework laptop) that stopped workin
 
 **Usage:** `fix-touchpad`
 
+### `fix-gtk-clicks`
+Brings back mouse clicks in a GTK 4 app (e.g. Ptyxis, Files, Text Editor) that only reacts to the keyboard: tabs, buttons and the title bar ignore the mouse in all of its windows, although clicking still raises them. GTK can keep the input grab of a menu that the compositor rejected and then drops every click ([GTK issue 8540](https://gitlab.gnome.org/GNOME/gtk/-/work_items/8540)). The script focuses the app, taps Shift through Mutter's remote desktop interface (the compositor only accepts a menu after input to the same app), then opens and closes a menu of the app through the accessibility bus. The new menu replaces the stale grab, so the app keeps running. Afterwards the window that was active before gets the focus back. Takes about a second, so do not type meanwhile.
+
+By hand: focus the app, press `F10` for its main menu, then `Esc`.
+
+**Usage:** `fix-gtk-clicks [OPTIONS] [APP]`
+
+| Argument / Flag | Description |
+|---|---|
+| `APP` | Name of the app, e.g. `ptyxis` or `nautilus`. Default: the app of the active window. |
+| `-h, --help` | Show the help message and exit. |
+
+**Examples:**
+```bash
+fix-gtk-clicks
+fix-gtk-clicks nautilus
+```
+
+Needs GNOME on Wayland with the `cli-helpers-window-bridge` GNOME Shell extension, `python3-gi` and `gir1.2-atspi-2.0`. It cannot help apps without a menu button.
+
 ### `fix-screenshot`
 Brings back the Flatpak document portal that [`screenshot`](#screenshot) (the Print Screen keybinding) needs when it fails with "Flatpak document mount unavailable", without logging out. It closes a running Gradia (its sandbox keeps the old mount), restarts `xdg-document-portal.service`, unmounts a stale FUSE mount of `$XDG_RUNTIME_DIR/doc` left by a crashed portal, and checks that the document mount of Gradia is there again. Does nothing if the mount is already healthy.
 
