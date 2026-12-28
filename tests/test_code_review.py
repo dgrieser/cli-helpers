@@ -1075,6 +1075,27 @@ def test_archived_opencode_followup_is_not_live(tmp_path):
         assert not live.load_opencode.__globals__["opencode_rows"]()
 
 
+def test_gitlab_snapshot_reads_all_diff_and_discussion_pages():
+    request = PullRequest("gitlab", "gitlab.example", "team/repo", "1", URL)
+    mr = dict(state="opened", web_url=URL, sha=HEAD, diff_refs=snapshot()["refs"])
+    files = [dict(old_path=name, new_path=name, diff="+items[i][j]\n") for name in ("one", "two")]
+    discussions = [dict(id=str(i), notes=[dict(id=i, system=False, body="Text ][")]) for i in (1, 2)]
+    outputs = [json.dumps(mr), "\n".join(json.dumps([d]) for d in discussions),
+               "".join(json.dumps([f]) for f in files)]
+    with patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, s) for s in outputs]):
+        data = request.snapshot()
+    assert data["files"] == files
+    assert [c["id"] for c in data["existing_comments"]] == [1, 2]
+
+
+@pytest.mark.parametrize("output", ["", "[][", '[]{"error":"failed"}'])
+def test_gitlab_rejects_missing_or_invalid_pages(output):
+    request = PullRequest("gitlab", "gitlab.example", "team/repo", "1", URL)
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)):
+        with pytest.raises(json.JSONDecodeError):
+            request.pages("/diffs")
+
+
 def test_github_resolution_reaches_replies_across_pages():
     request = PullRequest("github", "github.com", "team/repo", "1", URL)
     notes = [dict(id=10, node_id="root"), dict(id=14, node_id="reply", in_reply_to_id=10)]
@@ -1703,6 +1724,41 @@ def test_after_review_actions(repo, monkeypatch, selection, outcome, expected):
     assert ("auto=" in menu) == ("approve=" in menu)
     assert ("copy=" in menu) == (expected is None)
     assert ("comments=" in menu) == ("post-direct=" in menu) == (outcome == "findings" and expected is None)
+
+
+@pytest.mark.parametrize("case", ["self", "other", "approved"])
+def test_github_approval_messages(repo, monkeypatch, case):
+    setup_merge_request(repo)
+    root = "https://github.example/team/repo"
+    subprocess.run(["git", "remote", "set-url", "origin", root], check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    pr = dict(number=23, url=root + "/pull/23", headRefName="main", isCrossRepository=False,
+              headRefOid=head, baseRefOid=head, state="OPEN")
+    reason = "Review Can not approve your own pull request" if case == "self" else "Invalid commit"
+    error = dict(message="Unprocessable Entity", errors=[reason], status="422")
+    stub(repo, "gh", f"""
+if [[ "$1 $2" == "pr list" ]]; then
+    echo '{json.dumps([pr])}'
+elif [[ "$1 $2" == "pr view" ]]; then
+    echo '{json.dumps(pr)}'
+elif [[ "$*" == *"event=APPROVE"* ]]; then
+    if [[ "{case}" == approved ]]; then echo 42; exit 0; fi
+    printf '%s' '{json.dumps(error)}'
+    echo 'gh: Unprocessable Entity (HTTP 422)' >&2
+    exit 1
+else
+    exit 1
+fi""")
+    monkeypatch.setenv("OUTCOME", "clean")
+    (repo / "choices").write_text("approve\nquit\n")
+    command = shlex.join([str(ROOT / "code-review"), "full"])
+    result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0, result.stdout
+    assert ("Approved PR #23." in result.stdout) == (case == "approved")
+    assert ("recheck=" in (repo / "menus").read_text().splitlines()[-1]) == (case != "approved")
+    assert ("Approval skipped for PR #23. You can't approve your own pull request." in result.stdout) == (case == "self")
+    for text in ("Unprocessable Entity", reason, "ERROR: Could not approve PR #23"):
+        assert (text in result.stdout) == (case == "other")
 
 
 @pytest.mark.parametrize("case", ["approved", "failed", "stale"])
