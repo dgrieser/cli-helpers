@@ -3,9 +3,12 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import time
 from unittest.mock import patch
+
+import pytest
 
 Live = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'agent-session'))['Live']
 # what the functions of agent-session look their names up in: runpy hands out a copy
@@ -229,7 +232,8 @@ def test_tmux_starts_the_agent_in_a_named_session(tmp_path):
     folder = str(tmp_path / 'project')
     os.mkdir(folder)
     patches = {'exec_on_tty': exec_on_tty, 'require': lambda command: command,
-               'tmux_has_session': lambda name: False, 'muted': lambda message: None}
+               'tmux_has_session': lambda name: False, 'muted': lambda message: None,
+               'desktop_display': lambda: []}
     launch = NAMESPACE['launch']
     with patch.dict(NAMESPACE, patches), patch.object(subprocess, 'run', run):
         # as it is, on this terminal
@@ -257,6 +261,75 @@ def test_tmux_starts_the_agent_in_a_named_session(tmp_path):
             (['tmux', 'new-session', '-d', '-s', 'codex-project', '-c', folder, '--',
               'codex', 'resume', 'id'], 'run'),
             (['tmux', 'switch-client', '-t', '=codex-project'], None)]
+
+
+def test_desktop_display_is_that_of_the_user_manager():
+    def display(output, active=True):
+        with patch.object(subprocess, 'run', lambda command, **_: subprocess.CompletedProcess(
+                command, 0 if active or 'is-active' not in command else 3, output)):
+            return NAMESPACE['desktop_display']()
+
+    assert display('GNOME_SETUP_DISPLAY=:1\nDISPLAY=:0\nHOME=/home/me\nWAYLAND_DISPLAY=wayland-0\n') == [
+        'DISPLAY=:0', 'WAYLAND_DISPLAY=wayland-0']
+    assert display('HOME=/home/me\nXAUTHORITY=/run/auth\nWAYLAND_DISPLAY=\n') == []
+    # kept by the manager after a logout
+    assert display('WAYLAND_DISPLAY=wayland-0\n', active=False) == []
+    with patch.object(subprocess, 'run', side_effect=FileNotFoundError):
+        assert NAMESPACE['desktop_display']() == []
+
+
+@pytest.mark.skipif(not shutil.which('tmux'), reason='needs tmux')
+def test_copying_in_tmux_reaches_the_desktop_and_leaves_no_buffer(tmp_path):
+    def tmux(*arguments, **options):
+        environ = {name: value for name, value in os.environ.items() if name not in ('TMUX', 'TMUX_PANE')}
+        return subprocess.run(['tmux', '-S', str(tmp_path / 'socket'), '-f', '/dev/null', *arguments],
+                              env=dict(environ, SSH_CONNECTION='a 1 b 22', SSH_TTY='/dev/pts/5',
+                                       PATH=f'{tmp_path}:{os.environ["PATH"]}'),
+                              check=True, capture_output=True, text=True, **options).stdout
+
+    desktop = tmp_path / 'desktop'
+    desktop.touch()
+    systemctl = tmp_path / 'systemctl'
+    # another client loads a buffer while the hook asks for the desktop
+    systemctl.write_text(f'#!/bin/sh\n[ -e {tmp_path}/late ] && tmux set-buffer late\n[ -e {desktop} ]\n')
+    systemctl.chmod(0o755)
+    # stands in for the agent: notes its environment, then loads a buffer when told to
+    agent = ['sh', '-c', 'env > "$0"; while read -r line; do printf %s "$line" | tmux load-buffer $line;'
+             ' tmux wait-for -S done; done', str(tmp_path / 'environ')]
+    wrap = NAMESPACE['tmux_clipboard']
+    with patch.dict(NAMESPACE, {'desktop_display': lambda: []}):
+        assert wrap('plain', agent) == (agent, [])
+    with patch.dict(NAMESPACE, {'desktop_display': lambda: ['WAYLAND_DISPLAY=wayland-7']}):
+        command, setup = wrap('agent', agent)
+    try:
+        tmux('new-session', '-d', '-s', 'agent', '--', *command, *setup)
+
+        def copy(session, arguments):
+            tmux('send-keys', '-t', f'={session}:', '--', arguments, 'Enter')
+            tmux('wait-for', 'done', timeout=10)
+            return tmux('list-buffers', '-F', '#{buffer_sample}').splitlines()
+
+        assert copy('agent', '-w -') == []
+        environ = (tmp_path / 'environ').read_text().splitlines()
+        assert 'WAYLAND_DISPLAY=wayland-7' in environ
+        assert not [line for line in environ if line.startswith('SSH_') and 'AUTH' not in line]
+        (tmp_path / 'late').touch()
+        assert copy('agent', '-w -') == ['late']
+        (tmp_path / 'late').unlink()
+        tmux('delete-buffer')
+        # a buffer that is not on its way to the clipboard stays
+        assert copy('agent', '-') == ['-']
+        # so does any once the desktop is gone, and those of other panes and sessions
+        desktop.unlink()
+        assert copy('agent', '-w -') == ['-w -', '-']
+        desktop.touch()
+        tmux('split-window', '-t', '=agent:', '--', *agent[:-1], '/dev/null')
+        assert copy('agent', '-w -') == ['-w -', '-w -', '-']
+        # tmux runs the hook of the session used last: selecting text makes it that one, as does its start
+        tmux('new-session', '-d', '-s', 'other', '--', *agent[:-1], '/dev/null')
+        assert copy('other', '-w -') == ['-w -', '-w -', '-w -', '-']
+    finally:
+        tmux('kill-server')
 
 
 def test_context_of_a_fork_is_read_inside_the_tmux_session(tmp_path):

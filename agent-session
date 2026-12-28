@@ -146,6 +146,8 @@ ARGUMENT_MAX_BYTES = 131072
 # otherwise; one started here works in its folder, as a claude in a terminal does.
 CLAUDE_IN_PLACE = json.dumps({'worktree': {'bgIsolation': 'none'}})
 CLAUDE_START_TIMEOUT_SECONDS = 60
+SSH_VARIABLES = ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY')
+DESKTOP_ACTIVE = ['systemctl', '--user', '--quiet', 'is-active', 'graphical-session.target']
 
 C_AGENTS = {
     'claude': '\033[38;5;141m',
@@ -2817,6 +2819,53 @@ def tmux_has_session(name):
         return False
 
 
+def desktop_display():
+    """The display of the user's running desktop session as NAME=VALUE, empty
+    without one. Read from the systemd user manager, as this process has none
+    over ssh. The manager can keep the display after a logout, so the session
+    has to be active."""
+    try:
+        if subprocess.run(DESKTOP_ACTIVE, stderr=subprocess.DEVNULL, timeout=5).returncode != 0:
+            return []
+        result = subprocess.run(['systemctl', '--user', 'show-environment'], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = [line for line in result.stdout.splitlines()
+             if re.match(r"(WAYLAND_DISPLAY|DISPLAY|XAUTHORITY)=[^$]", line)]
+    return found if any('DISPLAY=' in line for line in found) else []
+
+
+def tmux_clipboard(name, command):
+    """The command of an agent and the tmux commands behind its new session
+    that make copying in it reach the clipboard of the desktop. A session keeps
+    the ssh variables it was started with, also when it is attached to on the
+    desktop later, and with them the agents copy into a tmux buffer only. They
+    still load one to have tmux send the text to the terminal with OSC 52, so
+    a hook drops it after that. tmux runs the hook of the session used last,
+    which is the one the text was just selected in, so other sessions keep
+    their buffers. The option marks the pane of the agent, as other panes of
+    its session have neither the display nor a second copy. Nothing tells a
+    hook who loaded a buffer, and the daemon of claude names no pane when it
+    does. So the known limit is a script that loads one with exactly '-w -' in
+    the background while the agent was used last: its text is on the terminal
+    clipboard by then, only the buffer is gone. Without a desktop, or once its user has logged out, the
+    buffer stays, as it may be the only copy. With one it goes by intent also
+    where the terminal attached over ssh ignores OSC 52, which nothing tells:
+    copying is meant to fill the clipboard and never a tmux buffer."""
+    display = desktop_display()
+    if not display:
+        return command, []
+    unset = [part for variable in SSH_VARIABLES for part in ('-u', variable)]
+    return ['env'] + unset + display + command, [
+        ';', 'set-option', '-p', '-t', f'={name}:', '@agent-session', '1',
+        ';', 'set-hook', '-t', f'={name}:', 'after-load-buffer',
+        # tmux puts the name in before the shell runs: a later buffer is not the one deleted
+        "if-shell -F '#{&&:#{@agent-session},#{==:#{hook_arguments},-w -}}' { run-shell '"
+        f"if {shlex.join(DESKTOP_ACTIVE)};"
+        " then tmux delete-buffer -b #{buffer_name} 2>/dev/null || :; fi' }"]
+
+
 def exec_in_tmux(agent, command, cwd):
     """Replaces this process with tmux, attached to a new session of it that
     has a name and runs the agent in the folder: the agent goes on when the
@@ -2825,7 +2874,8 @@ def exec_in_tmux(agent, command, cwd):
     to it, as attaching there would nest tmux."""
     require('tmux')
     name = tmux_session_name(agent, cwd, tmux_has_session)
-    create = ['-s', name, '-c', cwd, '--'] + command
+    command, setup = tmux_clipboard(name, command)
+    create = ['-s', name, '-c', cwd, '--'] + command + setup
     if os.environ.get('TMUX'):
         muted(shlex.join(['tmux', 'new-session', '-d'] + create))
         try:
@@ -3622,7 +3672,7 @@ TMUX_SUFFIX = '-tmux'
 
 
 def over_ssh():
-    return any(os.environ.get(name) for name in ('SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY'))
+    return any(os.environ.get(name) for name in SSH_VARIABLES)
 
 
 def tmux_by_default():
