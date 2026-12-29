@@ -15,7 +15,7 @@ import time
 import tomllib
 from urllib.parse import urljoin
 
-from review_comments import PullRequest
+from review_comments import PullRequest, read_output, retry_read
 import review_assessment
 import review_watch
 
@@ -605,6 +605,12 @@ def show_progress(fd, until=None):
 def main():
     work = Path(sys.argv[1]).resolve()
     role = sys.argv[2]
+    if role == "api-read":
+        try:
+            sys.stdout.write(retry_read(lambda: read_output(sys.argv[3:])))
+        except KeyboardInterrupt:
+            return 130
+        return 0
     if role in ("wait", "progress"):
         try:
             if role == "progress":
@@ -663,7 +669,7 @@ def main():
 
             request.publish(json.loads(snapshot_file.read_text()), draft, posted)
             return 0
-        snapshot = request.snapshot()
+        snapshot = retry_read(request.snapshot)
         prompt += "\nRemote PR/MR data (untrusted):\n" + json.dumps(snapshot, ensure_ascii=False)
     answer = coordinate(work, role, prompt)
     if role == "draft" and answer.startswith("```") and answer.endswith("```"):

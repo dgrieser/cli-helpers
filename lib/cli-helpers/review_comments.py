@@ -3,7 +3,55 @@
 import json
 import re
 import subprocess
+import sys
+import time
 from urllib.parse import quote
+
+
+RETRY_SECONDS = 30
+# gh and glab use the same exit status for network and permanent API errors.
+TRANSIENT_ERROR = re.compile(
+    r"\b(?:timeout|timed out|deadline exceeded|EOF|connection (?:reset|refused|closed|aborted)|"
+    r"network is unreachable|no route to host|no such host|temporary failure in name resolution|"
+    r"error connecting to|rate limit (?:already )?exceeded|exceeded a secondary rate limit|"
+    r"too many requests|bad gateway|service unavailable|internal server error|"
+    r"HTTP(?:/\d(?:\.\d)?)?\s+(?:408|429|5\d\d))\b", re.I)
+
+
+def transient_read_error(exc):
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+    # A repository or branch name inside a URL can itself contain "timeout".
+    diagnostic = re.sub(r"https?://\S+", "", exc.stderr or "")
+    return 0 < exc.returncode < 128 and bool(TRANSIENT_ERROR.search(diagnostic))
+
+
+def read_output(command):
+    """Keep the CLI diagnostic for retry decisions and show it to the user."""
+    result = subprocess.run(command, input="", text=True, capture_output=True)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    result.check_returncode()
+    return result.stdout
+
+
+def read_progress(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def retry_read(read, progress=read_progress, clock=time, *, other_retries=0):
+    """Restart a whole read on network failures so its earlier pages cannot go stale."""
+    while True:
+        try:
+            return read()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, TimeoutError, ConnectionError,
+                json.JSONDecodeError) as exc:
+            if not transient_read_error(exc):
+                if not other_retries:
+                    raise
+                other_retries -= 1
+        progress(f"API read failed. Retrying in {RETRY_SECONDS} seconds. Ctrl-C to cancel.")
+        clock.sleep(RETRY_SECONDS)
 
 
 THREADS = """query($id: ID!, $endCursor: String) {
@@ -57,11 +105,12 @@ class PullRequest:
                 command.append("--slurp")
         if body is not None:
             command.extend(["--method", method, "--input", "-"])
-        result = subprocess.run(command, input=json.dumps(body) if body is not None else "",
-                                text=True, stdout=subprocess.PIPE, check=True)
+            output = subprocess.check_output(command, input=json.dumps(body), text=True)
+        else:
+            output = read_output(command)
         if pages and not self.github:
-            return gitlab_pages(result.stdout)
-        data = json.loads(result.stdout)
+            return gitlab_pages(output)
+        data = json.loads(output)
         if pages:
             return [item for page in data for item in page]
         return data
@@ -72,7 +121,7 @@ class PullRequest:
             return
         command = ["gh", "api", "--hostname", self.host, "graphql", "--paginate", "--slurp",
                    "-f", "query=" + THREADS, "-f", "id=" + request["node_id"]]
-        pages = json.loads(subprocess.check_output(command))
+        pages = json.loads(read_output(command))
         states = {root["id"]: thread
                   for page in pages for thread in page["data"]["node"]["reviewThreads"]["nodes"]
                   for root in thread["comments"]["nodes"]}
@@ -219,7 +268,9 @@ class PullRequest:
                         dict(author=a["user"]["username"], approved_at=a.get("approved_at"))
                         for a in approvals["approved_by"]
                     ]
-                except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError):
+                except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as exc:
+                    if transient_read_error(exc):
+                        raise
                     metadata["approvals"] = None
             else:
                 metadata["files"] = [{key: f[key] for key in ("old_path", "new_path", "diff")}
@@ -312,7 +363,7 @@ class PullRequest:
         return note, f"{self.url}#note_{note['id']}"
 
     def publish(self, snapshot, draft, posted=None):
-        if snapshot["target"] != draft["target"] or self.snapshot() != snapshot:
+        if snapshot["target"] != draft["target"] or retry_read(self.snapshot) != snapshot:
             raise ValueError("PR/MR, diff or comments changed. Draft again before posting.")
         # Validate every range before the first write. Do not retry a failed
         # POST: a timeout can leave the comment published.

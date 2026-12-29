@@ -21,14 +21,14 @@ LIB = ROOT / "lib" / "cli-helpers"
 if not LIB.is_dir():
     LIB = Path("/usr/local/lib/cli-helpers")
 sys.path.insert(0, str(LIB))
-from review_comments import PullRequest, RequestClosed, validate_prose  # noqa: E402
+from review_comments import PullRequest, RequestClosed, read_output, retry_read, validate_prose  # noqa: E402
 from review_watch import POLL_SECONDS, save  # noqa: E402
 
 STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 # Further comments of the same review arrive within this time of each other.
 QUIET_SECONDS = 60
 IDLE_POLL_SECONDS = 60
-# Reads can fail for a while, e.g. on a suspended laptop or without the VPN.
+# Allow other failures, such as an expired login, time to recover too.
 MAX_FAILURES = 30
 REQUEST_URL = re.compile(r"/(?P<path>.+?)(?:/pull|/-/merge_requests)/(?P<number>\d+)(?:/.*)?")
 
@@ -40,7 +40,10 @@ def log(message):
 # --------------------------------------------------------------------- request
 
 def output(*command):
-    return subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True).stdout.strip()
+    if command[0] == "git":
+        return subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True).stdout.strip()
+    # Keep the original branch and remote even if the checkout changes while waiting.
+    return retry_read(lambda: read_output(command), log).strip()
 
 
 def config(name):
@@ -193,16 +196,17 @@ def settle(state, root, notes, resolved):
 # -------------------------------------------------------------------- commands
 
 def read(function, clock=time):
-    """Retry a read while the network or the login is gone."""
-    for failures in range(1, MAX_FAILURES + 1):
+    """Waiting also tolerates temporary login or response problems."""
+    for failures in range(MAX_FAILURES + 1):
         try:
-            return function()
+            return retry_read(function, log, clock)
         except RequestClosed:
             raise
         except (subprocess.CalledProcessError, ValueError, KeyError) as exc:
-            log(f"Read failed ({failures}/{MAX_FAILURES}), retrying: {exc!r}")
+            if failures == MAX_FAILURES:
+                raise
+            log(f"Read failed ({failures + 1}/{MAX_FAILURES}), retrying: {exc!r}")
             clock.sleep(IDLE_POLL_SECONDS)
-    return function()
 
 
 def wait(request, path, clock=time):
@@ -235,7 +239,7 @@ def wait(request, path, clock=time):
 
 def current(request, state, root, resolve):
     """Read a conversation right before a write. Refuse if anything in it was not printed yet."""
-    head, conversations = request.conversations()
+    head, conversations = retry_read(request.conversations, log)
     if root not in conversations:
         raise ValueError(f"No conversation {root}")
     conversation = conversations[root]
@@ -315,10 +319,10 @@ def main():
     if args.url and args.command == "wait":
         read(lambda: adopt_canonical_url(request))
     elif args.url:
-        adopt_canonical_url(request)
+        retry_read(lambda: adopt_canonical_url(request), log)
     path = state_path(request)
     if args.command == "show":
-        result = request.snapshot(assessment=True)
+        result = retry_read(lambda: request.snapshot(assessment=True), log)
     elif args.command == "wait":
         log(f"Waiting for feedback on {request.url}")
         result = wait(request, path)

@@ -531,6 +531,11 @@ request_head_ref() {
     fi
 }
 
+# Only for read-only commands. A failed write may already have reached the host.
+api_read() {
+    "${helpers}/review-agents" "${work_dir}" api-read "$@"
+}
+
 # A request may come from a fork or target a release branch. Never use
 # the local branch name to infer either end of its diff.
 ensure_request_commits() {
@@ -567,11 +572,11 @@ commit_checkout() {
         sha="$(git rev-parse --disambiguate="${id}")"
         if [[ -z "${sha}" || "${sha}" = *$'\n'* ]]; then
             if [[ "${repository}" = */-/commit/* ]]; then
-                info="$(glab api --hostname "${pr_host}" "projects/${pr_path//\//%2F}/repository/commits/${id}")" ||
+                info="$(api_read glab api --hostname "${pr_host}" "projects/${pr_path//\//%2F}/repository/commits/${id}")" ||
                     fail "Could not resolve commit ${id}"
                 sha="$(jq -r '.id' <<< "${info}")"
             else
-                info="$(gh api --hostname "${pr_host}" "repos/${pr_path}/commits/${id}")" ||
+                info="$(api_read gh api --hostname "${pr_host}" "repos/${pr_path}/commits/${id}")" ||
                     fail "Could not resolve commit ${id}"
                 sha="$(jq -r '.sha' <<< "${info}")"
             fi
@@ -780,6 +785,15 @@ print(branch)' "${ref#tree/}")" || fail "Invalid branch URL"
     isolate_repository "${dir}"
 }
 
+# Optional discovery must not block a local review when the host is offline.
+list_requests() {
+    if [[ "${resume}" = 1 || "${start_watch}" = 1 ]]; then
+        api_read "$@"
+    else
+        "$@" 2>/dev/null
+    fi
+}
+
 # Looks up the open PR/MR whose source is the current branch, pushed to the
 # repository of its upstream remote (else origin), and sets ${pr_provider},
 # ${pr_host}, ${pr_path}, ${pr_number}, ${pr_url}, ${pr_repo} and ${pr_ref};
@@ -821,8 +835,8 @@ find_pull_request() {
         { command -v gh >/dev/null 2>&1 && gh auth token --hostname "${host}" >/dev/null 2>&1; }; then
         command -v gh >/dev/null 2>&1 || return 0
         pr_repo="${host}/${path}"
-        json="$(gh pr list --repo "${pr_repo}" --head "${branch}" --state open \
-            --json number,url,headRefName,isCrossRepository 2>/dev/null)" || return 0
+        json="$(list_requests gh pr list --repo "${pr_repo}" --head "${branch}" --state open \
+            --json number,url,headRefName,isCrossRepository)" || return 0
         # Only a request from this repository itself, not from a fork with a
         # branch of the same name; more than one is ambiguous.
         json="$(jq -c --arg branch "${branch}" \
@@ -837,7 +851,7 @@ find_pull_request() {
         command -v glab >/dev/null 2>&1 || return 0
         pr_repo="https://${host}/${path}"
         [[ "${url}" == http://* ]] && pr_repo="http://${host}/${path}"
-        json="$(glab mr list --repo "${pr_repo}" --source-branch "${branch}" --output json 2>/dev/null)" || return 0
+        json="$(list_requests glab mr list --repo "${pr_repo}" --source-branch "${branch}" --output json)" || return 0
         json="$(jq -c --arg branch "${branch}" \
             '[.[] | select(.state == "opened" and .source_branch == $branch and
                            .source_project_id == .target_project_id)]
@@ -858,9 +872,9 @@ find_pull_request() {
 pull_request_refs() {
     local info
     if [ "${pr_provider}" = github ]; then
-        info="$(gh pr view "${pr_url}" --json headRefOid,baseRefOid,state,baseRefName,headRefName)" || return 1
+        info="$(api_read gh pr view "${pr_url}" --json headRefOid,baseRefOid,state,baseRefName,headRefName)" || return 1
     else
-        info="$(glab mr view "${pr_number}" --repo "${pr_repo}" --output json)" || return 1
+        info="$(api_read glab mr view "${pr_number}" --repo "${pr_repo}" --output json)" || return 1
     fi
     jq -er '
         def oid: type == "string" and test("^[0-9a-f]{40}([0-9a-f]{24})?$");

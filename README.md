@@ -1009,6 +1009,8 @@ The primary reviewer checks additional findings against the code and adds confir
 
 Requires Python 3.11 or newer, `jq` and authenticated CLIs for the enabled reviewers. [Review settings](lib/cli-helpers/review-models.json) select the models and profiles for standard and deep reviews. Set `opencode.enabled` to `true` to include a third reviewer.
 
+When a required GitHub or GitLab API read hits a network timeout, rate limit or temporary server error, `code-review` retries every 30 seconds until it succeeds or you press Ctrl-C. It fetches the whole request again if a snapshot was interrupted. It never repeats a write automatically. Optional request discovery for a local review can still fail without blocking the review.
+
 | Reviewer | Standard | `--deep` |
 |---|---|---|
 | Primary reviewer | `review` (GPT-6.1 Sol, medium) | `review-deep` (GPT-6.3 Astra, high) |
@@ -1079,7 +1081,7 @@ Outside Auto, after a successful approval the menu offers only **Prompt** and **
   - If the request has changed, manual approval stops and offers to check the latest diff. Press **Enter** to refresh the isolated request checkout or fast-forward the clean branch. Type **n** to return to the menu. The same reviewers check the current diff and the regular **After review** picker opens with **Nothing** selected. Approval requires a fresh selection.
 - **Check again** detects the current review target using the rules above and keeps both the Codex and Claude sessions and model settings. Reviewers revisit earlier findings and look for new issues in parallel. The primary reviewer verifies additional findings and updates the report. A change in the working tree can switch the target from a branch review to uncommitted changes.
 - **Watch, pull and check again** is preselected after posting comments. Press **Enter** to start watching or **Tab** for **Check again**. If drafting ends without posting, **Check again** is preselected.
-  - Watch uses `git pull --ff-only` to update the clean checkout before each review. A failed pull or changed checkout stops the watch. Failed polling reads are retried twice at 30-second intervals. Writes are never automatically retried.
+  - Watch uses `git pull --ff-only` to update the clean checkout before each review. A failed pull or changed checkout stops the watch. For other polling errors, such as malformed JSON, Watch retries twice at 30-second intervals.
   - Incremental reviews run in separate read-only reviewer sessions. The full recheck uses the original sessions and returns to the menu.
 - **Repeat** opens a menu with the review detected from the current repository state, the initial review target, and the remaining modes. Reviewers start fresh with the selected target and settings, then the primary reviewer verifies additional findings again.
 - **Prompt** sends a follow-up to the primary reviewer and requests a second opinion in parallel. The primary reviewer stays on the active thread and waits for the second opinion, checks it and answers.
@@ -1142,7 +1144,9 @@ Waits for review feedback on an open GitHub PR or GitLab MR, answers it and reso
 | `skip ID...` | Mark feedback of the last `wait` as handled without an answer. |
 | `--url URL` | PR or MR link. The default is the open request of the current branch in the repository of its remote, so pass the link for a request from a fork or one that may be merged or closed by now. |
 
-`wait` checks once a minute while idle and every 15 seconds once feedback comes in. It reports new and edited comments, reviews with a text, replies in resolved threads and threads that were opened again. The first call includes open threads and general comments that already exist, but not threads that are already resolved. Each conversation comes back until it is answered or skipped, so an interrupted session loses nothing. Failed reads are retried for about 30 minutes.
+`wait` checks once a minute while idle and every 15 seconds once feedback comes in. It reports new and edited comments, reviews with a text, replies in resolved threads and threads that were opened again. The first call includes open threads and general comments that already exist, but not threads that are already resolved. Each conversation comes back until it is answered or skipped, so an interrupted session loses nothing.
+
+All commands retry API reads after network timeouts, rate limits and temporary server errors every 30 seconds until the read succeeds or you press Ctrl-C. During polling, `wait` also retries other read failures for about 30 minutes. Writes are never retried automatically.
 
 `reply` and `resolve` refuse to act on a conversation with activity that `wait` has not printed yet. `reply --resolve` checks again after posting and leaves the thread open if something changed in the meantime. Resolving also requires the local `HEAD` to be the head of the request, so the fix has to be pushed first. GitHub has no replies to reviews and general comments, so the answer becomes a new comment with a link to the original.
 

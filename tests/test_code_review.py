@@ -242,8 +242,9 @@ def fast_watch(repo, monkeypatch):
     shutil.copy(ROOT / "code-review", root)
     (root / "prompt-select").symlink_to(ROOT / "prompt-select")
     (root / "prompt").symlink_to(ROOT / "prompt")
-    for name in ("review-agents", "review_comments.py", "review_assessment.py", "review-models.json"):
+    for name in ("review-agents", "review_assessment.py", "review-models.json"):
         shutil.copy(LIB / name, lib)
+    (lib / "review_comments.py").write_text((LIB / "review_comments.py").read_text() + "\nRETRY_SECONDS = 0\n")
     (lib / "review_watch.py").write_text((LIB / "review_watch.py").read_text()
                                          + "\nCOMPLETE_DELAY = PARTIAL_DELAY = 0\n")
     monkeypatch.setitem(globals(), "ROOT", root)
@@ -811,6 +812,23 @@ def test_native_thread_actions(provider):
                                         method="PUT", body={"resolved": True})
 
 
+def test_publish_retries_only_transient_reads():
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    data = snapshot()
+    draft = dict(target=data["target"], comments=[suggestion()])
+    timeout = subprocess.CalledProcessError(1, ["glab", "api"], stderr="i/o timeout")
+    denied = subprocess.CalledProcessError(1, ["glab", "api"], stderr="GET https://example/timeout: HTTP 403 Forbidden")
+    with patch.object(request, "snapshot", side_effect=[denied, timeout, data]), \
+            patch.object(request, "post_inline", side_effect=timeout) as post, patch("time.sleep") as sleep:
+        with pytest.raises(subprocess.CalledProcessError):
+            request.publish(data, draft)
+        sleep.assert_not_called()
+        with pytest.raises(RuntimeError, match="Check comment 1"):
+            request.publish(data, draft)
+        sleep.assert_called_once_with(30)
+        post.assert_called_once()
+
+
 @pytest.mark.parametrize("case", ["publish", "duplicates", "stale", "partial", "invalid", "uncertain"])
 def test_watch_actions_are_bound_to_live_threads_and_revision(tmp_path, case):
     request = PullRequest("gitlab", "example", "team/repo", "1", URL)
@@ -1101,7 +1119,7 @@ def test_github_resolution_reaches_replies_across_pages():
     notes = [dict(id=10, node_id="root"), dict(id=14, node_id="reply", in_reply_to_id=10)]
     pages = [{"data": {"node": {"reviewThreads": {"nodes": nodes}}}} for nodes in
              ([], [{"isResolved": True, "comments": {"nodes": [{"id": "root"}]}}])]
-    with patch.object(subprocess, "check_output", return_value=json.dumps(pages)) as cli:
+    with patch("review_comments.read_output", return_value=json.dumps(pages)) as cli:
         request.github_threads({"node_id": "test"}, notes)
         assert "--paginate" in cli.call_args.args[0]
     assert all(note["resolved"] and note["thread"] == 10 for note in notes)
@@ -1142,7 +1160,7 @@ def test_watch_quiet_time_after_partial_update(provider, event):
     state = watch.initial_state(request, HEAD, posted)
     with patch.object(request, "open_request", return_value=({"node_id": "test"}, head)), \
             patch.object(request, "pages", return_value=notes), \
-            patch.object(subprocess, "check_output", return_value=json.dumps(pages)):
+            patch("review_comments.read_output", return_value=json.dumps(pages)):
         batch = watch.wait_for_activity(request, state, print, clock)
     assert clock.now == 300 and not batch["complete"]
     assert batch["head"] == head and batch["before"] == HEAD
@@ -1235,16 +1253,19 @@ def test_watch_withdrawn_reply_restarts_timer(old, remaining):
     assert watch.DISCUSSION in watch.update_prompt(batch, {})
 
 
-def test_watch_retries_read_failures_without_losing_baseline(capsys):
+@pytest.mark.parametrize("diagnostic", ["dial tcp 192.0.2.1:443: i/o timeout", "gh: error connecting to api.github.com",
+                                        "HTTP 502", "HTTP 429", "gh: API rate limit already exceeded (HTTP 403)",
+                                        "gh: You have exceeded a secondary rate limit. Please wait. (HTTP 403)"])
+def test_watch_retries_read_failures_without_losing_baseline(capsys, diagnostic):
     request = PullRequest("gitlab", "example", "team/repo", "1", URL)
-    error = subprocess.CalledProcessError(1, ["glab", "api"])
+    error = subprocess.CalledProcessError(1, ["glab", "api"], stderr=diagnostic)
     initial = {"10": dict(notes=[10], resolved=False)}
     reply = {"10": dict(notes=[10, 11], resolved=False)}
     clock = Clock()
     state = watch.initial_state(request, HEAD, None)
-    with patch.object(request, "poll", side_effect=[(HEAD, initial), error, error] + [(HEAD, reply)] * 5):
+    with patch.object(request, "poll", side_effect=[(HEAD, initial)] + [error] * 4 + [(HEAD, reply)] * 5):
         assert watch.wait_for_activity(request, state, print, clock)["complete"]
-    assert clock.now == 135 and capsys.readouterr().out.count("Retrying") == 2
+    assert clock.now == 195 and capsys.readouterr().out.count("Retrying") == 4
 
 
 def test_watch_stops_on_persistent_errors_or_missing_threads():
@@ -1259,6 +1280,32 @@ def test_watch_stops_on_persistent_errors_or_missing_threads():
             state = watch.initial_state(request, HEAD, [dict(url=URL, id=10, head_sha=HEAD)])
             watch.wait_for_activity(request, state, print)
         sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_watch_rechecks_request_after_timeout_between_writes(tmp_path, changed):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    data = dict(snapshot(), existing_comments=[])
+    state = watch.initial_state(request, HEAD, None)
+    state["threads"] = {}
+    batch = dict(head=HEAD, threads={}, answered=[], changes={})
+    decisions = [(dict(action="new_comment", root=None), dict(body=body)) for body in ("First", "Second")]
+    first = dict(id=1, thread=1, body="First")
+    second = dict(id=2, thread=2, body="Second")
+    latest = dict(data, existing_comments=[first])
+    if changed:
+        latest["target"] = dict(data["target"], head_sha="b"*40)
+    error = subprocess.CalledProcessError(1, ["glab", "api"], stderr="i/o timeout")
+    reads = [data, error, latest, dict(data, existing_comments=[first, second])]
+    path = tmp_path / "watch-state.json"
+    with patch.object(watch, "check_checkout"), patch.object(request, "snapshot", side_effect=reads), \
+            patch.object(request, "post_inline", side_effect=[(first, URL), (second, URL)]) as post, \
+            patch("time.sleep") as sleep:
+        result = watch.apply_plan(path, request, data, state, batch, decisions, print)
+    sleep.assert_called_once_with(30)
+    assert (result is None) == changed
+    assert [call.args[0]["body"] for call in post.call_args_list] == (["First"] if changed else ["First", "Second"])
+    assert ("pending" in json.loads(path.read_text())) == changed
 
 
 def test_github_duplicate_check_ignores_diff_offsets():
@@ -2234,6 +2281,40 @@ def run_auto(repo, *options, status=0):
     assert result.returncode == status, result.stdout
     assert not (repo / "menus").exists() and not (repo / "start-menus").exists()
     return result.stdout
+
+
+def test_auto_retries_gitlab_reads_without_reposting(resume_request, fast_watch, monkeypatch):
+    repo, _, _ = resume_request
+    finding = dict(suggestion(), action="new_comment", root=None, evidence="Empty list")
+    monkeypatch.setenv("UPDATE_ACTIONS", json.dumps([finding]))
+    monkeypatch.setenv("COMMIT_ONLY", "1")
+    stub(repo, "prompt-yes-no", "exit 1")
+    (repo / "bin/glab").rename(repo / "bin/glab-ok")
+    stub(repo, "glab", r'''
+        echo "$*" >> "$LOG/requests"
+        case "$*" in
+            "mr view "*) step=view ;;
+            */approvals) step=approvals ;;
+            *" user") step=user ;;
+            */diffs\?*) if test -f "$LOG/posted"; then step=diffs; fi ;;
+        esac
+        if [[ -n "$step" && ! -f "$LOG/failed-$step" ]]; then
+            touch "$LOG/failed-$step"
+            echo 'Get "https://gitlab.example/api/v4/...": dial tcp 192.0.2.1:443: i/o timeout' >&2
+            echo 'partial response'
+            exit 1
+        fi
+        exec glab-ok "$@"
+    ''')
+    output = run_auto(repo, "--rounds", "1")
+    assert output.count("Retrying") == 4 and "Review failed" not in output
+    assert output.rindex("Retrying") > output.index("Posted ")
+    requests = (repo / "requests").read_text().splitlines()
+    assert sum("--method POST" in cmd for cmd in requests) == 1
+    # A diff timeout invalidates the previously fetched head and discussions.
+    assert requests[-3].endswith("merge_requests/1")
+    assert "/discussions?" in requests[-2] and "/diffs?" in requests[-1]
+    assert (repo / "calls").read_text().splitlines().count("auto-act") == 1
 
 
 @pytest.mark.parametrize("args", [("--rounds", "0"), ("--rounds=-1",), ("--rounds", "x"),

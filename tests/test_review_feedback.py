@@ -153,6 +153,16 @@ def test_find_request_of_github_branch(checkout):
         feedback.find_url()
 
 
+def test_find_request_keeps_original_branch_across_timeout(checkout):
+    _, git = checkout
+    git("remote", "add", "origin", "git@github.com:team/repo.git")
+    error = subprocess.CalledProcessError(1, ["gh", "pr", "list"], stderr="i/o timeout")
+    with patch.object(feedback, "read_output", side_effect=[error, json.dumps([github_request(7)])]) as read, \
+            patch("time.sleep", side_effect=lambda _: git("switch", "-c", "other")):
+        assert feedback.find_url() == GITHUB
+    assert read.call_args_list[0] == read.call_args_list[1]
+
+
 def test_find_request_uses_upstream_branch_but_not_the_base(checkout):
     path, git = checkout
     git("remote", "add", "origin", "https://gitlab.example/group/team/repo.git")
@@ -199,7 +209,7 @@ def test_github_conversations():
     with patch.object(request, "open_request", return_value=(dict(node_id="pr"), HEAD)), \
             patch.object(request, "pages", side_effect=lambda s: comments if s == "/comments" else reviews), \
             patch.object(request, "api", return_value=[dict(id=10, body="Allgemein", user=user)]), \
-            patch.object(subprocess, "check_output", return_value=json.dumps(pages)):
+            patch("review_comments.read_output", return_value=json.dumps(pages)):
         head, result = request.conversations()
     assert head == HEAD and list(result) == ["10", "12", "review-10", "comment-10"]
     thread = result["10"]
@@ -326,6 +336,14 @@ def test_wait_survives_failed_reads(request_, path):
         wait(request_, path, error)
 
 
+def test_network_outage_does_not_exhaust_wait_retries(request_, path):
+    error = subprocess.CalledProcessError(1, ["gh", "api"], stderr="connection reset by peer")
+    failures = [error] * (feedback.MAX_FAILURES + 1)
+    result, elapsed = wait(request_, path, *failures, found(conversation("1", "Eins")))
+    assert ids(result) == ["1"]
+    assert elapsed == 30 * len(failures) + feedback.QUIET_SECONDS
+
+
 # --------------------------------------------------------------------- answers
 
 def test_reply_and_resolve(request_, path):
@@ -365,10 +383,14 @@ def test_activity_during_the_reply_keeps_the_thread_open(request_, path, case):
     wait(request_, path, data)
     later = conversation("1", "Eins", "Behoben.", *(["Noch etwas"] if case == "comment" else []))
     second = ("b" * 40 if case == "push" else HEAD, {"1": later})
-    with patch.object(request_, "conversations", side_effect=[data, second]), \
-            patch.object(request_, "reply", return_value=11), patch.object(request_, "resolve") as resolve:
+    error = subprocess.CalledProcessError(1, ["gh", "api"], stderr="i/o timeout")
+    with patch.object(request_, "conversations", side_effect=[data, error, second]), \
+            patch.object(request_, "reply", return_value=11) as reply, patch.object(request_, "resolve") as resolve, \
+            patch("time.sleep") as sleep:
         with pytest.raises(RuntimeError, match="Reply posted"):
             feedback.act(request_, path, "1", "Behoben.", resolve=True)
+    sleep.assert_called_once_with(30)
+    reply.assert_called_once()
     resolve.assert_not_called()
     result, _ = wait(request_, path, second, RequestClosed("PR closed"))
     if case == "push":

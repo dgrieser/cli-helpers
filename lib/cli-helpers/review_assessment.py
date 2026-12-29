@@ -4,6 +4,7 @@ from collections import Counter
 import json
 import subprocess
 
+from review_comments import retry_read
 from review_watch import initial_state, record, save
 
 
@@ -38,7 +39,7 @@ def git(*args):
 
 
 def collect(request, base):
-    snapshot = request.snapshot(assessment=True)
+    snapshot = retry_read(lambda: request.snapshot(assessment=True))
     head = snapshot["target"]["head_sha"]
     if head != git("rev-parse", "HEAD") or base != snapshot["refs"]["base_sha"]:
         raise ValueError("Request revision changed. Restart --resume to assess the latest diff.")
@@ -138,7 +139,7 @@ def prepare(work, request, action):
     data = json.loads((work / "assessment.json").read_text())
     snapshot = data["snapshot"]
     if action != "watch":
-        if request.snapshot(assessment=True) != snapshot:
+        if retry_read(lambda: request.snapshot(assessment=True)) != snapshot:
             return False
         # Both independent reviewers get the same provisional conclusions and
         # original evidence. Neither can publish the assessment as a review.

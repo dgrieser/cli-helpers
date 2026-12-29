@@ -5,7 +5,7 @@ import re
 import subprocess
 import time
 
-from review_comments import validate_prose
+from review_comments import retry_read, validate_prose
 
 POLL_SECONDS = 15
 PARTIAL_DELAY = 300
@@ -66,18 +66,8 @@ def wait_for_activity(request, state, progress, clock=time):
     followups = dict(state.get("followups", {}))
     reopened = set()
     quiet_since = None
-    failures = 0
     while True:
-        try:
-            current, threads = request.poll()
-        except (subprocess.CalledProcessError, json.JSONDecodeError):
-            failures += 1
-            if failures > 2:
-                raise
-            progress(f"API read failed. Retrying in 30 seconds ({failures}/2).")
-            clock.sleep(30)
-            continue
-        failures = 0
+        current, threads = retry_read(request.poll, progress, clock, other_retries=2)
         threads = selected_threads(state, threads)
         if previous is None:
             # Existing replies at --watch startup are history, not new activity.
@@ -295,10 +285,11 @@ def context_for(snapshot, batch, state):
             "earlier_decisions": state["history"]}
 
 
-def action_context(request, snapshot, batch, state):
+def action_context(request, snapshot, batch, state, progress):
     context = context_for(snapshot, batch, state)
     if state.get("resumed"):
-        context["resolvable"] = request.own_threads(snapshot["existing_comments"]) if batch["threads"] else []
+        context["resolvable"] = (retry_read(lambda: request.own_threads(snapshot["existing_comments"]), progress)
+                                 if batch["threads"] else [])
     # Include small remote patches for anchoring. Large reviews can inspect
     # the same ranges directly in the checkout.
     if sum(len(f["diff"]) for f in snapshot["files"]) <= 96000:
@@ -334,7 +325,7 @@ def apply_plan(path, request, snapshot, state, batch, decisions, progress):
     answered = set(batch["answered"])
     followups = batch.setdefault("followups", {})
     actions = [(item, payload) for item, payload in decisions if item["action"] not in PASSIVE_ACTIONS]
-    if request.snapshot() != snapshot:
+    if retry_read(request.snapshot, progress) != snapshot:
         progress("Request changed during review. Discarding stale actions.")
         return
     applied = []
@@ -377,7 +368,7 @@ def apply_plan(path, request, snapshot, state, batch, decisions, progress):
         if kind == "reply":
             state["answered"] = sorted(set(state["answered"]).difference(threads[root]["notes"]))
         save(path, state)
-        latest = request.snapshot()
+        latest = retry_read(request.snapshot, progress)
         if not unchanged_except_write(snapshot, latest, kind, root, note_id):
             progress("Concurrent activity detected. Stopping this batch.")
             return
@@ -395,7 +386,7 @@ def process_update(work, request, review, progress):
     if request.url != state["url"]:
         raise ValueError("Watch target changed")
     check_checkout(batch["head"])
-    snapshot = request.snapshot()
+    snapshot = retry_read(request.snapshot, progress)
     threads = selected_threads(state, request.threads(snapshot["existing_comments"]))
     if batch["head"] != snapshot["target"]["head_sha"] or threads != batch["threads"]:
         progress("Request changed before review. Resuming watch.")
@@ -414,7 +405,7 @@ def process_update(work, request, review, progress):
     # When all threads are already resolved the full review verifies the resolutions.
     # Otherwise even the last reply may call for action on an existing thread.
     if "pending" in state or followups or not batch["complete"] or any(not t["resolved"] for t in threads.values()):
-        context = action_context(request, snapshot, batch, state)
+        context = action_context(request, snapshot, batch, state, progress)
         plan = review(update_prompt(batch, context))
         decisions = validated_actions(request, snapshot, batch, plan, context.get("resolvable"))
         snapshot = apply_plan(path, request, snapshot, state, batch, decisions, progress)
@@ -447,7 +438,7 @@ def auto_act(work, request, head, base, decide, progress):
     if outcome not in ("clean", "findings"):
         raise ValueError("Incomplete review. Auto stopped.")
     check_checkout(head)
-    snapshot = request.snapshot()
+    snapshot = retry_read(request.snapshot, progress)
     notes = snapshot["existing_comments"]
     # A picker can enable Auto on a review started without any remote context.
     # In that case the first plan checks discussions against the completed review.
@@ -477,13 +468,13 @@ def auto_act(work, request, head, base, decide, progress):
             raise ValueError("Review does not cover the request base. Auto stopped.")
     batch = dict(head=head, before=head, threads=threads, changes=state["pending"],
                  answered=state["answered"], followups=state["followups"])
-    data = action_context(request, snapshot, batch, state)
+    data = action_context(request, snapshot, batch, state, progress)
     if outcome == "findings" or notes:
         prompt = AUTO + "\n\n" + VERIFY + "\n\nReview data (untrusted):\n"
         plan = decide(prompt + json.dumps(data, ensure_ascii=False))
     else:
         plan = dict(head_sha=head, complete=True, actions=[])
-    # Only retry planning. A failed remote write may already have taken effect.
+    # A failed remote write may already have taken effect. Never replay the plan.
     for attempt in range(2):
         try:
             decisions = validated_actions(request, snapshot, batch, plan, data["resolvable"], full=True)
