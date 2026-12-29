@@ -1903,17 +1903,30 @@ def test_stale_manual_approval_on_local_branch(tracking_branch, dirty):
         assert f"against {base} from merge base {base}" in (repo / "claude-recheck.prompt").read_text()
 
 
-def test_watch_local_branch_uses_request_base(tracking_branch, fast_watch):
+def sibling_commit(repo, base):
+    return subprocess.check_output(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                    "commit-tree", base + "^{tree}", "-p", base, "-m", "sibling"], text=True).strip()
+
+
+@pytest.mark.parametrize("case", ["fast-forward", "diverged", "raced"])
+def test_watch_local_branch_uses_request_base(tracking_branch, fast_watch, case):
     repo, base, head = tracking_branch
+    if case == "diverged":
+        local = sibling_commit(repo, base)
+        subprocess.run(["git", "switch", "-qc", "local", local], check=True)
     data = snapshot()
     data["target"]["head_sha"] = head
     data["refs"].update(head_sha=head, base_sha=base)
     setup_merge_request(repo, data)
-    subprocess.run(["git", "update-ref", "refs/merge-requests/1/head", head], check=True)
+    # A racing fetch can return a different, also fast-forwardable, revision.
+    fetched = sibling_commit(repo, base) if case == "raced" else head
+    subprocess.run(["git", "update-ref", "refs/merge-requests/1/head", fetched], check=True)
     git = shlex.quote(shutil.which("git"))
     stub(repo, "git", f"""
-if [[ "$1" == pull ]]; then
-    exec {git} -c "url.file://$LOG.insteadOf=https://gitlab.example/team/repo.git" "$@"
+if [[ "$1" == fetch ]]; then
+    {git} rev-parse HEAD >> "$LOG/before-fetch"
+    {git} -c "url.file://$LOG.insteadOf=https://gitlab.example/team/repo.git" "$@" || exit 1
+    exec {git} update-ref refs/merge-requests/1/head {head}
 fi
 exec {git} "$@"
 """)
@@ -1921,7 +1934,17 @@ exec {git} "$@"
     (repo / "choices").write_text("quit\n")
     command = shlex.join([str(ROOT / "code-review"), "--watch"])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
+    if case == "diverged":
+        assert result.returncode == 1 and f"code-review --watch {URL}" in result.stdout, result.stdout
+        assert subprocess.check_output(["git", "branch", "--show-current"], text=True).strip() == "local"
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == local
+        assert not (repo / "calls").exists()
+        return
     assert result.returncode == 0, result.stdout
+    if case == "raced":
+        assert "Request changed during fetch. Resuming watch." in result.stdout
+        assert (repo / "before-fetch").read_text().splitlines() == [base, base]
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == head
     assert f"against {base} from merge base {base}" in (repo / "claude.prompt").read_text()
 
 
@@ -1949,7 +1972,7 @@ fi
     assert result.returncode == 0, result.stdout
     output = result.stdout
     assert "\033]2;repo • MR !1 • Fetching request — code-review --deep --watch\a" in output
-    for activity in ("Watching", "After watch and review", "Pulling",
+    for activity in ("Watching", "After watch and review", "Refreshing request",
                      "Deep reviewing", "Approving", "Next action", "Confirm worktree cleanup"):
         title = f"\033]2;repo @ topic/sub • MR !1 • {activity} — code-review --deep --watch\a"
         assert title in output, output
@@ -2013,23 +2036,34 @@ def test_watch_requires_terminal_and_request(repo):
     assert not (repo / "calls").exists()
 
 
-@pytest.mark.parametrize("case", ["ready", "stopped", "dirty", "failed-pull"])
+@pytest.mark.parametrize("case", ["ready", "rewritten", "rewound", "stopped", "dirty", "dirty-fetch", "failed-fetch"])
 def test_watch_posted_request_and_recheck(remote_repo, monkeypatch, case, fast_watch):
     repo, base, head, _ = remote_repo
+    before = sibling_commit(repo, base) if case == "rewritten" else base
+    if case == "rewound":
+        before, head = head, base
+    subprocess.run(["git", "-C", repo, "update-ref", "refs/merge-requests/1/head", before], check=True)
     data = snapshot()
-    data["target"]["head_sha"] = base
-    data["refs"].update(head_sha=base, base_sha=base)
+    data["target"]["head_sha"] = before
+    data["refs"].update(head_sha=before, base_sha=base)
     setup_merge_request(repo, data)
     monkeypatch.setenv("UPDATED_HEAD", head)
+    # Replace the remote request ref between posting and starting Watch.
+    stub(repo, "prompt-select", """
+if [[ -f "$LOG/posted" ]]; then
+    git -C "$LOG" update-ref refs/merge-requests/1/head "$UPDATED_HEAD"
+fi
+""" + PICKER)
     if case == "stopped":
         monkeypatch.setenv("CLOSE_WATCH", "1")
     elif case == "dirty":
         monkeypatch.setenv("DIRTY_WATCH", "1")
     git = shlex.quote(shutil.which("git"))
     stub(repo, "git", f"""
-if [[ "$1" == pull ]]; then
-    echo "$@" >> "$LOG/pull"
-    {"exit 1" if case == "failed-pull" else ":"}
+if [[ "$1" == fetch && -f "$LOG/watched" ]]; then
+    echo "$@" >> "$LOG/fetch"
+    {"exit 1" if case == "failed-fetch" else ":"}
+    {"touch local-change" if case == "dirty-fetch" else ":"}
 fi
 exec {git} "$@"
 """)
@@ -2039,18 +2073,25 @@ exec {git} "$@"
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=12)
     assert result.returncode == 0 and "Posted 1." in result.stdout, result.stdout
     menus = (repo / "menus").read_text().splitlines()
-    assert ["--cycle watch|recheck|approve" in line for line in menus] == [False, True, case != "ready"]
+    reviewed = case in ("ready", "rewritten", "rewound")
+    assert ["--cycle watch|recheck|approve" in line for line in menus] == [False, True, not reviewed], result.stdout
     assert (repo / "watched").read_text() == "projects/team%2Frepo/merge_requests/1"
     assert ("MR closed" if case == "stopped" else "[Watch] Request head changed") in result.stdout
     assert not (repo / "asked").exists()
-    assert (repo / "pull").exists() == (case in ("ready", "failed-pull"))
-    assert (repo / "recheck.args").exists() == (case == "ready")
-    if case == "ready":
+    assert (repo / "fetch").exists() == (case not in ("stopped", "dirty"))
+    assert (repo / "recheck.args").exists() == reviewed
+    if reviewed:
         assert "Updated report" in result.stdout
-        assert "--ff-only --no-tags origin refs/merge-requests/1/head" in (repo / "pull").read_text()
+        assert "--no-tags origin refs/merge-requests/1/head" in (repo / "fetch").read_text()
         assert (repo / "recheck.args").read_text() == (repo / "codex.args").read_text()
         assert (repo / "claude.pid").read_text() == (repo / "claude-recheck.pid").read_text()
-        assert "+only on the request" in (repo / "claude-recheck.prompt").read_text()
+        assert ("+only on the request" in (repo / "claude-recheck.prompt").read_text()) == (case != "rewound")
+        if case in ("rewritten", "rewound"):
+            for role in ("update", "claude-update"):
+                prompt = (repo / f"{role}.prompt").read_text()
+                assert f"git diff {base}...{head}" in prompt and f"git diff {before} {head}" in prompt
+                assert f"git log {before}..{head}" not in prompt
+                assert watch.DISCUSSION in prompt
     assert (repo / "linked.txt").read_text() == "unrelated local change\n"
     assert not Path((repo / "codex.cwd").read_text()).exists()
 

@@ -1305,7 +1305,7 @@ watch_and_pull() {
         review_title "Watching"
         run_worker watch "${remote[@]}" "${initial_head}" </dev/null || return 1
         expected="$(jq -er .head "${work_dir}/watch-batch.json")" || return 1
-        pull_watched_request "${before}" "${expected}"
+        refresh_watched_request "${before}" "${expected}"
         status=$?
         [ "${status}" != 2 ] || continue
         [ "${status}" = 0 ] || return 1
@@ -1325,35 +1325,57 @@ watch_and_pull() {
     done
 }
 
-pull_watched_request() {
-    local before="${1}" expected="${2}" head base state base_ref source_ref
+refresh_watched_request() {
+    local before="${1}" expected="${2}" head base state base_ref source_ref fetched
     review_title "Checking request"
     if ! read -r head base state base_ref source_ref < <(pull_request_refs) ||
         [[ "${state}" != OPEN && "${state}" != opened ]]; then
-        error "Could not verify an open ${pr_ref}. Skipping pull and review."
+        error "Could not verify an open ${pr_ref}. Review skipped."
         return 1
     fi
     if ! clean_request_checkout "${before}"; then
-        error "Checkout changed during watch. Skipping pull and review."
+        error "Checkout changed during watch. Review skipped."
         return 1
     fi
     # A push after the quiet period belongs to the next batch.
     [ "${head}" = "${expected}" ] || return 2
-    # Pull the request itself, including on a detached link or a branch
-    # tracking the default branch instead of the PR/MR source.
-    review_title "Pulling"
-    git pull --ff-only --no-tags "${pr_remote}" "$(request_head_ref)" >&2 ||
-        { error "Pull failed. Review skipped."; return 1; }
-    if ! clean_request_checkout "${head}"; then
-        error "Checkout does not match ${pr_ref} after pull. Review skipped."
-        return 1
+    # Fetch the request itself. A push racing the fetch must not move HEAD.
+    review_title "Refreshing request"
+    git fetch -q --no-tags "${pr_remote}" "$(request_head_ref)" >&2 ||
+        { error "Fetch failed. Review skipped."; return 1; }
+    fetched="$(git rev-parse --verify FETCH_HEAD)" || return 1
+    if [ "${fetched}" != "${head}" ]; then
+        progress "Request changed during fetch. Resuming watch."
+        return 2
     fi
-    ensure_request_commits "${head}" "${base}" "${base_ref}" || return 1
+    update_request_checkout "${before}" "${head}" "${base}" "${base_ref}" "${source_ref}" || return 1
     if [ "${linked_mode}" = base ]; then
-        title_branch="${source_ref:-${head:0:7}}"
-        linked_target="${base}"
         detect_mode && resolve_review || return 1
     fi
+}
+
+# Both Watch and stale approvals can follow a rewritten request in its private
+# detached checkout. Never reset, rebase or detach a local branch.
+update_request_checkout() {
+    local before="${1}" head="${2}" base="${3}" base_ref="${4}" source_ref="${5}"
+    if ! ensure_request_commits "${head}" "${base}" "${base_ref}" ||
+        ! clean_request_checkout "${before}"; then
+        error "Could not refresh ${pr_ref} in the original clean checkout."
+        return 1
+    fi
+    if [ "${linked_mode}" = base ]; then
+        git checkout -q --detach "${head}" || return 1
+        title_branch="${source_ref:-${head:0:7}}"
+        linked_target="${base}"
+    elif [ "${before}" != "${head}" ]; then
+        if ! git merge-base --is-ancestor "${before}" "${head}"; then
+            error "Cannot fast-forward ${pr_branch} to ${pr_ref}. Branch left unchanged."
+            printf 'To watch in an isolated checkout, run: code-review --watch %q\n' "${pr_url}" >&2
+            return 1
+        fi
+        git merge --ff-only "${head}" >&2 || { error "Fast-forward failed. Review skipped."; return 1; }
+    fi
+    clean_request_checkout "${head}" || { error "Checkout changed. Review skipped."; return 1; }
 }
 
 # A manual approval never carries over to another revision. Refresh the
@@ -1374,24 +1396,11 @@ prepare_request_recheck() {
         error "Could not verify an open ${pr_ref}. Review skipped."
         return 1
     fi
-    if ! clean_request_checkout "${before}" ||
-        ! ensure_request_commits "${head}" "${base}" "${base_ref}" ||
-        ! clean_request_checkout "${before}"; then
-        error "Could not refresh ${pr_ref} in the original clean checkout."
+    if ! clean_request_checkout "${before}"; then
+        error "Checkout changed. Review skipped."
         return 1
     fi
-    if [ "${linked_mode}" = base ]; then
-        # A request URL has a private detached checkout, including after a rebase.
-        git checkout -q --detach "${head}" || return 1
-        title_branch="${source_ref:-${head:0:7}}"
-        linked_target="${base}"
-    elif [ "${before}" != "${head}" ]; then
-        if ! git merge-base --is-ancestor "${before}" "${head}" || ! git merge --ff-only "${head}" >&2; then
-            error "Cannot fast-forward ${pr_branch} to ${pr_ref}. Review skipped."
-            return 1
-        fi
-    fi
-    clean_request_checkout "${head}" || { error "Checkout changed. Review skipped."; return 1; }
+    update_request_checkout "${before}" "${head}" "${base}" "${base_ref}" "${source_ref}" || return 1
     mode=base
     target="${base}"
     selection="${pr_url}"

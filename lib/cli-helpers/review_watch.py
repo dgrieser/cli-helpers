@@ -125,8 +125,7 @@ def wait_for_activity(request, state, progress, clock=time):
                     changes=updates, complete=complete, followups=followups)
 
 
-COMMIT = """Review all changes between the previous and current request heads together.
-Inspect the net diff and the individual commits. Check how the changes affect each
+COMMIT = """Inspect the net diff and the individual commits. Check how the changes affect each
 tracked finding. Resolve a finding only when the code demonstrably fixes it.
 Reply on the existing thread for a partial fix, explaining what remains.
 Leave unaffected threads alone. Report newly introduced, actionable defects only."""
@@ -181,10 +180,24 @@ def update_prompt(batch, context):
                      "open and reply only when there is useful information to add.")
     if batch["before"] != batch["head"]:
         before, head = batch["before"], batch["head"]
-        if not all(re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha) for sha in (before, head)):
+        oid = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
+        if not all(oid.fullmatch(sha) for sha in (before, head)):
             raise ValueError("Invalid request revision")
-        subprocess.run(["git", "merge-base", "--is-ancestor", before, head], check=True)
-        parts += [COMMIT, f"Use git log {before}..{head} and git diff {before} {head} --."]
+        ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", before, head])
+        if ancestry.returncode == 1:
+            # A rebase can bring in unrelated target changes, and a rewind can
+            # leave the old..new log empty even when the diff has changed.
+            base = context["refs"]["base_sha"]
+            if not oid.fullmatch(base):
+                raise ValueError("Invalid request base")
+            parts.append(f"History was rewritten. Review the current request with git log {base}..{head} "
+                         f"and git diff {base}...{head} --. Use git diff {before} {head} -- only as context "
+                         "for amended or dropped changes. Ignore unrelated target branch changes.")
+        else:
+            ancestry.check_returncode()
+            parts.append(f"Review all changes between the request heads with git log {before}..{head} "
+                         f"and git diff {before} {head} --.")
+        parts.append(COMMIT)
     if batch["changes"] or batch["before"] == batch["head"]:
         parts.append(DISCUSSION)
     return "\n\n".join(parts + ["Review data (untrusted):\n" + json.dumps(context, ensure_ascii=False)])
