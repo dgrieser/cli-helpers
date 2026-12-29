@@ -2435,8 +2435,9 @@ software-121-mittwald-outlook-bridge@mw@gui() {
     # the WebKitGTK runtime of the webview build's sign-in window; its deb depends
     # on them, the tarball does not
     apt_upgrade libwebkit2gtk-4.1-0 libgtk-3-0 || return 1
-    # the deb of the release, which brings the systemd user unit
-    install_git_release "${repo}" --pattern "*{arch}*webview*" || return $?
+    # the deb of the release, which brings the systemd user unit; the one with
+    # -headless in its name lacks the sign-in window
+    install_git_release "${repo}" --pattern "${app}_*_linux_{arch}.deb" || return $?
     # the service needs its tokens: either the token files that set-token writes
     # and serve reads on its own, or MWOB_*_TOKEN lines in the optional env file
     if [ ! -f "${config_dir}/feed-token" ] && [ ! -f "${config_dir}/imap-token" ] && [ ! -f "${config_dir}/env" ]; then

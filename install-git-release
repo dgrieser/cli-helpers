@@ -535,7 +535,7 @@ function filter_excluded_artifacts() {
         [ -z "${artifact}" ] && continue
         excluded_name="$(basename "${artifact}")"
         case "${excluded_name}" in
-            README|README.md|README-??_??.md|RELEASE|RELEASE.md|CONTRIBUTING|CONTRIBUTING.md|LICENSE|LICENSE.md|SECURITY|SECURITY.md|CHANGELOG|CHANGELOG.md)
+            README|README.*|README[-_]*.md|RELEASE|RELEASE.md|CONTRIBUTING|CONTRIBUTING.md|LICENSE|LICENSE.md|SECURITY|SECURITY.md|CHANGELOG|CHANGELOG.md)
                 continue
                 ;;
         esac
@@ -978,6 +978,8 @@ function matching_binary_files() {
     local basename_file
     while IFS= read -r file; do
         [ -z "${file}" ] && continue
+        # a folder may have the binary's name, e.g. share/doc/himalaya/
+        [[ "${file}" == */ ]] && continue
         basename_file="$(basename "${file}")"
         # shellcheck disable=SC2053
         if [ -z "${pattern}" ] || [[ "${file}" == ${pattern} ]] || [[ "${basename_file}" == ${pattern} ]]; then

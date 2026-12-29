@@ -24,6 +24,7 @@ expand to model and reasoning arguments from the shipped Codex review profiles.
   NAME, variable NAME, require("NAME")) and replaced or appended
 - Yazi: remove the old preview.image default and move literal Git signs and
   styles from init.lua to theme.toml, keeping existing theme settings
+- himalaya: remove the table settings, which himalaya 3 refuses to load
 - keyfile (GLib's keyfile settings backend, e.g. of a Flatpak app in
   ~/.var/app/ID/config/glib-2.0/settings), mimeapps.list and zoomus.conf: the
   shipped keys are set in their [groups], every other line stays as it is
@@ -135,7 +136,22 @@ def merge_table(dst, src, path, changes):
             changes.append(f"set {key_path}")
 
 
-def merge_toml(dst_text, src_text, rel):
+def remove_himalaya_tables(config, path, changes):
+    """Remove the "table" blocks of himalaya 2, at the top and in every *.list, as
+    himalaya 3 fails on a key it does not know."""
+    for key in list(config):
+        if not is_table(config[key]):
+            continue
+        key_path = f"{path}.{key}" if path else key
+        # the names in here are the user's, an account may be called table
+        if key == "table" and path != "accounts":
+            del config[key]
+            changes.append(f"remove obsolete {key_path}")
+        else:
+            remove_himalaya_tables(config[key], key_path, changes)
+
+
+def merge_toml(dst_text, src_text, rel, himalaya=False):
     if tomlkit is None:
         fail(f"python3-tomlkit is required to merge TOML: {TOMLKIT_ERROR}")
     dst = tomlkit.parse(dst_text)
@@ -144,6 +160,8 @@ def merge_toml(dst_text, src_text, rel):
     if rel == "yazi.toml" and is_table(dst.get("preview")) and dst["preview"].get("image") is True:
         del dst["preview"]["image"]
         changes.append("remove obsolete preview.image")
+    if himalaya:
+        remove_himalaya_tables(dst, "", changes)
     merge_table(dst, src, "", changes)
     return tomlkit.dumps(dst), changes
 
@@ -959,7 +977,8 @@ def merge_file(src, dst, rel):
     if rel == CODEX_DEFAULT_RULES:
         new_text, changes = merge_codex_rules(dst_text, src_text)
     elif src.endswith(".toml"):
-        new_text, changes = merge_toml(dst_text, src_text, rel)
+        himalaya = os.path.basename(os.path.dirname(src)) == "himalaya"
+        new_text, changes = merge_toml(dst_text, src_text, rel, himalaya)
     elif src.endswith((".json", ".jsonc")) or (src.endswith(".config") and src_text.lstrip().startswith("{")):
         new_text, changes = merge_json(dst_text, src_text)
     elif is_configobj(rel):

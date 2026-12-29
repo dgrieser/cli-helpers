@@ -21,7 +21,7 @@ def env(tmp_path):
                 XDG_CONFIG_HOME=str(tmp_path), XDG_SESSION_TYPE="x11", WAYLAND_DISPLAY="",
                 PATH=f"{tmp_path}:{ROOT}:{os.environ['PATH']}", CLIP_HISTORY_DIR=str(tmp_path / "history"),
                 CLIP_HISTORY="1", TERM="xterm-256color", LC_ALL="C.UTF-8", FZF_DEFAULT_OPTS="",
-                FZF_DEFAULT_OPTS_FILE="")
+                FZF_DEFAULT_OPTS_FILE="", NO_COLOR="1")
 
 
 def executable(path, script):
