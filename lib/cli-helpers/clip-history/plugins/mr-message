@@ -62,4 +62,4 @@ if result.returncode != 0 or not result.stdout.strip():
     sys.exit(' '.join(errors) or f'git-mr failed (status {result.returncode})')
 with open(os.environ['CLIP_PLUGIN_OUTPUT'], 'w', encoding='utf-8') as handle:
     handle.write(result.stdout.rstrip('\n'))
-print(json.dumps({'action': 'new', 'copy': True}))
+print(json.dumps({'action': 'new', 'copy': True, 'close': True}))

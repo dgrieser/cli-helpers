@@ -43,6 +43,11 @@ else
 fi""")
 
 
+def fzf_has_transform(env):
+    return not subprocess.run(["fzf", "--bind", "ctrl-e:transform(true)", "--filter", "row"],
+                              input=b"row\n", capture_output=True, env=env).returncode
+
+
 def test_shortcuts_validate_keys_without_hiding_plugins(tmp_path, env):
     plugin(tmp_path, "mr-message", "alt-m", available=False)
     plugin(tmp_path, "first", "ctrl-x", types=["json"])
@@ -167,9 +172,19 @@ def test_plugin_menu_and_preview_keys(tmp_path, env):
 
 
 @pytest.mark.skipif(not shutil.which("fzf"), reason="fzf required")
-@pytest.mark.parametrize("url", ["https://gitlab.example/team/repo/-/merge_requests/12",
-                                 "https://github.example/team/repo/pull/34"])
-def test_mr_shortcut_copies_message_and_keeps_url(tmp_path, env, url):
+@pytest.mark.parametrize("url,menu,transform", [
+    ("https://gitlab.example/team/repo/-/merge_requests/12", False, True),
+    ("https://github.example/team/repo/pull/34", True, True),
+    ("https://github.example/team/repo/pull/34", False, False),
+])
+def test_mr_message_copies_closes_and_keeps_url(tmp_path, env, url, menu, transform):
+    if transform and not fzf_has_transform(env):
+        pytest.skip("fzf with transform support required")
+    if not transform:
+        # An older fzf cannot close the picker for a plugin: it stays open.
+        executable(tmp_path / "fzf", f"""case "$*" in *"ctrl-e:transform(true)"*) exit 2 ;; esac
+exec "{shutil.which('fzf')}" "$@"
+""")
     plugin(tmp_path, "another", "alt-m")
     for command in ("git-find-repo", "git-default", "gh", "git", "jq"):
         executable(tmp_path / command, "exit 1")
@@ -183,13 +198,22 @@ esac""")
     with pexpect.spawn("/bin/bash", ["-c", "clip-history select --print > result"],
                        cwd=str(tmp_path), env=env, timeout=6, dimensions=(32, 140)) as child:
         child.expect_exact(b"1/1")
-        child.send(b"\x1bm")
-        child.expect_exact(b"2/2")
-        child.send(b"\r")
+        if menu:
+            child.sendcontrol("p")
+            child.expect_exact(b"Replace")
+            # The second one by name, after "another".
+            child.send(b"\x1b[B\r")
+        else:
+            child.send(b"\x1bm")
+        if not transform:
+            child.expect_exact(b"2/2")
+            child.send(b"\x1b")
         child.expect(pexpect.EOF)
+        assert (b"Abort." in child.before) == (not transform)
+    assert child.exitstatus == (0 if transform else 1)
     message = f"Review {url}"
     assert (tmp_path / "clipboard").read_text() == (tmp_path / "primary").read_text() == message
-    assert (tmp_path / "result").read_text() == message
+    assert (tmp_path / "result").read_bytes() == b""
     assert {file.read_text() for file in (tmp_path / "history").iterdir()} == {url, message}
 
 
@@ -201,10 +225,7 @@ esac""")
 ])
 def test_edit_in_picker(tmp_path, env, commands, expected):
     history = tmp_path / "history"
-    if not shutil.which("vim") or not shutil.which("fzf") or subprocess.run(
-        ["fzf", "--bind", "ctrl-e:transform(true)", "--filter", "row"],
-        input=b"row\n", capture_output=True, env=env,
-    ).returncode:
+    if not shutil.which("vim") or not shutil.which("fzf") or not fzf_has_transform(env):
         pytest.skip("Vim and fzf with transform support required")
 
     for text in (ORIGINAL, b"recent entry", b"unrelated"):

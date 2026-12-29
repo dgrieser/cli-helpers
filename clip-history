@@ -82,8 +82,8 @@ Keys of select:
   ctrl-d                Remove the entry
   ctrl-z                Bring back the entry removed last (while the picker runs)
   ctrl-p                Run a plugin on the entry (see Plugins)
-  alt-m                 Make and copy the channel message for an MR/PR URL
-                        (when the mr-message plugin is available)
+  alt-m                 Make and copy the channel message for an MR/PR URL, and
+                        exit (when the mr-message plugin is available)
   ctrl-s                Show the secret in the preview, or hide it again
                         (secrets show as ****** in the list, typing still
                         finds them)
@@ -100,10 +100,10 @@ Plugins:
   "PLUGIN run" gets the text on stdin and the answers in CLIP_PLUGIN_ANSWER_<ID>,
   writes the new text to the file
   CLIP_PLUGIN_OUTPUT and prints what to do: {"action": "modify|new|none",
-  "copy": true, "message": "...", "terminal": ["cmd", "arg"]}. clip-history
-  changes the entry, saves a new one, copies, or runs the command in a new
-  terminal window; the plugin itself touches none of them. The details are in
-  \$(LIBDIR)/clip-plugins.
+  "copy": true, "close": true, "message": "...", "terminal": ["cmd", "arg"]}.
+  clip-history changes the entry, saves a new one, copies, runs the command in a
+  new terminal window, or closes the picker; the plugin itself touches none of
+  them. The details are in \$(LIBDIR)/clip-plugins.
 
 Environment:
   CLIP_HISTORY_DIR      The folder of the history
@@ -748,6 +748,7 @@ fzf_plugin() {
     local status
     local action
     local copy
+    local close
     local message
     local new_hash
     local tmp_file
@@ -768,7 +769,7 @@ fzf_plugin() {
         pause
         return 0
     fi
-    IFS=$'\t' read -r action copy message <<< "${result}"
+    IFS=$'\t' read -r action copy close message <<< "${result}"
     # aborted
     [ -n "${action}" ] || return 0
     case "${action}" in
@@ -804,11 +805,19 @@ fzf_plugin() {
     fi
     if [ -f "${work}/output.terminal" ]; then
         mapfile -d '' -t command < "${work}/output.terminal"
-        open_terminal "${command[@]}" || message="${message:+${message}; }Cannot open a terminal window"
+        if ! open_terminal "${command[@]}"; then
+            message="${message:+${message}; }Cannot open a terminal window"
+            # the picker stays open to try again
+            close="no"
+        fi
     fi
     if [ -n "${message}" ]; then
         echo "${message}"
         pause
+    fi
+    # only now, with all of it done: the picker closes when it finds this file
+    if [ "${close}" = "yes" ] && [ -n "${CLIP_HISTORY_UNDO}" ]; then
+        touch "${CLIP_HISTORY_UNDO}/close"
     fi
 }
 
@@ -893,6 +902,7 @@ select_entry() {
     local reveal
     local reload
     local after_edit=""
+    local after_plugin=""
     local key plugin_id label
     local descriptions="enter:copy,alt-enter:print,ctrl-o:open,ctrl-e:edit,ctrl-d:delete,ctrl-z:undo delete,ctrl-p:plugins,ctrl-s:show secret,esc:exit"
     local -a plugin_bindings=()
@@ -917,6 +927,13 @@ select_entry() {
     # new one is complete
     reload=reload
     fzf_supports --bind 'ctrl-z:reload-sync(true)' && reload=reload-sync
+    # The edited text may no longer match the query. Show and select the new
+    # entry on save, leaving the query and cursor alone on cancel. A plugin can
+    # ask to close the picker; an fzf without transform keeps it open.
+    if fzf_supports --bind 'ctrl-e:transform(true)'; then
+        after_edit='+transform(rm "$CLIP_HISTORY_UNDO/edited" 2>/dev/null && echo clear-query+first)'
+        after_plugin='+transform([ -e "$CLIP_HISTORY_UNDO/close" ] && echo abort)'
+    fi
     # clip-plugins supplies only free keys. Check the installed fzf knows
     # each one before adding it to the picker and its key descriptions.
     while IFS=$'\t' read -r key plugin_id label; do
@@ -925,13 +942,8 @@ select_entry() {
             continue
         fi
         descriptions+=",${key}:${label}"
-        plugin_bindings+=(--bind "${key}:execute(${quoted} --fzf-plugin {1} {2} ${key} ${plugin_id})+${reload}(${quoted} --fzf-list)")
+        plugin_bindings+=(--bind "${key}:execute(${quoted} --fzf-plugin {1} {2} ${key} ${plugin_id})${after_plugin}+${reload}(${quoted} --fzf-list)")
     done < <("$(cli_helpers_repo_dir)/clip-plugins" shortcuts)
-    # The edited text may no longer match the query. Show and select the new
-    # entry on save, leaving the query and cursor alone on cancel.
-    if fzf_supports --bind 'ctrl-e:transform(true)'; then
-        after_edit='+transform(rm "$CLIP_HISTORY_UNDO/edited" 2>/dev/null && echo clear-query+first)'
-    fi
     # a secret shows in the preview only while this file names its hash:
     # ctrl-s writes it, and empties it again on the same entry
     CLIP_HISTORY_REVEAL="$(cli_helpers_clip_runtime_dir)/reveal.$$" || fail "Cannot create the runtime folder"
@@ -969,12 +981,15 @@ select_entry() {
         --preview-window 'right,60%,wrap' \
         --bind "ctrl-e:execute(${quoted} --fzf-edit {1} >/dev/tty)${after_edit}+${reload}(${quoted} --fzf-list)" \
         --bind "ctrl-z:execute-silent(${quoted} --fzf-undo)+${reload}(${quoted} --fzf-list)" \
-        --bind "ctrl-p:execute(${quoted} --fzf-plugin {1} {2})+${reload}(${quoted} --fzf-list)" \
+        --bind "ctrl-p:execute(${quoted} --fzf-plugin {1} {2})${after_plugin}+${reload}(${quoted} --fzf-list)" \
         "${plugin_bindings[@]}" \
         --bind "ctrl-s:execute-silent([ \"\$(cat ${reveal} 2>/dev/null)\" = {1} ] && : > ${reveal} || echo {1} > ${reveal})+refresh-preview" \
         --expect enter,alt-enter,ctrl-o
     status=$?
-    [ "${status}" -eq 0 ] || abort
+    [ "${status}" -eq 0 ] && return 0
+    # closed by a plugin: done, not aborted. Without transform the plugin could
+    # not close the picker, so the user did
+    [ -n "${after_plugin}" ] && [ -e "${CLIP_HISTORY_UNDO}/close" ] || abort
 }
 
 # renders the Markdown on stdin for the preview of select, with the colors glow

@@ -584,18 +584,18 @@ The picker and `list` (on a terminal) color their columns like `agent-session`: 
 | `ctrl-d` | Remove the entry. |
 | `ctrl-z` | Bring back the entry removed last, while the picker runs. |
 | `ctrl-p` | Run a plugin on the entry (see below). |
-| `alt-m` | Run `mr-message` on a GitLab merge request or GitHub pull request URL to create and copy its channel message. |
+| `alt-m` | Run `mr-message` on a GitLab merge request or GitHub pull request URL to create and copy its channel message, then close the picker. |
 | `ctrl-s` | Show the secret in the preview, or hide it again. |
 | `esc` | Exit. |
 
-**Plugins:** `ctrl-p` lists the plugins that fit the entry, with name and description; `esc` aborts, `enter` asks the plugin's questions and runs it. A plugin only says what it asks and what should happen; `clip-history` does it: it changes the entry (the new text keeps the entry's place, unless it is copied too: a copy is the newest entry, like any copy), saves the new text as an entry of its own, copies it into the clipboard, and runs a command in a new window of the default terminal (`xdg-terminal-exec`). A message of the plugin waits for a key before the picker comes back.
+**Plugins:** `ctrl-p` lists the plugins that fit the entry, with name and description; `esc` aborts, `enter` asks the plugin's questions and runs it. A plugin only says what it asks and what should happen; `clip-history` does it: it changes the entry (the new text keeps the entry's place, unless it is copied too: a copy is the newest entry, like any copy), saves the new text as an entry of its own, copies it into the clipboard, runs a command in a new window of the default terminal (`xdg-terminal-exec`), and closes the picker. Without `close`, or when the plugin fails, the picker comes back. A message of the plugin waits for a key first.
 
 A plugin can include a `shortcut` in its `describe` JSON, for example `"shortcut": "alt-m"`. The picker shows available shortcuts alongside its own keys. A shortcut skips the plugin list and keeps the entry checks and questions. Use a lowercase `ctrl-` letter, an `alt-` letter or digit, or `f1` through `f12`. The key must work in the installed fzf and be free. Picker keys, fzf defaults and user bindings take precedence. For example, `ctrl-m` is Enter. Shipped plugins get first choice, followed by user plugins in display order. A conflicting or invalid shortcut leaves the plugin available through `ctrl-p`.
 
 A plugin is an executable file in `~/.config/cli-helpers/clip-history/plugins` (yours, which win over shipped ones of the same name) or `$(LIBDIR)/clip-history/plugins` (shipped). `lib/cli-helpers/clip-plugins` runs them:
 
 - `PLUGIN describe` prints a JSON object: `name` and `description` (required), `available` (`false` when the plugin can not run here, e.g. a command it needs is missing: it is not offered then; default `true`), `types` (the entry types it fits, e.g. `["json"]`; default all), `match` (a Python regular expression the text has to contain), and `questions`, asked in order: objects of `id`, `prompt`, `default` and `choices` (a list to pick from; without it a line is typed).
-- `PLUGIN run` gets the text of the entry on stdin, the answers in `CLIP_PLUGIN_ANSWER_<ID>` (and all of them as JSON in `CLIP_PLUGIN_ANSWERS`) and the type in `CLIP_PLUGIN_TYPE`. It writes the new text to the file `CLIP_PLUGIN_OUTPUT` and prints a JSON object: `action` (`modify`, `new` or `none`), `copy` (`true` to copy the new text), `message` (a line to show) and `terminal` (a command for a new terminal window, as a list of arguments). Another exit status than 0 fails, with what it wrote to stderr.
+- `PLUGIN run` gets the text of the entry on stdin, the answers in `CLIP_PLUGIN_ANSWER_<ID>` (and all of them as JSON in `CLIP_PLUGIN_ANSWERS`) and the type in `CLIP_PLUGIN_TYPE`. It writes the new text to the file `CLIP_PLUGIN_OUTPUT` and prints a JSON object: `action` (`modify`, `new` or `none`), `copy` (`true` to copy the new text), `close` (`true` to close the picker afterwards, which needs fzf 0.45 or newer; default `false`), `message` (a line to show) and `terminal` (a command for a new terminal window, as a list of arguments). Another exit status than 0 fails, with what it wrote to stderr.
 
 The text and the new text go through `$XDG_RUNTIME_DIR` only, so a secret never lands on disk on the way.
 
@@ -605,7 +605,7 @@ The text and the new text go through `$XDG_RUNTIME_DIR` only, so a secret never 
 | `json-format` | `json` | Formats the JSON pretty or compact; changes the entry or saves a new one, and copies. |
 | `base64-decode` | text of Base64 characters | Decodes it into a new entry, and copies. |
 | `run-shell` | `shell` | Runs the command in a new terminal window, after asking. |
-| `mr-message` | the URL of a GitLab merge request or GitHub pull request, when [git-mr](https://github.com/dgrieser/dev-helpers) with `--print-message` and the commands it needs are installed | Makes the channel message of [git-mr](https://github.com/dgrieser/dev-helpers) for it (`git-mr --print-message`) into a new entry, and copies it. |
+| `mr-message` | the URL of a GitLab merge request or GitHub pull request, when [git-mr](https://github.com/dgrieser/dev-helpers) with `--print-message` and the commands it needs are installed | Makes the channel message of [git-mr](https://github.com/dgrieser/dev-helpers) for it (`git-mr --print-message`) into a new entry, copies it, and closes the picker. |
 
 ```python
 #!/usr/bin/env python3
