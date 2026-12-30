@@ -529,18 +529,169 @@ class ServiceTest(unittest.TestCase):
         self.keeper = work_link.Keeper(self.config, self.network, self.budget, Mock(), Mock(), background=True)
         self.service = work_link.Service(self.keeper)
 
-    def cli(self, *argv):
-        client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
-        client.settimeout(2)
-        worker = threading.Thread(target=self.service.handle, args=(server,))
-        with (client, patch.object(socket.socket, "connect"), patch.object(socket, "socket", return_value=client),
-              patch.object(sys, "argv", ["work-link", *argv]), redirect_stdout(StringIO()) as stdout,
+    def cli(self, *argv, prompt=None):
+        client_command = work_link.client_command
+
+        def request(args, report, **options):
+            client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            client.settimeout(2)
+            worker = threading.Thread(target=self.service.handle, args=(server,))
+            with client, patch.object(socket.socket, "connect"), patch.object(socket, "socket", return_value=client):
+                worker.start()
+                result = client_command(args, report, **options)
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                return result
+
+        stdout = StringIO()
+        stdout.isatty = lambda: prompt is not None
+        with (patch.object(sys, "argv", ["work-link", *argv]), redirect_stdout(stdout),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch.object(work_link, "load_prompt", return_value=prompt),
+              patch.object(work_link, "client_command", request),
+              patch.object(work_link, "AuthBudget", return_value=self.budget),
               patch.object(work_link.Config, "load", side_effect=AssertionError("unexpected standalone execution"))):
-            worker.start()
             result = work_link.main()
-            worker.join(2)
-            self.assertFalse(worker.is_alive())
             return result, stdout.getvalue()
+
+    def test_interactive_lockout_confirms_reset_through_the_running_watcher(self):
+        self.network.probe.return_value = False
+        self.budget.write(work_link.Attempts(2, 2))
+        self.keeper.rejected = True
+        self.keeper.retry_at = 100
+        prompt = Mock()
+
+        def confirm(question):
+            self.assertIn("reset-auth", question)
+            self.assertIsNone(self.service.activity)
+            with self.budget.lock():
+                self.assertEqual(self.budget.used(), work_link.Attempts(2, 2))
+            return True
+
+        prompt.confirm.side_effect = confirm
+        code, output = self.cli(prompt=prompt)
+        self.assertEqual(code, 0)
+        self.assertIn("paused after two possible login attempts", output)
+        self.assertIn("Authentication attempts reset.", output)
+        prompt.select.assert_not_called()
+        prompt.confirm.assert_called_once()
+        self.assertEqual(self.budget.used(), work_link.Attempts())
+        self.assertFalse(self.keeper.rejected)
+        self.assertEqual(self.keeper.retry_at, 0)
+        self.network.vpn_up.assert_not_called()
+
+    def test_interactive_five_attempt_limit_can_be_declined_or_cancelled(self):
+        self.network.probe.return_value = False
+        self.budget.write(work_link.Attempts(5, 1))
+        for answer in (False, None):
+            prompt = Mock()
+            prompt.confirm.return_value = answer
+            code, output = self.cli(prompt=prompt)
+            self.assertEqual(code, 1)
+            self.assertIn("paused after five attempts", output)
+            prompt.confirm.assert_called_once()
+            prompt.select.assert_not_called()
+            self.assertEqual(self.budget.used(), work_link.Attempts(5, 1))
+        self.network.vpn_down.assert_not_called()
+        self.network.vpn_up.assert_not_called()
+
+    def test_interactive_healthy_menu_runs_only_the_selected_action(self):
+        prompt = Mock()
+
+        def select(question, items, default):
+            self.assertEqual(default, "quit")
+            self.assertEqual(set(dict(items)), {"reconnect", "reload-driver", "status", "watch", "quit"})
+            self.assertIsNone(self.service.activity)
+            self.network.vpn_down.assert_not_called()
+            return "reconnect"
+
+        prompt.select.side_effect = select
+        self.assertEqual(self.cli(prompt=prompt)[0], 0)
+        prompt.confirm.assert_not_called()
+        self.network.vpn_down.assert_called_once_with("VPN")
+        self.network.uplink_up.assert_called_once()
+
+    def test_interactive_unavailable_menu_can_quit_before_dialling(self):
+        self.network.probe.return_value = False
+        self.budget.write(work_link.Attempts(1, 0))
+        for answer in ("quit", None):
+            prompt = Mock()
+            prompt.select.return_value = answer
+            self.assertEqual(self.cli(prompt=prompt)[0], 1)
+            self.assertEqual(set(dict(prompt.select.call_args.args[1])),
+                             {*work_link.COMMANDS, "connect --ask", "quit"})
+            prompt.confirm.assert_not_called()
+        self.network.vpn_up.assert_not_called()
+        self.keeper.credential_source.assert_not_called()
+        self.assertEqual(self.budget.used(), work_link.Attempts(1, 0))
+
+    def test_interactive_failed_connection_reaching_limit_offers_reset(self):
+        self.network.probe.return_value = False
+        self.budget.write(work_link.Attempts(1, 1))
+        prompt = Mock()
+        prompt.select.return_value = "connect --ask"
+        prompt.confirm.return_value = True
+
+        def rejected(profile, uplink, password, reserve):
+            reserve()
+            return "authentication rejected"
+
+        self.network.vpn_up.side_effect = rejected
+        with patch.object(work_link, "credentials", return_value="fake credential") as credentials:
+            code, output = self.cli(prompt=prompt)
+        self.assertEqual(code, 0)
+        self.assertIn("VPN rejected the login", output)
+        credentials.assert_called_once_with(None, True)
+        prompt.confirm.assert_called_once()
+        self.network.vpn_up.assert_called_once()
+        self.assertEqual(self.budget.used(), work_link.Attempts())
+
+    def test_interactive_reset_refuses_changed_attempt_counters(self):
+        self.budget.write(work_link.Attempts(1, 0))
+        self.keeper.rejected = True
+        prompt = Mock()
+        prompt.select.return_value = "reset-auth"
+        prompt.confirm.return_value = True
+        command = self.service.command
+
+        def handle(peer, args):
+            if args.command == "reset-auth":
+                # Another operation spent an attempt while the reset was queued.
+                self.budget.write(work_link.Attempts(2, 1))
+            return command(peer, args)
+
+        self.service.command = handle
+        code, output = self.cli(prompt=prompt)
+        self.assertEqual(code, 1)
+        self.assertIn("attempts changed", output)
+        self.assertEqual(self.budget.used(), work_link.Attempts(2, 1))
+        self.assertTrue(self.keeper.rejected)
+
+    def test_interactive_reset_with_an_older_watcher_uses_the_shared_lock(self):
+        self.network.probe.return_value = False
+        self.budget.write(work_link.Attempts(2, 2))
+        prompt = Mock()
+        prompt.confirm.return_value = True
+        send = work_link.send
+
+        def legacy_send(peer, kind, *values):
+            if kind == "exit":
+                return send(peer, kind, values[0])
+            return send(peer, kind, *values)
+
+        with (patch.object(work_link, "send", legacy_send),
+              patch.object(self.service, "command", wraps=self.service.command) as command):
+            self.assertEqual(self.cli(prompt=prompt)[0], 0)
+        command.assert_called_once()
+        self.assertEqual(command.call_args.args[1].command, "status")
+        self.assertEqual(self.budget.used(), work_link.Attempts())
+
+    def test_explicit_commands_and_flags_skip_the_action_menu(self):
+        prompt = Mock()
+        for argv in (("connect",), ("--ask",), ("--wifi", "Home"), ("status",), ("reset-auth",)):
+            self.assertEqual(self.cli(*argv, prompt=prompt)[0], 0)
+        prompt.select.assert_not_called()
+        prompt.confirm.assert_not_called()
 
     def test_commands_use_watcher_state_and_preserve_exit_codes(self):
         self.assertEqual(self.cli()[0], 0)
@@ -643,7 +794,7 @@ class ServiceTest(unittest.TestCase):
                 self.assertEqual(work_link.receive(client)[1], "Wi-Fi")
                 self.assertEqual(work_link.receive(client)[1], "VPN")
                 self.assertEqual(work_link.receive(client)[1], "Ready")
-                self.assertEqual(work_link.receive(client), ["exit", 0])
+                self.assertEqual(work_link.receive(client), ["exit", 0, "conditional-reset"])
             finally:
                 advance.set()
                 finish.set()
@@ -762,6 +913,56 @@ class StandaloneTest(unittest.TestCase):
         client = patch.object(work_link, "client_command", return_value=None)
         client.start()
         self.addCleanup(client.stop)
+
+
+class InteractiveTest(StandaloneTest):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.budget = work_link.AuthBudget(Path(tmp.name))
+        self.network = Mock()
+        self.network.snapshot.return_value = work_link.Snapshot(uplink="/one")
+        self.network.probe.return_value = False
+        self.prompt = Mock()
+
+    def cli(self, stdin_tty=True):
+        stdout = StringIO()
+        stdout.isatty = lambda: True
+        with (patch.object(sys, "argv", ["work-link"]), redirect_stdout(stdout),
+              patch.object(sys.stdin, "isatty", return_value=stdin_tty),
+              patch.object(work_link, "AuthBudget", return_value=self.budget),
+              patch.object(work_link, "Network", return_value=self.network),
+              patch.object(work_link.Config, "load") as load,
+              patch.object(work_link, "load_prompt", return_value=self.prompt)):
+            result = work_link.main()
+            load.assert_called_once()
+            return result
+
+    def test_selected_connect_rechecks_access_and_reuses_loaded_configuration(self):
+        self.network.probe.side_effect = [False, True]
+        self.prompt.select.return_value = "connect"
+        self.assertEqual(self.cli(), 0)
+        options = dict(self.prompt.select.call_args.args[1])
+        self.assertIn("status --follow", options)
+        self.assertNotIn("reset-auth", options)
+        self.assertEqual(self.network.probe.call_count, 2)
+        self.network.vpn_up.assert_not_called()
+
+    def test_standalone_reset_does_not_dial(self):
+        self.budget.write(work_link.Attempts(2, 2))
+        self.prompt.confirm.return_value = True
+        self.assertEqual(self.cli(), 0)
+        self.prompt.confirm.assert_called_once()
+        self.assertEqual(self.budget.used(), work_link.Attempts())
+        self.network.vpn_up.assert_not_called()
+
+    def test_piped_input_skips_prompt_and_never_confirms_reset(self):
+        self.budget.write(work_link.Attempts(2, 2))
+        self.assertEqual(self.cli(stdin_tty=False), 1)
+        self.prompt.confirm.assert_not_called()
+        self.prompt.select.assert_not_called()
+        self.assertEqual(self.budget.used(), work_link.Attempts(2, 2))
 
 
 class ProbeConfigTest(StandaloneTest):

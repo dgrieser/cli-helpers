@@ -134,6 +134,11 @@ class Attempts:
     def exhausted(self):
         return self.total >= VPN_LIMIT or self.auth >= AUTH_LIMIT
 
+    def warning(self):
+        if self.auth >= AUTH_LIMIT:
+            return "VPN paused after two possible login attempts. Check credentials"
+        return "VPN paused after five attempts. Check the connection"
+
 
 class AuthBudget:
     """Serialize CLI and service jobs and persist reservations before activation."""
@@ -863,10 +868,8 @@ class Keeper:
     def blocked(self, used):
         if self.rejected:
             message = "VPN rejected the login. Fix the credentials, then run work-link reset-auth."
-        elif used.auth >= AUTH_LIMIT:
-            message = "VPN paused after two possible login attempts. Check credentials, then run work-link reset-auth."
         else:
-            message = "VPN paused after five attempts. Check the connection, then run work-link reset-auth."
+            message = f"{used.warning()}, then run work-link reset-auth."
         self.report("Blocked", message)
         return self.unavailable(message, locked=True)
 
@@ -1127,20 +1130,22 @@ def receive(peer):
     return message
 
 
-def client_command(args, report):
+def client_command(args, report, *, reset_if=None):
+    """Return the exit code and supported extensions, or None without a watcher."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
         try:
             peer.connect(ADDRESS)
         except (ConnectionRefusedError, FileNotFoundError):
             return None  # Never replay a command after connecting.
         check_peer(peer)
-        send(peer, args.command, args.wifi, args.ask, args.follow)
+        counters = () if reset_if is None else (reset_if.total, reset_if.auth)
+        send(peer, args.command, args.wifi, args.ask, args.follow, *counters)
         can_ask = args.ask
         can_reload = args.command == "reload-driver"
         while True:
             kind, *values = receive(peer)
             if kind == "exit":
-                return values[0]
+                return values[0], values[1:]
             if kind == "report":
                 report(*values)
             elif kind == "ask" and can_ask:
@@ -1165,8 +1170,11 @@ def status(config, network, budget, report):
     return 0 if healthy else 1
 
 
-def reset_auth(budget, report):
+def reset_auth(budget, report, expected=None):
     with budget.lock():
+        if expected is not None and budget.used() != expected:
+            report("Waiting", "VPN attempts changed. Check work-link status before resetting.")
+            return 1
         budget.write(Attempts())
     report("VPN", "Authentication attempts reset.")
     return 0
@@ -1292,7 +1300,8 @@ class Service:
         if args.command == "status":
             return status(keeper.config, keeper.network, keeper.budget, report)
         if args.command == "reset-auth":
-            reset_auth(keeper.budget, report)
+            if reset_auth(keeper.budget, report, args.reset_if):
+                return 1
             keeper.rejected = False
             keeper.retry_at = 0
             keeper.clear_alert()
@@ -1312,9 +1321,11 @@ class Service:
     def handle(self, peer, queued=False):
         try:
             peer.settimeout(2)
-            command, wifi, ask, follow = receive(peer)
+            command, wifi, ask, follow, *counters = receive(peer)
             if (command not in COMMANDS or not isinstance(ask, bool) or not isinstance(follow, bool)
                     or (wifi is not None and not isinstance(wifi, str))
+                    or (counters and (command != "reset-auth" or len(counters) != 2
+                                      or any(type(count) is not int for count in counters)))
                     or ((wifi or ask) and command not in DIALLING) or (follow and command != "status")):
                 raise ValueError("Invalid work-link request.")
             if follow or command == "watch":
@@ -1328,11 +1339,14 @@ class Service:
             if queued:
                 send(peer, "report", "Running", command)
             try:
-                code = self.command(peer, argparse.Namespace(command=command, wifi=wifi, ask=ask))
+                code = self.command(peer, argparse.Namespace(command=command, wifi=wifi, ask=ask,
+                                                             reset_if=Attempts(*counters) if counters else None))
             except (GLib.Error, OSError, ValueError) as error:
                 send(peer, "report", "Blocked", str(error))
                 code = 1
-            send(peer, "exit", code)
+            # Older clients read only the exit code. New ones can ask the
+            # watcher to verify the counters after waiting in its queue.
+            send(peer, "exit", code, "conditional-reset")
             return command != "status"
         except (OSError, ValueError, RecursionError):
             pass  # A malformed or disconnected client must not stop the watcher.
@@ -1404,11 +1418,122 @@ class Service:
                     select.select([incoming], [], [], min(check_at - now, 1))
 
 
+def load_prompt():
+    try:
+        import prompt
+        return prompt
+    except ImportError:
+        # A checkout before make install has the command but no prompt.py.
+        import runpy
+        from types import SimpleNamespace
+        return SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().with_name("prompt"))))
+
+
+def choose_action(prompt, healthy, used, watching):
+    actions = []
+    if not used.exhausted:
+        if not healthy:
+            actions.append(("connect", "Connect to the work network"))
+            actions.append(("connect --ask", "Enter VPN password and one-time code"))
+        actions.append(("reconnect", "Restart the uplink and VPN"))
+        actions.append(("reload-driver", "Reload Wi-Fi drivers with sudo and reconnect"))
+    if used.total:
+        actions.append(("reset-auth", "Clear VPN attempt counters"))
+    actions.append(("status", "Check access again"))
+    if watching:
+        actions.append(("watch", "Follow the running watcher"))
+    else:
+        actions.append(("status --follow", "Monitor access without dialling"))
+        actions.append(("watch", "Start the automatic connection watcher"))
+    actions.append(("quit", "Leave the connection unchanged"))
+    items = [(command, f"{command:<15}  {hint}") for command, hint in actions]
+    return prompt.select("What would you like to do?", items, default="quit" if healthy else "connect")
+
+
+def run_command(args, report, budget, config=None):
+    result = client_command(args, report)
+    if result is not None:
+        return result[0]
+    if args.command == "reset-auth":
+        return reset_auth(budget, report)
+    if config is None:
+        if args.command == "connect":
+            report("Running", "Loading HTTPS probes from the keyring…")
+        config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
+    network = Network()
+    if args.command == "status":
+        while True:
+            result = status(config, network, budget, report)
+            if not args.follow:
+                return result
+            network.wait()
+    keeper = Keeper(config, network, budget, report, background=args.command == "watch")
+    if args.command in DIALLING:
+        return dial(args, keeper)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(ADDRESS)
+        listener.listen(16)
+        Service(keeper).run(listener)
+
+
+def interactive(args, report, budget):
+    # Finish a normal status request before reading the terminal. Even an
+    # already running watcher can serve other clients while the menu is open.
+    report("Running", "Checking internal HTTPS…")
+    args.command = "status"
+    reply = client_command(args, report)
+    watching = reply is not None
+    config = None
+    if watching:
+        result, extensions = reply
+    else:
+        config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
+        result = status(config, Network(), budget, report)
+    if report.last[0] == "Blocked":
+        return result
+
+    prompt = load_prompt()
+    used = budget.used()
+    if result and used.exhausted:
+        report("Blocked", used.warning() + ".")
+    else:
+        action = choose_action(prompt, result == 0, used, watching)
+        if not action or action == "quit":
+            return result
+        if action != "reset-auth":
+            args.command = action.split()[0]
+            args.ask = action == "connect --ask"
+            args.follow = action == "status --follow"
+            result = run_command(args, report, budget, config)
+            # The selected attempt itself may have reached either limit.
+            if args.command not in DIALLING or not result or report.last[0] != "Blocked":
+                return result
+            used = budget.used()
+            if not used.exhausted:
+                return result
+
+    if watching:
+        report("VPN", "The watcher may retry immediately after a reset.")
+    counts = f"VPN attempts {used.total}/{VPN_LIMIT}, possible logins {used.auth}/{AUTH_LIMIT}"
+    if not prompt.confirm(f"Run reset-auth ({counts})?"):
+        return result
+    if watching and "conditional-reset" in extensions:
+        args.command, args.ask = "reset-auth", False
+        reply = client_command(args, report, reset_if=used)
+        if reply is not None:
+            return reply[0]
+    # Older watchers use the same lock and read the counters on each check.
+    # Sending them an unconditional reset could erase a newer attempt.
+    return reset_auth(budget, report, used)
+
+
 def main():
     if sys.argv[1:2] == ["--bash-completion"]:
         print(" ".join(completion(*sys.argv[2:] or [""])))
         return 0
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "With no arguments, check access and choose an action in a terminal. "
+        "Without a terminal, the default is connect."))
     parser.add_argument("command", nargs="?", default="connect",
                         choices=COMMANDS)
     parser.add_argument("--wifi", metavar="PROFILE", help="switch to a saved Wi-Fi profile before connecting")
@@ -1424,29 +1549,10 @@ def main():
 
     report = Reporter(quiet=args.quiet)
     try:
-        result = client_command(args, report)
-        if result is not None:
-            return result
         budget = AuthBudget(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state" / NAME)
-        if args.command == "reset-auth":
-            return reset_auth(budget, report)
-        if args.command == "connect":
-            report("Running", "Loading HTTPS probes from the keyring…")
-        config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
-        network = Network()
-        if args.command == "status":
-            while True:
-                result = status(config, network, budget, report)
-                if not args.follow:
-                    return result
-                network.wait()
-        keeper = Keeper(config, network, budget, report, background=args.command == "watch")
-        if args.command in DIALLING:
-            return dial(args, keeper)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
-            listener.bind(ADDRESS)
-            listener.listen(16)
-            Service(keeper).run(listener)
+        if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+            return interactive(args, report, budget)
+        return run_command(args, report, budget)
     except BlockingIOError:
         report("Waiting", "Another work-link operation is running.")
         return 1
