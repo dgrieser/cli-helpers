@@ -1368,6 +1368,9 @@ class Service:
                 worker.join()
                 for peer, _ in self.pending:
                     peer.close()
+                for peer in self.followers:
+                    peer.close()
+                self.followers.clear()
 
     def watch(self, incoming):
         keeper = self.keeper
@@ -1429,7 +1432,7 @@ def load_prompt():
         return SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().with_name("prompt"))))
 
 
-def choose_action(prompt, healthy, used, watching):
+def choose_action(prompt, healthy, used, watching, default):
     actions = []
     if not used.exhausted:
         if not healthy:
@@ -1447,7 +1450,7 @@ def choose_action(prompt, healthy, used, watching):
         actions.append(("watch", "Start the automatic connection watcher"))
     actions.append(("quit", "Leave the connection unchanged"))
     items = [(command, f"{command:<15}  {hint}") for command, hint in actions]
-    return prompt.select("What would you like to do?", items, default="quit" if healthy else "connect")
+    return prompt.select("What would you like to do?", items, default=default)
 
 
 def run_command(args, report, budget, config=None):
@@ -1476,55 +1479,88 @@ def run_command(args, report, budget, config=None):
         Service(keeper).run(listener)
 
 
-def interactive(args, report, budget):
-    # Finish a normal status request before reading the terminal. Even an
-    # already running watcher can serve other clients while the menu is open.
-    report("Running", "Checking internal HTTPS…")
-    args.command = "status"
-    reply = client_command(args, report)
-    watching = reply is not None
-    config = None
-    if watching:
-        result, extensions = reply
-    else:
-        config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
-        result = status(config, Network(), budget, report)
-    if report.last[0] == "Blocked":
-        return result
-
-    prompt = load_prompt()
-    used = budget.used()
-    if result and used.exhausted:
-        report("Blocked", used.warning() + ".")
-    else:
-        action = choose_action(prompt, result == 0, used, watching)
-        if not action or action == "quit":
-            return result
-        if action != "reset-auth":
-            args.command = action.split()[0]
-            args.ask = action == "connect --ask"
-            args.follow = action == "status --follow"
-            result = run_command(args, report, budget, config)
-            # The selected attempt itself may have reached either limit.
-            if args.command not in DIALLING or not result or report.last[0] != "Blocked":
-                return result
-            used = budget.used()
-            if not used.exhausted:
-                return result
-
-    if watching:
-        report("VPN", "The watcher may retry immediately after a reset.")
-    counts = f"VPN attempts {used.total}/{VPN_LIMIT}, possible logins {used.auth}/{AUTH_LIMIT}"
-    if not prompt.confirm(f"Run reset-auth ({counts})?"):
-        return result
-    if watching and "conditional-reset" in extensions:
-        args.command, args.ask = "reset-auth", False
+def interactive_reset(args, report, budget, used, extensions):
+    if extensions is not None and "conditional-reset" in extensions:
         reply = client_command(args, report, reset_if=used)
         if reply is not None:
             return reply[0]
     # Older watchers use the same lock and read the counters on each check.
     # Sending them an unconditional reset could erase a newer attempt.
     return reset_auth(budget, report, used)
+
+
+def interactive(args, report, budget):
+    prompt = load_prompt()
+    config = extensions = used = None
+    blocked = False
+    action = "status"
+    while True:
+        # Each selection starts a fresh request, including its own flags.
+        initial = used is None
+        args.command = action.split()[0]
+        args.ask = action == "connect --ask"
+        args.follow = action == "status --follow"
+        try:
+            if action == "status":
+                report("Running", "Checking internal HTTPS…")
+                reply = client_command(args, report)
+                if reply is None:
+                    extensions = None
+                    if config is None:
+                        config = Config.load(user_path("XDG_CONFIG_HOME", ".config") / "config.toml")
+                    result = status(config, Network(), budget, report)
+                else:
+                    result, extensions = reply
+                if initial and report.last[0] == "Blocked":
+                    return result
+                healthy = result == 0
+            elif action == "reset-auth":
+                if extensions is not None:
+                    report("VPN", "The watcher may retry immediately after a reset.")
+                counts = f"VPN attempts {used.total}/{VPN_LIMIT}, possible logins {used.auth}/{AUTH_LIMIT}"
+                confirmed = prompt.confirm(f"Run reset-auth ({counts})?", esc_aborts=True)
+                if confirmed is None:
+                    return result
+                if confirmed:
+                    result = interactive_reset(args, report, budget, used, extensions)
+            elif action in ("watch", "status --follow"):
+                report("Running", "Press Ctrl+C to return to the menu.")
+                try:
+                    result = run_command(args, report, budget, config)
+                except KeyboardInterrupt:
+                    print()
+                    action = "status"
+                    continue
+            else:
+                result = run_command(args, report, budget, config)
+                healthy = result == 0
+        except (GLib.Error, OSError, ValueError, CredentialError) as error:
+            if initial:
+                raise
+            if isinstance(error, BlockingIOError):
+                report("Waiting", "Another work-link operation is running.")
+            else:
+                report("Blocked", str(error))
+            result = 1
+            # A failed reconnect can already have torn down a working VPN.
+            if action != "reset-auth":
+                healthy = False
+
+        # Offer the reset once when access becomes blocked. Declining it
+        # leaves reset-auth in the menu without repeating the question.
+        was_blocked = blocked
+        used = budget.used()
+        blocked = not healthy and used.exhausted
+        if blocked and not was_blocked and action != "reset-auth":
+            if report.last[0] != "Blocked":
+                report("Blocked", used.warning() + ".")
+            action = "reset-auth"
+            continue
+
+        default = ("quit" if healthy else "connect") if initial else "status"
+        action = choose_action(prompt, healthy, used, extensions is not None, default)
+        if not action or action == "quit":
+            return result
 
 
 def main():

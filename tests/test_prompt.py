@@ -2,11 +2,32 @@
 import os
 from pathlib import Path
 import runpy
+import sys
 
 import pytest
 
 pexpect = pytest.importorskip("pexpect")
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_confirmation_can_abort_on_escape_without_changing_the_default():
+    script = """
+import runpy, sys
+confirm = runpy.run_path(sys.argv[1])['confirm']
+print('first', confirm('Reset?', esc_aborts=True))
+print('second', confirm('Continue?'))
+"""
+    with pexpect.spawn(sys.executable, ["-c", script, str(ROOT / "prompt")], env=dict(os.environ, NO_COLOR="1"),
+                       encoding="utf-8", timeout=3) as child:
+        child.expect_exact("Reset? [y/N]")
+        child.send("y\x1b")
+        child.expect_exact("first None")
+        child.expect_exact("Continue? [y/N]")
+        child.send("\x1b")
+        child.expect_exact("Continue? [y/N]")
+        child.send("\r")
+        child.expect_exact("second False")
+        child.expect(pexpect.EOF)
 
 
 def test_progress_clips_by_terminal_cells_inside_colour():

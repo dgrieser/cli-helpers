@@ -560,9 +560,11 @@ class ServiceTest(unittest.TestCase):
         self.keeper.rejected = True
         self.keeper.retry_at = 100
         prompt = Mock()
+        prompt.select.side_effect = ["quit"]
 
-        def confirm(question):
+        def confirm(question, *, esc_aborts):
             self.assertIn("reset-auth", question)
+            self.assertTrue(esc_aborts)
             self.assertIsNone(self.service.activity)
             with self.budget.lock():
                 self.assertEqual(self.budget.used(), work_link.Attempts(2, 2))
@@ -573,43 +575,98 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("paused after two possible login attempts", output)
         self.assertIn("Authentication attempts reset.", output)
-        prompt.select.assert_not_called()
+        prompt.select.assert_called_once()
+        self.assertIn("connect", dict(prompt.select.call_args.args[1]))
+        self.assertNotIn("reset-auth", dict(prompt.select.call_args.args[1]))
         prompt.confirm.assert_called_once()
         self.assertEqual(self.budget.used(), work_link.Attempts())
         self.assertFalse(self.keeper.rejected)
         self.assertEqual(self.keeper.retry_at, 0)
         self.network.vpn_up.assert_not_called()
 
-    def test_interactive_five_attempt_limit_can_be_declined_or_cancelled(self):
+    def test_interactive_declining_reset_returns_to_menu_without_repeating_prompt(self):
         self.network.probe.return_value = False
         self.budget.write(work_link.Attempts(5, 1))
-        for answer in (False, None):
-            prompt = Mock()
-            prompt.confirm.return_value = answer
-            code, output = self.cli(prompt=prompt)
-            self.assertEqual(code, 1)
-            self.assertIn("paused after five attempts", output)
-            prompt.confirm.assert_called_once()
-            prompt.select.assert_not_called()
-            self.assertEqual(self.budget.used(), work_link.Attempts(5, 1))
+        prompt = Mock()
+        prompt.confirm.return_value = False
+        prompt.select.side_effect = ["status", "quit"]
+        code, output = self.cli(prompt=prompt)
+        self.assertEqual(code, 1)
+        self.assertIn("paused after five attempts", output)
+        prompt.confirm.assert_called_once()
+        self.assertEqual(prompt.select.call_count, 2)
+        for call in prompt.select.call_args_list:
+            self.assertEqual(set(dict(call.args[1])), {"reset-auth", "status", "watch", "quit"})
+            self.assertEqual(call.kwargs["default"], "status")
+        self.assertEqual(self.budget.used(), work_link.Attempts(5, 1))
         self.network.vpn_down.assert_not_called()
         self.network.vpn_up.assert_not_called()
+
+    def test_esc_at_reset_prompt_exits_without_reopening_menu(self):
+        self.network.probe.return_value = False
+        self.budget.write(work_link.Attempts(2, 2))
+        prompt = Mock()
+        prompt.confirm.return_value = None
+        self.assertEqual(self.cli(prompt=prompt)[0], 1)
+        self.assertTrue(prompt.confirm.call_args.kwargs["esc_aborts"])
+        prompt.select.assert_not_called()
+        self.assertEqual(self.budget.used(), work_link.Attempts(2, 2))
 
     def test_interactive_healthy_menu_runs_only_the_selected_action(self):
         prompt = Mock()
 
         def select(question, items, default):
-            self.assertEqual(default, "quit")
             self.assertEqual(set(dict(items)), {"reconnect", "reload-driver", "status", "watch", "quit"})
             self.assertIsNone(self.service.activity)
+            if prompt.select.call_count == 2:
+                self.assertEqual(default, "status")
+                return "quit"
+            self.assertEqual(default, "quit")
             self.network.vpn_down.assert_not_called()
             return "reconnect"
 
         prompt.select.side_effect = select
         self.assertEqual(self.cli(prompt=prompt)[0], 0)
+        self.assertEqual(prompt.select.call_count, 2)
         prompt.confirm.assert_not_called()
         self.network.vpn_down.assert_called_once_with("VPN")
         self.network.uplink_up.assert_called_once()
+
+    def test_interactive_status_repeats_once_per_selection_and_refreshes_options(self):
+        self.network.probe.side_effect = [True, False, True]
+        prompt = Mock()
+        prompt.select.side_effect = ["status", "status", None]
+        code, output = self.cli(prompt=prompt)
+        self.assertEqual(code, 0)
+        self.assertEqual(output.count("Checking internal HTTPS…"), 3)
+        self.assertEqual(self.network.probe.call_count, 3)
+        self.assertEqual([call.kwargs["default"] for call in prompt.select.call_args_list],
+                         ["quit", "status", "status"])
+        self.assertEqual(["connect" in dict(call.args[1]) for call in prompt.select.call_args_list],
+                         [False, True, False])
+        self.network.vpn_up.assert_not_called()
+
+    def test_interactive_failed_reconnect_can_be_followed_by_status(self):
+        self.network.vpn_down.return_value = False
+        prompt = Mock()
+        prompt.select.side_effect = ["reconnect", "status", "quit"]
+        code, output = self.cli(prompt=prompt)
+        self.assertIn("VPN deactivation failed.", output)
+        self.assertEqual(code, 0)
+        self.assertEqual(prompt.select.call_count, 3)
+        self.network.vpn_down.assert_called_once()
+        self.assertEqual(self.network.probe.call_count, 2)
+
+    def test_interactive_status_offers_reset_when_access_becomes_blocked(self):
+        self.budget.write(work_link.Attempts(2, 2))
+        self.network.probe.side_effect = [True, False, False]
+        prompt = Mock()
+        prompt.select.side_effect = ["status", "status", "quit"]
+        prompt.confirm.return_value = False
+        self.assertEqual(self.cli(prompt=prompt)[0], 1)
+        prompt.confirm.assert_called_once()
+        self.assertEqual(prompt.select.call_count, 3)
+        self.assertEqual(self.budget.used(), work_link.Attempts(2, 2))
 
     def test_interactive_unavailable_menu_can_quit_before_dialling(self):
         self.network.probe.return_value = False
@@ -629,7 +686,7 @@ class ServiceTest(unittest.TestCase):
         self.network.probe.return_value = False
         self.budget.write(work_link.Attempts(1, 1))
         prompt = Mock()
-        prompt.select.return_value = "connect --ask"
+        prompt.select.side_effect = ["connect --ask", "status", "quit"]
         prompt.confirm.return_value = True
 
         def rejected(profile, uplink, password, reserve):
@@ -639,8 +696,11 @@ class ServiceTest(unittest.TestCase):
         self.network.vpn_up.side_effect = rejected
         with patch.object(work_link, "credentials", return_value="fake credential") as credentials:
             code, output = self.cli(prompt=prompt)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
         self.assertIn("VPN rejected the login", output)
+        self.assertIn("Authentication attempts reset.", output)
+        self.assertEqual(prompt.select.call_count, 3)
+        self.assertEqual(self.network.probe.call_count, 3)
         credentials.assert_called_once_with(None, True)
         prompt.confirm.assert_called_once()
         self.network.vpn_up.assert_called_once()
@@ -650,7 +710,7 @@ class ServiceTest(unittest.TestCase):
         self.budget.write(work_link.Attempts(1, 0))
         self.keeper.rejected = True
         prompt = Mock()
-        prompt.select.return_value = "reset-auth"
+        prompt.select.side_effect = ["reset-auth", "quit"]
         prompt.confirm.return_value = True
         command = self.service.command
 
@@ -672,6 +732,7 @@ class ServiceTest(unittest.TestCase):
         self.budget.write(work_link.Attempts(2, 2))
         prompt = Mock()
         prompt.confirm.return_value = True
+        prompt.select.side_effect = ["quit"]
         send = work_link.send
 
         def legacy_send(peer, kind, *values):
@@ -881,6 +942,21 @@ class ServiceTest(unittest.TestCase):
                 self.service.followers.remove(server)
                 self.service.recent.pop()
 
+    def test_interrupting_local_watcher_disconnects_followers_before_return_to_menu(self):
+        client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with client, server, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind("")
+            listener.listen()
+            client.settimeout(1)
+            work_link.send(client, "status", None, False, True)
+            self.service.handle(server)
+            self.assertIn(server, self.service.followers)
+            self.service.watch = Mock(side_effect=KeyboardInterrupt)
+            with self.assertRaises(KeyboardInterrupt):
+                self.service.run(listener)
+            self.assertEqual(client.recv(1), b"")
+            self.assertFalse(self.service.followers)
+
     def test_only_absent_service_falls_back(self):
         def load_config(path):
             self.assertIn("Loading HTTPS probes from the keyring…", output.getvalue())
@@ -941,21 +1017,46 @@ class InteractiveTest(StandaloneTest):
 
     def test_selected_connect_rechecks_access_and_reuses_loaded_configuration(self):
         self.network.probe.side_effect = [False, True]
-        self.prompt.select.return_value = "connect"
+        self.prompt.select.side_effect = ["connect", "quit"]
         self.assertEqual(self.cli(), 0)
         options = dict(self.prompt.select.call_args.args[1])
         self.assertIn("status --follow", options)
+        self.assertNotIn("connect", options)
         self.assertNotIn("reset-auth", options)
+        self.assertEqual(self.prompt.select.call_count, 2)
         self.assertEqual(self.network.probe.call_count, 2)
         self.network.vpn_up.assert_not_called()
 
     def test_standalone_reset_does_not_dial(self):
         self.budget.write(work_link.Attempts(2, 2))
         self.prompt.confirm.return_value = True
+        self.prompt.select.side_effect = ["quit"]
         self.assertEqual(self.cli(), 0)
         self.prompt.confirm.assert_called_once()
         self.assertEqual(self.budget.used(), work_link.Attempts())
         self.network.vpn_up.assert_not_called()
+
+    def test_interrupted_monitor_returns_to_picker_and_clears_follow_flag(self):
+        self.network.probe.side_effect = [False, False, True]
+        self.network.wait.side_effect = KeyboardInterrupt
+        self.prompt.select.side_effect = ["status --follow", "quit"]
+        self.assertEqual(self.cli(), 0)
+        self.network.wait.assert_called_once()
+        self.assertEqual(self.prompt.select.call_count, 2)
+        self.assertNotIn("connect", dict(self.prompt.select.call_args.args[1]))
+        self.network.vpn_up.assert_not_called()
+
+    def test_failed_standalone_action_returns_to_picker(self):
+        self.network.probe.return_value = True
+        self.network.uplink_up.side_effect = ValueError("Uplink lost after VPN deactivation.")
+        self.prompt.select.side_effect = ["reconnect", "quit"]
+        self.assertEqual(self.cli(), 1)
+        self.assertEqual(self.prompt.select.call_count, 2)
+        before, after = self.prompt.select.call_args_list
+        self.assertNotIn("connect", dict(before.args[1]))
+        self.assertIn("connect", dict(after.args[1]))
+        self.assertIn("connect --ask", dict(after.args[1]))
+        self.network.vpn_down.assert_called_once()
 
     def test_piped_input_skips_prompt_and_never_confirms_reset(self):
         self.budget.write(work_link.Attempts(2, 2))

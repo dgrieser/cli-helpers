@@ -2050,13 +2050,16 @@ def password(question='Password:'):
     return output if status == 0 else None
 
 
-def confirm(question, default=False):
+def confirm(question, default=False, *, esc_aborts=False):
     """True for "yes", False for "no", None when aborted (Ctrl-D): question gets
     " [Y/n]:" (default True) or " [y/N]:" appended. y/yes and n/no in any case,
-    an empty answer is the default; anything else asks again."""
+    an empty answer is the default; anything else asks again. Set esc_aborts
+    to let Esc abort an interactive confirmation, even with text entered."""
+    label = question + (' [Y/n]:' if default else ' [y/N]:')
     while True:
-        status, output = run(['--single-line', '--prompt', question + (' [Y/n]:' if default else ' [y/N]:')])
-        if status != 0:
+        # With no candidates the completion editor is a single line with Esc enabled.
+        output = complete(label, []) if esc_aborts else input_line(label)
+        if output is None:
             return None
         answer = output.strip().lower()
         if not answer:
