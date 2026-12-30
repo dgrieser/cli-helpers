@@ -40,6 +40,10 @@ EXTENSION_ZIPDIR ?= /tmp
 SHAREDDIR := lib/cli-helpers
 SHARED := lib-desktop lib-clipboard lib-curl gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config review-agents review-models.json review_comments.py review_assessment.py review_watch.py opencode-mittwald-models pip-packages chrome-profile chrome_helpers.py claude_browser.py browser-audio-record.js codex-argv0.mjs \
 	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview clip-plugins open_confirm.py
+# Query the filesystem when the recipe starts. Make can cache a directory
+# listing from before the notice prerequisite staged the optional files.
+NOTICE_FILES := cli-notice cli-notice.LICENSE cli_notice.py lib-notice
+INSTALL_SHARED = $(SHARED) $(shell test -x "$(SHAREDDIR)/cli-notice" && echo $(NOTICE_FILES))
 # the app definitions of app-shortcut, one YAML file per app
 APPSHORTCUTS := $(notdir $(wildcard $(SHAREDDIR)/app-shortcuts/*.yaml))
 # the data folders: the Ptyxis and Terminator files of launcher-terminal, the glow
@@ -81,6 +85,7 @@ list:
 	@printf '  sudo make setup-dirs          Create the install folders as root:$(INSTALL_GROUP), group-writable (once)\n'
 	@printf '  make extension-zip            Package the GNOME extension\n'
 	@printf '  make update                   Run updater (pass options with UPDATE_ARGS="...")\n'
+	@printf '  make notice                   Stage cli-notice (set NOTICE_VERSION or NOTICE_ARCHIVE)\n'
 	@printf '  make agent-instructions       Regenerate CLAUDE.md, AGENTS.md and the comment style of the skills\n'
 	@printf '  make install-gnome-extension  Install the packaged GNOME extension (skipped without GNOME)\n'
 	@printf '  sudo make install-completions Install bash completion for all commands\n'
@@ -121,6 +126,14 @@ setup-dirs:
 		mkdir -p "$$dir" && chown root:"$(INSTALL_GROUP)" "$$dir" && chmod g+w "$$dir" || exit 1; \
 	done
 
+.PHONY: notice
+notice:
+	python3 $(SHAREDDIR)/install-notice
+
+ifneq ($(filter notice,$(MAKECMDGOALS)),)
+install install-links list-install: notice
+endif
+
 update:
 	./updater $(UPDATE_ARGS)
 
@@ -150,7 +163,7 @@ install: check-dirs agent-instructions
 		install -m 0755 "$$script" "$(DESTDIR)$(BINDIR)/$$script"; \
 		sed -i 's#/usr/local/lib/cli-helpers#$(LIBDIR)#g' "$(DESTDIR)$(BINDIR)/$$script"; \
 	done
-	for shared in $(SHARED); do \
+	for shared in $(INSTALL_SHARED); do \
 		install -m 0755 "$(SHAREDDIR)/$$shared" "$(DESTDIR)$(LIBDIR)/$$shared"; \
 	done
 	[ -d "$(DESTDIR)$(LIBDIR)/app-shortcuts" ] || mkdir -p "$(DESTDIR)$(LIBDIR)/app-shortcuts"
@@ -196,7 +209,7 @@ install-links: check-dirs agent-instructions
 	for script in $(SCRIPTS); do \
 		ln -sfn "$(REPO_DIR)/$$script" "$(DESTDIR)$(BINDIR)/$$script"; \
 	done
-	for shared in $(SHARED); do \
+	for shared in $(INSTALL_SHARED); do \
 		ln -sfn "$(REPO_DIR)/$(SHAREDDIR)/$$shared" "$(DESTDIR)$(LIBDIR)/$$shared"; \
 	done
 	[ -d "$(DESTDIR)$(LIBDIR)/app-shortcuts" ] || mkdir -p "$(DESTDIR)$(LIBDIR)/app-shortcuts"
@@ -406,7 +419,7 @@ uninstall: uninstall-agent-session-timer
 	for script in $(SCRIPTS) $(LINKS); do \
 		rm -f "$(DESTDIR)$(BINDIR)/$$script"; \
 	done
-	for shared in $(SHARED); do \
+	for shared in $(SHARED) $(NOTICE_FILES); do \
 		rm -f "$(DESTDIR)$(LIBDIR)/$$shared"; \
 	done
 	for app in $(APPSHORTCUTS); do \
@@ -449,7 +462,7 @@ list-install:
 	@printf 'Scripts -> %s\n' "$(DESTDIR)$(BINDIR)"
 	@printf '%s\n' $(SCRIPTS) $(LINKS) | sed 's/^/  /'
 	@printf 'Shared -> %s\n' "$(DESTDIR)$(LIBDIR)"
-	@printf '%s\n' $(SHARED) | sed 's#^#  $(SHAREDDIR)/#'
+	@printf '%s\n' $(INSTALL_SHARED) | sed 's#^#  $(SHAREDDIR)/#'
 	@printf 'Python modules -> %s (on sys.path via %s)\n' "$(DESTDIR)$(PYTHONDIR)" "$(DESTDIR)$(PTHFILE)"
 	@printf '%s\n' $(MODULES) | sed 's#^#  #;s#$$#.py#'
 ifeq ($(ENABLE_GNOME_EXTENSION),0)

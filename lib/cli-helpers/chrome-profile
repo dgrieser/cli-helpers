@@ -19,8 +19,14 @@ import time
 import uuid
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+helpers = Path(__file__).resolve().parent
+sys.path.insert(0, str(helpers))
 from chrome_helpers import chrome_running, user_data_dir  # noqa: E402
+
+
+notice = None
+if (helpers / "cli_notice.py").is_file():
+    import cli_notice as notice
 
 
 # Chrome stores times as microseconds since 1601-01-01
@@ -28,12 +34,21 @@ CHROME_EPOCH_OFFSET = 11644473600
 RUNNING = 3
 
 
-def log(message):
-    print(message, file=sys.stderr)
+def log(message, *, error=False):
+    global notice
+    if notice and notice.available():
+        try:
+            emit = notice.error if error else notice.info
+            emit(message)
+            return
+        except (OSError, RuntimeError, ValueError):
+            # Keep applying the profile if the optional renderer cannot run.
+            notice = None
+    print(f"ERROR: {message}" if error else message, file=sys.stderr)
 
 
 def fail(message):
-    log(f"ERROR: {message}")
+    log(message, error=True)
     sys.exit(1)
 
 

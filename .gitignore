@@ -1,2 +1,7 @@
 __pycache__
 *.swp
+# Local files from the verified cli-notice release archive
+/lib/cli-helpers/cli-notice
+/lib/cli-helpers/cli-notice.LICENSE
+/lib/cli-helpers/cli_notice.py
+/lib/cli-helpers/lib-notice

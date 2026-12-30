@@ -1,0 +1,61 @@
+"""Install a verified cli-kit release into the checkout for make install."""
+import hashlib
+import io
+import os
+from pathlib import Path
+import platform
+import re
+import tarfile
+from tempfile import TemporaryDirectory
+from urllib.request import urlopen
+
+
+def release():
+    version = os.getenv("NOTICE_VERSION")
+    archive = os.getenv("NOTICE_ARCHIVE")
+    if bool(archive) == bool(version):
+        raise SystemExit("Set either NOTICE_VERSION=vX.Y.Z or NOTICE_ARCHIVE=/path/to/cli-notice-....tar.gz")
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "armv7"}.get(machine, machine)
+    suffix = f"-{system}-{arch}.tar.gz"
+    if archive:
+        path = Path(archive)
+        if not path.name.startswith("cli-notice-") or not path.name.endswith(suffix):
+            raise SystemExit(f"Expected a cli-notice archive ending in {suffix}")
+        return path.name, path.read_bytes(), path.with_name("checksums.txt").read_text()
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
+        raise SystemExit("Expected a release tag such as v1.2.3")
+    name = f"cli-notice-{version[1:]}{suffix}"
+    base = f"https://github.com/mittwald/cli-kit/releases/download/{version}/"
+    with urlopen(base + "checksums.txt", timeout=30) as response:
+        checksums = response.read().decode()
+    with urlopen(base + name, timeout=60) as response:
+        return name, response.read(), checksums
+
+
+def main():
+    name, data, checksums = release()
+    digest = hashlib.sha256(data).hexdigest()
+    if not any(line.split() == [digest, name] for line in checksums.splitlines()):
+        raise SystemExit(f"Missing or mismatched SHA-256 checksum for {name}")
+
+    directory = Path(__file__).resolve().parent
+    with TemporaryDirectory(dir=directory) as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        # Copy only the expected regular files. Never follow links from the archive.
+        files = []
+        for source in ("LICENSE", "lib-notice", "cli_notice.py", "cli-notice"):
+            member = archive.getmember(source)
+            if not member.isfile():
+                raise SystemExit(f"Expected a regular file for {source}")
+            dest = Path(tmp) / ("cli-notice.LICENSE" if source == "LICENSE" else source)
+            dest.write_bytes(archive.extractfile(member).read())
+            dest.chmod(0o755 if source == "cli-notice" else 0o644)
+            files.append(dest)
+        for file in files:
+            file.replace(directory / file.name)
+    print(f"Staged {name}")
+
+
+if __name__ == "__main__":
+    main()

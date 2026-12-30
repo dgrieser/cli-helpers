@@ -1225,6 +1225,50 @@ vish /usr/local/bin/some-command
 
 ## Color and Terminal Text Styling
 
+### Shared notices for Bash and Python
+
+`vim-fzf` and `chrome-profile` can use the same notices as
+[cli-kit](https://github.com/mittwald/cli-kit). Both work with their usual
+diagnostics when the optional package is absent. Normal installation stays
+offline. To enable notices, choose a [release](https://github.com/mittwald/cli-kit/releases)
+with a cli-notice archive for your platform and set `NOTICE_VERSION` to its
+exact tag. To use a local archive, put the matching `checksums.txt` beside it
+and set `NOTICE_ARCHIVE` instead.
+
+```bash
+make notice NOTICE_VERSION=vX.Y.Z
+# Or use an archive you already downloaded
+make notice NOTICE_ARCHIVE=/path/to/cli-notice-X.Y.Z-linux-amd64.tar.gz
+make install  # or make install-links
+```
+
+`make notice` verifies SHA-256 and stages the executable, license and both
+bindings together in `lib/cli-helpers`. It needs Python 3 and no Go toolchain.
+Use the archive only from a trusted source. The checksum detects corruption.
+The first log call starts a private renderer that the script reuses for
+subsequent messages. Output goes to stderr.
+
+```bash
+export CLI_NOTICE_THEME=bar CLI_NOTICE_SCHEME=pastel
+source lib/cli-helpers/lib-notice
+notice_info "Reading " path "$HOME/data.csv"
+notice_ok "Saved " detail 12 text " rows"
+notice_close
+```
+
+```bash
+PYTHONPATH=lib/cli-helpers python3 - <<'PYTHON'
+import cli_notice as notice
+notice.info("Reading ", notice.path("data.csv"))
+notice.warn("Retry at ", notice.time("09:30"))
+PYTHON
+```
+
+Use `/usr/local/lib/cli-helpers` as the library directory after installation
+with the default prefix. In Bash save background job PIDs before logging
+and call `notice_close` before a bare `wait`. The archive README describes
+all levels, value roles and settings.
+
 ### `color-parse`
 Converts a color/style specification into ANSI escape codes, optionally wrapping supplied text (or piped stdin) with the codes and a trailing reset; supports named colors, 256-color indices, hex (`#rrggbb` / `0xrgb`), `rgb(...)`, `fg=`/`bg=` keys, text styles, and `raw(...)` passthrough codes.
 
