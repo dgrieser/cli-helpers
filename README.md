@@ -1227,20 +1227,21 @@ vish /usr/local/bin/some-command
 
 ### Shared notices for Bash and Python
 
-`vim-fzf` and `chrome-profile` can use the same notices as
-[cli-kit](https://github.com/mittwald/cli-kit). Both work with their usual
-diagnostics when the optional package is absent. Normal installation stays
-offline. To enable notices, choose a [release](https://github.com/mittwald/cli-kit/releases)
-with a cli-notice archive for your platform and set `NOTICE_VERSION` to its
-exact tag. To use a local archive, put the matching `checksums.txt` beside it
-and set `NOTICE_ARCHIVE` instead.
+`vim-fzf` and `chrome-profile` use the shared renderer from
+[cli-kit v0.18.0](https://github.com/mittwald/cli-kit/releases/tag/v0.18.0)
+when installed. Both keep their usual diagnostics if the renderer is missing
+or fails. Run `make notice` to download the platform archive and verify it
+against the [pinned checksums](lib/cli-helpers/cli-notice-v0.18.0.sha256).
+The normal install targets use the staged files and stay offline.
 
 ```bash
-make notice NOTICE_VERSION=vX.Y.Z
-# Or use an archive you already downloaded
-make notice NOTICE_ARCHIVE=/path/to/cli-notice-X.Y.Z-linux-amd64.tar.gz
+make notice
 make install  # or make install-links
 ```
+
+To select another release, set `NOTICE_VERSION` to its exact tag. To use a
+local archive, set `NOTICE_ARCHIVE` to its path. In either case the installer
+uses the `checksums.txt` published alongside that archive.
 
 `make notice` verifies SHA-256 and stages the executable, license and both
 bindings together in `lib/cli-helpers`. It needs Python 3 and no Go toolchain.

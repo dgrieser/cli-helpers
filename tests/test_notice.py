@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -55,6 +56,44 @@ def test_bad_checksum_preserves_existing_files(checkout):
     assert result.returncode and b"SHA-256" in result.stderr
     assert (checkout / LIB / "cli-notice").read_bytes() == b"installed"
     assert not (checkout / LIB / "lib-notice").exists()
+
+
+def test_default_download_uses_pinned_checksum(checkout, monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    archive = stage_archive(checkout)
+    name = archive.name.replace("1.2.3", "0.18.0")
+    url = f"https://github.com/mittwald/cli-kit/releases/download/v0.18.0/{name}"
+    installer = checkout / LIB / "install-notice"
+    manifest = installer.with_name("cli-notice-v0.18.0.sha256")
+    assert name in manifest.read_text()
+
+    def download(request, timeout):
+        assert request == url
+        return io.BytesIO(archive.read_bytes())
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    with pytest.raises(SystemExit, match="SHA-256"):
+        runpy.run_path(str(installer), run_name="__main__")
+    assert not (checkout / LIB / "cli-notice").exists()
+    manifest.write_text((checkout / "checksums.txt").read_text().replace(archive.name, name))
+    runpy.run_path(str(installer), run_name="__main__")
+    assert os.access(checkout / LIB / "cli-notice", os.X_OK)
+
+
+def test_version_override_downloads_its_own_checksums(checkout, monkeypatch):
+    archive = stage_archive(checkout)
+    monkeypatch.setenv("NOTICE_VERSION", "v1.2.3")
+    base = "https://github.com/mittwald/cli-kit/releases/download/v1.2.3/"
+    responses = {base + archive.name: archive, base + "checksums.txt": checkout / "checksums.txt"}
+
+    def download(request, timeout):
+        return io.BytesIO(responses.pop(request).read_bytes())
+
+    monkeypatch.setattr("urllib.request.urlopen", download)
+    runpy.run_path(str(checkout / LIB / "install-notice"), run_name="__main__")
+    assert not responses
+    assert os.access(checkout / LIB / "cli-notice", os.X_OK)
 
 
 @pytest.mark.parametrize("target", ["install", "install-links"])

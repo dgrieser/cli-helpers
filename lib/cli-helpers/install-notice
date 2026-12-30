@@ -10,10 +10,13 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 
+DEFAULT_VERSION = "v0.18.0"
+
+
 def release():
     version = os.getenv("NOTICE_VERSION")
     archive = os.getenv("NOTICE_ARCHIVE")
-    if bool(archive) == bool(version):
+    if archive and version:
         raise SystemExit("Set either NOTICE_VERSION=vX.Y.Z or NOTICE_ARCHIVE=/path/to/cli-notice-....tar.gz")
     system = platform.system().lower()
     machine = platform.machine().lower()
@@ -24,12 +27,16 @@ def release():
         if not path.name.startswith("cli-notice-") or not path.name.endswith(suffix):
             raise SystemExit(f"Expected a cli-notice archive ending in {suffix}")
         return path.name, path.read_bytes(), path.with_name("checksums.txt").read_text()
+    version = version or DEFAULT_VERSION
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
         raise SystemExit("Expected a release tag such as v1.2.3")
     name = f"cli-notice-{version[1:]}{suffix}"
     base = f"https://github.com/mittwald/cli-kit/releases/download/{version}/"
-    with urlopen(base + "checksums.txt", timeout=30) as response:
-        checksums = response.read().decode()
+    if version == DEFAULT_VERSION:
+        checksums = Path(__file__).with_name(f"cli-notice-{version}.sha256").read_text()
+    else:
+        with urlopen(base + "checksums.txt", timeout=30) as response:
+            checksums = response.read().decode()
     with urlopen(base + name, timeout=60) as response:
         return name, response.read(), checksums
 

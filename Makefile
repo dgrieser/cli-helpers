@@ -85,7 +85,7 @@ list:
 	@printf '  sudo make setup-dirs          Create the install folders as root:$(INSTALL_GROUP), group-writable (once)\n'
 	@printf '  make extension-zip            Package the GNOME extension\n'
 	@printf '  make update                   Run updater (pass options with UPDATE_ARGS="...")\n'
-	@printf '  make notice                   Stage cli-notice (set NOTICE_VERSION or NOTICE_ARCHIVE)\n'
+	@printf '  make notice                   Download and verify the pinned cli-notice release\n'
 	@printf '  make agent-instructions       Regenerate CLAUDE.md, AGENTS.md and the comment style of the skills\n'
 	@printf '  make install-gnome-extension  Install the packaged GNOME extension (skipped without GNOME)\n'
 	@printf '  sudo make install-completions Install bash completion for all commands\n'
