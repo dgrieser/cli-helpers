@@ -2188,7 +2188,15 @@ DOCKER_MIGRATION_IMAGE="debian:stable-slim"
 
 # docker_rootless COMMAND...: runs COMMAND as the user against the rootless daemon
 docker_rootless() {
-    ${SUDO_USER} env -u DOCKER_CONTEXT "XDG_RUNTIME_DIR=/run/user/${CURRENT_USER_ID}" \
+    # sudo -i passes arguments through a login shell, which expands dollar
+    # expressions in volume labels. Pass argv directly instead.
+    local -a as_user=()
+    if [ -n "${SUDO_USER}" ]; then
+        as_user=(sudo -n -H -u "${CURRENT_USER_NAME}")
+    fi
+    "${as_user[@]}" env -u DOCKER_CONTEXT "XDG_RUNTIME_DIR=/run/user/${CURRENT_USER_ID}" \
+        "XDG_CONFIG_HOME=${updater_config_home:-${CURRENT_USER_HOME}/.config}" \
+        "DOCKER_CONFIG=${docker_cli_config:-${CURRENT_USER_HOME}/.docker}" \
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus" \
         "DOCKER_HOST=unix:///run/user/${CURRENT_USER_ID}/docker.sock" "$@"
 }
@@ -2248,7 +2256,7 @@ docker_rootless_activate() {
     local env_content="DOCKER_HOST=unix://\${XDG_RUNTIME_DIR}/docker.sock"
     local current
     # DOCKER_HOST and DOCKER_CONTEXT override the saved context that this reads
-    current="$(${SUDO_USER} env -u DOCKER_HOST -u DOCKER_CONTEXT docker context show 2>/dev/null)"
+    current="$(docker_rootless env -u DOCKER_HOST docker context show 2>/dev/null)"
     if [ "${dry_run}" -eq 1 ]; then
         [ "${current}" = "rootless" ] || echo "Would make the CLI context rootless the current one" 1>&2
         [ "$(cat "${env_file}" 2>/dev/null)" = "${env_content}" ] || echo "Would write ${env_file}" 1>&2
@@ -2306,7 +2314,7 @@ docker_volume_migrate() {
     local inspect
     local -a create_args=()
     inspect="$(docker_rootful volume inspect "${volume}")" || return 1
-    mapfile -t create_args < <(jq -r '.[0].Labels // {} | to_entries[] | "--label", "\(.key)=\(.value)"' <<< "${inspect}")
+    mapfile -d '' -t create_args < <(jq -j '.[0].Labels // {} | to_entries[] | "--label\u0000\(.key)=\(.value)\u0000"' <<< "${inspect}")
     verbose "docker volume create ${volume} (rootless)"
     docker_rootless docker volume create "${create_args[@]}" "${volume}" > /dev/null || return 1
     verbose "docker_rootful run tar -c ${volume} | docker_rootless run tar -x ${volume}"
@@ -2319,6 +2327,48 @@ docker_volume_migrate() {
         error "Failed to copy the Docker volume ${volume} (tar: ${tar_status[0]}/${tar_status[1]})"
         return 1
     fi
+}
+
+# Direct bind mounts stay on the host. Root in a rootless container has the
+# desktop user's access, including to files below a mounted directory.
+docker_bind_mounts_check() {
+    local container="${1}" mounts user gid bind path blocked
+    local -a write_check
+    mounts="$(docker_rootful inspect -f '{{json .Mounts}}' "${container}")" || return 1
+    mounts="$(jq -c '. // [] | .[] | select(.Type == "bind")' <<< "${mounts}")" || return 1
+    [ -n "${mounts}" ] || return 0
+    # Only container root maps to the desktop user. Other IDs map to subordinate
+    # IDs, and a named user depends on the image's passwd and group files.
+    user="$(docker_rootful inspect -f '{{.Config.User}}' "${container}")" || return 1
+    case "${user}" in
+        ""|0|0:0) ;;
+        *)
+            warning "Not moving to rootless Docker yet: verify the bind mounts of ${container} for container user ${user} and move or remove the container first"
+            return 2
+            ;;
+    esac
+    # Container root maps to the user's primary group without the user's
+    # supplementary groups. Check access with those credentials.
+    gid="$(id -g "${CURRENT_USER_ID}")" || return 1
+    while IFS= read -r bind; do
+        path="$(jq -er '.Source' <<< "${bind}")" || return 1
+        # Retiring the system daemon removes its socket even if it is readable.
+        if [[ "${path}" = /var/run/docker.sock || "${path}" = /run/docker.sock || "${path}" -ef /var/run/docker.sock ]]; then
+            warning "Not moving to rootless Docker yet: remove container ${container} which binds ${path}, then recreate it after migration with /run/user/${CURRENT_USER_ID}/docker.sock as the bind source"
+            return 2
+        fi
+        write_check=()
+        if jq -e '.RW' > /dev/null <<< "${bind}"; then
+            write_check=(-o '(' ! -uid "${CURRENT_USER_ID}" ! -writable ')')
+        fi
+        # Docker includes submounts in a bind mount by default.
+        if ! blocked="$(${SUDO} setpriv --reuid "${CURRENT_USER_ID}" --regid "${gid}" --clear-groups \
+            find -H "${path}" ! -type l \
+            \( ! -readable -o \( -type d ! -executable \) "${write_check[@]}" \) -print -quit)" || [ -n "${blocked}" ]; then
+            warning "Not moving to rootless Docker yet: bind mount ${path} of ${container} is missing or inaccessible to ${CURRENT_USER_NAME}. Review the bind source before migrating"
+            return 2
+        fi
+    done <<< "${mounts}"
 }
 
 # docker_rootful_migrate: copies the volumes of root's daemon into the rootless
@@ -2367,6 +2417,12 @@ docker_rootful_migrate() {
         warning "Not moving to rootless Docker yet: the containers ${running[*]} of root's daemon are running; run ${APP_NAME} docker in a terminal to stop them"
         return 2
     fi
+    # Stopped containers may also need their bind mounts on the next start.
+    local containers_list
+    containers_list="$(docker_rootful ps -aq)" || return 1
+    for container in ${containers_list}; do
+        docker_bind_mounts_check "${container}" || return $?
+    done
     # pulled before anything stops, so a failed pull leaves the containers running
     if [ "${#volumes[@]}" -gt 0 ]; then
         docker_rootful pull -q "${DOCKER_MIGRATION_IMAGE}" > /dev/null || return 1
@@ -2415,7 +2471,7 @@ docker_rootful_migrate() {
         content+="volume ${volume}"$'\n'
     done
     # which container had an anonymous volume mounted where
-    local containers_list
+    # Refresh the list since stopping an auto-remove container deletes it.
     containers_list="$(docker_rootful ps -aq)" || return 1
     for container in ${containers_list}; do
         # shellcheck disable=SC2016 # Go template variables
@@ -2493,6 +2549,9 @@ software-055-docker@dev() {
         echo "${APP_NAME}: not moving to rootless Docker (--no-config)" 1>&2
         return 0
     fi
+    # Read the login profile once. docker_rootless runs without a login shell.
+    local docker_cli_config
+    docker_cli_config="$(${SUDO_USER} printenv DOCKER_CONFIG)"
     docker_rootless_setup || return 1
     local status=0
     docker_rootful_migrate || status=$?
