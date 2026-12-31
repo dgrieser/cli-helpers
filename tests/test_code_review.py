@@ -515,6 +515,8 @@ def test_parallel_review_and_verification(repo, monkeypatch, flags, slow):
     result = run(*flags, "commit")
     assert result.returncode == 0, result.stderr
     assert result.stdout == "Verified report\n"
+    assert "[Codex] verifying findings" in result.stderr
+    assert "[Codex verification]" not in result.stderr
     args = json.loads((repo / "codex.args").read_text())
     assert args[0] == ("review-deep" if flags else "review")
     assert args == json.loads((repo / "verify.args").read_text())
@@ -532,6 +534,7 @@ def rendered_notice(level, message, color, label=""):
         return message
     env = dict(os.environ, CLI_NOTICE_COLOR="always" if color else "never",
                CLI_NOTICE_THEME="badge", CLI_NOTICE_SCHEME="pastel", CLI_NOTICE_LABEL_WIDTH="8",
+               CLI_NOTICE_INFO_ACCENTS="Codex=aqua,Claude=peach,Watch=sky,Review=slate",
                CLI_NOTICE_NO_COLON="1")
     args = ["--label", label] if label else []
     return subprocess.run([LIB / "cli-notice", level, *args, "--", message], check=True,
@@ -544,6 +547,7 @@ def rendered_notice(level, message, color, label=""):
 ])
 def test_terminal_progress(repo, monkeypatch, term, no_color, color):
     monkeypatch.setenv("TERM", term)
+    monkeypatch.delenv("CLI_NOTICE_INFO_ACCENTS", raising=False)
     monkeypatch.setenv("CLI_NOTICE_COLOR", "auto")
     if no_color is None:
         monkeypatch.delenv("NO_COLOR", raising=False)
@@ -563,6 +567,11 @@ def test_terminal_progress(repo, monkeypatch, term, no_color, color):
     else:
         for name in ("Codex", "Claude"):
             assert rendered_notice("info", "reviewing", color, name) in lines
+        if color and (LIB / "cli-notice").is_file():
+            start = rendered_notice("info", "Reviewing", True, "Review")
+            done = rendered_notice("ok", "finished in", True, "Codex")
+            assert any(line.startswith(start) for line in lines)
+            assert any(line.startswith(done) for line in lines)
         assert rendered_notice("error", "Incomplete review — failed: Claude", color, "Codex") in lines
     assert "Codex finding" in lines
 
@@ -1604,6 +1613,8 @@ def test_commit_only_watch_resumes_until_threads_addressed(remote_repo, fast_wat
     command = shlex.join([str(ROOT / "code-review"), "--deep", URL])
     result = subprocess.run(["script", "-qec", command, "/dev/null"], capture_output=True, text=True, timeout=16)
     assert "Updated report" in result.stdout, result.stdout
+    assert "reviewing updates" in result.stdout
+    assert "Claude update" not in result.stdout and "Codex update" not in result.stdout
     calls = (repo / "calls").read_text().splitlines()
     assert calls.count("update") == calls.count("claude-update") == calls.count("verify-update") == (1 if resolve else 2)
     assert calls.count("recheck") == 1
@@ -2454,7 +2465,9 @@ def test_auto_single_round(resume_request, monkeypatch, outcome):
         monkeypatch.setenv("COMMIT_ONLY", "1")
     stub(repo, "prompt-yes-no", 'echo "$1" >> "$LOG/questions"; exit 1')
     output = run_auto(repo, "--deep", "--rounds", "1", status=2 if outcome == "incomplete" else 0)
-    assert "Review assessment" in output and "Auto round 1 of 1" in output
+    plain = re.sub(r"\033\[[0-9;]*m", "", output)
+    assert "Review assessment" in output and re.search(r"Auto\s+round 1 of 1", plain)
+    assert not re.search(r"Auto\s+Auto round", plain)
     assert (repo / "tiers").read_text().splitlines() == ["review"]
     assert all("Prior work" in (repo / f"{name}.prompt").read_text() for name in ("codex", "claude"))
     assert (repo / "approved").exists() == (outcome == "clean")
@@ -2463,6 +2476,7 @@ def test_auto_single_round(resume_request, monkeypatch, outcome):
     if outcome == "clean":
         assert (repo / "approved").read_text() == head
     if outcome == "findings":
+        assert "planning actions" in output and "Codex actions" not in output
         assert "Posted " in output
         assert "Approval skipped" in output and "review has findings" in output
         assert (repo / "questions").read_text().splitlines() == ["Continue Auto for another 1 round?"]
