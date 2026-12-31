@@ -361,7 +361,7 @@ def interactive_mode(output=None, load_alias=None):
         if output not in outputs:
             cli_log.error(f"Output '{output}' not found. Available outputs:")
             for o in outputs:
-                cli_log.info(f"  {o}")
+                cli_log.text(f"  {o}")
             return
         current_output = output
     else:

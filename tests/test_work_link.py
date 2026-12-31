@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 from io import StringIO
+import os
 from pathlib import Path
 import sys
 import socket
@@ -17,6 +18,17 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 work_link = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = work_link
 loader.exec_module(work_link)
+
+
+def setUpModule():
+    settings = patch.dict(os.environ, CLI_NOTICE_THEME="line", CLI_NOTICE_COLOR="never")
+    settings.start()
+    unittest.addModuleCleanup(settings.stop)
+    os.environ.pop("CLI_NOTICE_NO_COLON", None)
+    os.environ.pop("CLI_NOTICE_LABEL_WIDTH", None)
+    if work_link.cli_log._notice:
+        work_link.cli_log._notice.close()
+        unittest.addModuleCleanup(work_link.cli_log._notice.close)
 
 
 class ConnectionPolicyTest(unittest.TestCase):
@@ -564,6 +576,7 @@ class ServiceTest(unittest.TestCase):
 
         def confirm(question, *, esc_aborts):
             self.assertIn("reset-auth", question)
+            self.assertTrue(sys.stdout.getvalue().endswith("\n\n"))
             self.assertTrue(esc_aborts)
             self.assertIsNone(self.service.activity)
             with self.budget.lock():
@@ -616,6 +629,9 @@ class ServiceTest(unittest.TestCase):
         prompt = Mock()
 
         def select(question, items, default):
+            output = sys.stdout.getvalue()
+            self.assertTrue(output.endswith("\n\n"))
+            self.assertFalse(output.endswith("\n\n\n"))
             self.assertEqual(set(dict(items)), {"reconnect", "reload-driver", "status", "watch", "quit"})
             self.assertIsNone(self.service.activity)
             if prompt.select.call_count == 2:
@@ -779,7 +795,7 @@ class ServiceTest(unittest.TestCase):
         for argv in ((), ("connect",)):
             code, output = self.cli(*argv)
             self.assertEqual(code, 0)
-            self.assertEqual(output.splitlines()[0].removeprefix("INFO: ").lstrip(), "Running  Checking internal HTTPS…")
+            self.assertEqual(output.splitlines()[0], "Running  Checking internal HTTPS…")
         self.assertEqual(before_probe, [progress, progress])
 
     def test_reconnect_reports_delayed_https_success_to_caller(self):
@@ -793,10 +809,10 @@ class ServiceTest(unittest.TestCase):
             code, output = self.cli("reconnect")
         sleep.assert_called_once_with(1)
         self.assertEqual(code, 0)
-        self.assertIn("VPN  Connecting…", output)
+        self.assertIn("    VPN  Connecting…", output.splitlines())
         self.assertNotIn("attempt", output)
         self.assertIn("Waiting  VPN connected.", output)
-        self.assertTrue(output.endswith("Ready  Internal HTTPS reachable through VPN.\n"))
+        self.assertTrue(output.endswith("  Ready  Internal HTTPS reachable through VPN.\n"))
         self.network.vpn_up.assert_called_once()
         self.network.probe.assert_called_with(self.config.probe_urls, vpn_active=True)
         self.assertEqual(self.budget.used(), work_link.Attempts())

@@ -639,19 +639,20 @@ release_record() {
 # points, showing how much is left; a slow USB stick can take minutes. The
 # flush runs in the background, so Ctrl-C still stops the script.
 flush_mounts() {
-    local pid left waited=0
+    local pid left waited=0 animate=0
     [ "${#}" -eq 0 ] && return 0
+    log_terminal animate && animate=1
     sync -f "${@}" &
     pid="${!}"
     while kill -0 "${pid}" 2>/dev/null; do
-        if [ "${waited}" -ge 2 ] && [ -t 2 ]; then
+        if (( waited >= 2 && animate )); then
             left="$(awk '/^(Dirty|Writeback):/ { kb += $2 } END { printf "%d", kb / 1024 }' /proc/meminfo)"
             printf '\r\033[KFlushing pending writes, %s MiB left ...' "${left}" 1>&2
         fi
         waited=$(( waited + 1 ))
         sleep 0.5
     done
-    [ "${waited}" -gt 2 ] && [ -t 2 ] && printf '\r\033[K' 1>&2
+    (( waited > 2 && animate )) && printf '\r\033[K' 1>&2
     wait "${pid}"
 }
 

@@ -46,8 +46,10 @@ Define small helpers for consistent messaging:
 
 Use the shared notice functions for diagnostics. Keep command results on stdout
 and write prompts and help separately. Use `log_info` for progress, `log_ok` for
-success and `log_trace` inside a verbose or dry-run check. Save `$!` before
-logging because the first message starts the renderer.
+success and `log_trace` inside a verbose or dry-run check. Use `log_label` for
+case-sensitive status labels, `log_muted` for quiet progress, `log_heading` for
+section headings and `log_text` for indented details. Save `$!` before logging
+because the first message starts the renderer.
 
 Example:
 

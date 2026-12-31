@@ -238,7 +238,7 @@ print_table() {
     local name version suite status line row system
     local -a widths=(8 7 5 6)
     local bold="" reset=""
-    if [ -t 1 ]; then
+    if log_terminal color; then
         bold=$'\033[1m'
         reset=$'\033[0m'
     fi

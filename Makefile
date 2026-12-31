@@ -30,6 +30,8 @@ HAVE_GNOME := $(shell command -v gnome-extensions >/dev/null 2>&1 && command -v 
 ENABLE_GNOME_EXTENSION ?= $(HAVE_GNOME)
 # setup.sh's sudo fallback installs these separately as the invoking user.
 INSTALL_USER_ASSETS ?= 1
+# gnome-extensions always targets the live user session, even under DESTDIR.
+MANAGE_GNOME_EXTENSIONS := $(if $(or $(DESTDIR),$(filter 0,$(INSTALL_USER_ASSETS) $(ENABLE_GNOME_EXTENSION))),0,1)
 UPDATE_ARGS ?=
 
 # the GNOME extensions, one folder each under $(EXTENSION_SRCDIR): the window
@@ -192,7 +194,7 @@ install: check-dirs agent-instructions
 		target="$$(readlink "$$link")"; \
 		ln -sfn "$$target" "$(DESTDIR)$(BINDIR)/$$link"; \
 	done
-	$(LOAD_LOG) if [ "$(INSTALL_USER_ASSETS)" != "0" ] && [ -z "$(DESTDIR)" ] && [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
+	$(LOAD_LOG) if [ "$(MANAGE_GNOME_EXTENSIONS)" = "1" ]; then \
 		if command -v gnome-extensions >/dev/null 2>&1; then \
 			for uuid in $(EXTENSION_UUIDS); do \
 				gnome-extensions enable "$$uuid" || \
@@ -237,7 +239,7 @@ install-links: check-dirs agent-instructions
 	for link in $(LINKS); do \
 		ln -sfn "$(REPO_DIR)/$$link" "$(DESTDIR)$(BINDIR)/$$link"; \
 	done
-	$(LOAD_LOG) if [ "$(INSTALL_USER_ASSETS)" != "0" ] && [ -z "$(DESTDIR)" ] && [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
+	$(LOAD_LOG) if [ "$(MANAGE_GNOME_EXTENSIONS)" = "1" ]; then \
 		if command -v gnome-extensions >/dev/null 2>&1; then \
 			for uuid in $(EXTENSION_UUIDS); do \
 				gnome-extensions enable "$$uuid" || \
@@ -268,8 +270,8 @@ extension-zip:
 
 # the zip is only built when the extension is actually going to be installed,
 # so non-GNOME systems need neither gnome-extensions nor zip
-install-gnome-extension: $(if $(filter 0,$(ENABLE_GNOME_EXTENSION)),,extension-zip)
-	$(LOAD_LOG) if [ "$(ENABLE_GNOME_EXTENSION)" = "0" ]; then \
+install-gnome-extension: $(if $(filter 1,$(MANAGE_GNOME_EXTENSIONS)),extension-zip)
+	$(LOAD_LOG) if [ "$(MANAGE_GNOME_EXTENSIONS)" = "0" ]; then \
 		log_info "Skipping GNOME extension install."; \
 	else \
 		status=0; \
@@ -457,7 +459,7 @@ uninstall: uninstall-agent-session-timer
 	if [ -z "$(DESTDIR)" ] && command -v update-desktop-database >/dev/null 2>&1; then \
 		update-desktop-database "$(DESKTOPDIR)" || true; \
 	fi
-	if [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
+	if [ "$(MANAGE_GNOME_EXTENSIONS)" = "1" ]; then \
 		for uuid in $(EXTENSION_UUIDS); do \
 			gnome-extensions uninstall "$$uuid" || true; \
 		done; \
@@ -470,7 +472,7 @@ list-install:
 	@printf '%s\n' $(SHARED) $(NOTICE_FILES) | sed 's#^#  $(SHAREDDIR)/#'
 	@printf 'Python modules -> %s (on sys.path via %s)\n' "$(DESTDIR)$(PYTHONDIR)" "$(DESTDIR)$(PTHFILE)"
 	@printf '%s\n' $(MODULES) | sed 's#^#  #;s#$$#.py#'
-ifeq ($(ENABLE_GNOME_EXTENSION),0)
+ifeq ($(MANAGE_GNOME_EXTENSIONS),0)
 	@printf 'GNOME extensions -> skipped\n'
 else
 	@printf 'GNOME extensions -> gnome-extensions install --force\n'

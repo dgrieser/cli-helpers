@@ -226,18 +226,6 @@ Takes no arguments.
 cd ~/Music/album && audio-renamer
 ```
 
-### `audio-restart`
-Restarts the user's PipeWire and WirePlumber services to recover from audio problems.
-
-**Usage:** `audio-restart`
-
-Takes no arguments.
-
-**Examples:**
-```bash
-audio-restart
-```
-
 ### `audio-segment`
 Splits an audio file into fixed-length segments using `ffmpeg` (stream copy, no re-encoding) and prints the names of the generated segment files.
 
@@ -914,26 +902,6 @@ codex-session --last
 opencode-session --print
 ```
 
-### `aish`
-Edits or creates a file or command using an AI CLI tool, runs a syntax check, and shows a diff. The CLI to run is picked with completion over `codex`, `claude` and `opencode` (default `claude`), and any other command can be typed instead.
-
-Symlinks are resolved first. If the resulting file lives inside a git repository, the AI CLI is started in that repository and edits the file in place — no temporary repository is created and nothing has to be copied back. Change detection compares `HEAD` and `git status --porcelain` against the state from before the run, so a repository that was already dirty is not mistaken for changes made by the agent. Afterwards the repository path, the current branch and `git status --short --branch` are printed and a selection asks what should happen with the repository: nothing, push the changes with `git-push` or move them to a new branch with `git-change`. Otherwise the file is copied into a temporary git repository (together with `bash-cli-instructions.md`) and copied back to the original location after the changes have been confirmed, using sudo when the target folder is not writable.
-
-**Usage:** `aish [OPTIONS] COMMAND`
-
-| Argument / Flag | Description |
-|---|---|
-| `COMMAND` | The command or file to edit. Absolute paths (`/`) and relative paths (`./`) are used directly; otherwise resolved via `which`, falling back to `/usr/local/bin/<COMMAND>`. |
-| `-h, --help` | Show the help message. |
-| `--bash-completion` | Output shell-completion candidates (flags plus every command in `PATH`). |
-
-**Examples:**
-```bash
-aish backup-single-file
-aish /usr/local/bin/my-script
-aish ./new-tool
-```
-
 ### `claude-artifact-export`
 Exports a Claude whiteboard or HTML page using desktop Google Chrome. Chrome starts off screen on a virtual display with a temporary copy of your profile. If a login or Cloudflare check blocks the export, the tool reopens that copy on your desktop so you can finish the check. It closes Chrome and removes the copy afterwards. PNG export and screenshot validation use Pillow (`python3-pil`).
 
@@ -975,30 +943,6 @@ claude-artifact-export -f json -o board.json 9VqtAfPgutH1QyxZKZ7eHj
 ### `claude-session`
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Claude CLI.
 
-### `codex-chat`
-Sends a prompt to the Codex AI CLI (run in `--full-auto exec` mode and instructed to ground answers with web search), automatically creating or resuming a per-TTY session and storing chat logs under `~/.codex-chat`.
-
-**Usage:** `codex-chat [OPTIONS] PROMPT...`
-
-| Argument / Flag | Description |
-|---|---|
-| `PROMPT...` | The prompt text to send; words are joined into a single prompt. |
-| `-h, --help` | Display the help message and exit. |
-| `-c, --clip` | Insert the current clipboard contents into the prompt; repeatable. |
-| `-f, --file <file>` | Insert the contents of a file into the prompt (use `-` for stdin); repeatable. |
-| `-r, --resume <id>` | Resume a specific session ID, overriding the current TTY session. |
-| `--print-last` | Print the most recent chat log and exit. |
-| `--print-current` | Print the current TTY session's chat log and exit. |
-| `--print-history` | Print a table of all past chat logs (ID and prompt) and exit. |
-
-**Examples:**
-```bash
-codex-chat What is the capital of France?
-codex-chat I see this error: -c What is wrong here? Maybe look at -f somefile
-cat error.log | codex-chat Can you analyze this error log? -f -
-codex-chat --print-history
-```
-
 ### `codex-session`
 Symlink to [`agent-session`](#agent-session) that only uses sessions of the Codex CLI.
 
@@ -1034,7 +978,7 @@ Without a target, the review is chosen from the state of the repository:
 2. On the default branch, as detected by `git-default` from dev-helpers: review the whole repository.
 3. On any other branch: review the changes against the default branch.
 
-Reviewer progress, commands and timings appear in muted grey below the action picker. Long agent lines end in `…` and redraw as the terminal changes width. Redirecting stderr keeps the full lines in plain text. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed.
+In a terminal, pastel badges identify each reviewer. Tool activity appears in a muted ten-line window below the action picker. Long lines end in `…` and redraw as the terminal changes width. Each active reviewer updates its elapsed time every 15 seconds. Watch replaces the countdown on one line. Completed steps stay visible and failed runs retain the last tool activity. Redirecting stderr keeps the full lines in plain text. Set `NO_COLOR=1` to disable progress colours. In a terminal, responses and comment previews use Markdown rendering with `glow` when installed.
 
 Interactive terminal titles follow the format `repo @ branch • MR !34 • Watching — code-review --deep --watch`. Request links use the source branch. Detached checkouts without a branch show the short commit ID. The request label appears only when a PR or MR is known. Only command-line flags follow `code-review`. The current prompt replaces the activity while a picker is open. On terminals that support saving titles, the previous title returns on exit, including Ctrl-C. `--print` leaves the title alone.
 
@@ -1054,6 +998,8 @@ After assessment, choose the next step.
 Both review options refresh the assessment if the request changed before selection. Both Watch options track all review threads, can publish verified comments and replies, and only resolve threads started by the authenticated user.
 
 Use `code-review --auto [URL]` to run the assessment, review, publication and Watch steps automatically in a terminal. Like Resume, Auto can discover the current branch's request and starts in an isolated checkout. It sends the assessment to both reviewers, verifies their findings, posts new comments, replies to incomplete fixes and resolves verified fixes on your own threads. It approves and exits only after a complete clean review with matching revisions and no outstanding threads or uncertain actions. Failed reviews and failed writes stop Auto.
+
+When Auto requests more work on an already resolved thread, it tracks that follow-up locally. After a new reply, a clean full review with no further comments or uncertain actions clears the follow-up without resolving the thread again. Auto reports why it skipped approval and lists any open threads or pending follow-ups.
 
 Auto and Watch publish identical actions only once per plan. If different actions target the same thread or exact file range, Auto asks the reviewer to correct the plan once in the same session. This needs no user input and costs no extra round. If the conflict persists, Auto publishes nothing, skips approval and schedules a fresh review after the quiet period, even without new activity.
 
@@ -1249,7 +1195,10 @@ make notice                          # update just the checkout
 Set `NOTICE_VERSION` to an exact tag to bypass the latest-release check, or
 set `NOTICE_ARCHIVE` to the path of a trusted local archive with its matching
 `checksums.txt` alongside it. Downloads use the release's `checksums.txt` or
-the [pinned checksums](lib/cli-helpers/cli-notice-v0.18.0.sha256) for v0.18.0.
+the pinned checksums for [v0.18.0](lib/cli-helpers/cli-notice-v0.18.0.sha256),
+[v0.19.0](lib/cli-helpers/cli-notice-v0.19.0.sha256),
+[v0.20.0](lib/cli-helpers/cli-notice-v0.20.0.sha256) and
+[v0.21.0](lib/cli-helpers/cli-notice-v0.21.0.sha256).
 When offline or if GitHub is unreachable during an automatic check, the
 installer uses the newest release in the checkout or installation. With no
 local release it skips notices. A checksum mismatch stops installation.
@@ -1266,11 +1215,34 @@ redaction and terminal detection. Set `CLI_NOTICE_THEME` to `line`, `badge`,
 `bar` or `block` and `CLI_NOTICE_SCHEME` to `default`, `muted`, `deep`, `pastel`
 or `nexus`. Set `NO_COLOR` to disable automatic coloring.
 
+For a status such as `Queued` or `Device seen`, use `log_label` in Bash or
+pass `label=` in Python. The label replaces the level name and keeps its
+original casing. The level still controls the styling. Set
+`CLI_NOTICE_NO_COLON=1` to omit the colon in line and plain output.
+`work-link` uses that setting with `CLI_NOTICE_LABEL_WIDTH=7` and
+`CLI_NOTICE_BOLD_LABELS=1` to align its status columns. Assign colors by
+role with `CLI_NOTICE_LABEL_ROLES=Wi-Fi=primary,VPN=secondary`. Both accents
+follow the active scheme.
+
+Use `log_terminal` or `cli_log.terminal()` before redirecting streams. The
+default checks for interactive input and output. Use `pretty` for a live
+display on stderr, `color` for styled stdout, `animate` for a rolling
+stderr stream, or `controls` for cursor movement without color. The
+renderer checks terminal capabilities, foreground ownership where
+available, CI settings and color preferences. Input checks that distinguish
+piped data from a keyboard are independent of styling.
+
+Use `log_heading` for bold headings, `log_muted` for quiet progress and
+`log_text` for indented details with highlighted values. These lines have
+no prefix. Python provides `cli_log.heading`, `cli_log.muted` and
+`cli_log.text`. Verbose traces keep the muted `+ ` prefix.
+
 ```bash
 export CLI_NOTICE_THEME=bar CLI_NOTICE_SCHEME=pastel
 source lib/cli-helpers/lib-log
 log_info "Reading " path "$HOME/data.csv"
 log_ok "Saved " detail 12 text " rows"
+log_label ok Saved "" path "$HOME/data.csv"
 ```
 
 ```bash
@@ -1279,6 +1251,7 @@ import cli_log
 
 cli_log.info("Reading data.csv")
 cli_log.warn("Retry at 09:30")
+cli_log.warn("Job 42", label="Queued")
 PYTHON
 ```
 
@@ -2068,6 +2041,10 @@ bump-version v42 --no-semver
 
 ### `install-git-release`
 Downloads a release artifact from a GitHub or GitLab project (resolving repository names via `git-search`, with platform/architecture-aware artifact selection for amd64, arm64, 32-bit ARM and i386), then installs a chosen binary, a `.deb` package, or a bundled application, with dry-run, post-install hooks, and renaming support.
+
+Interactive runs show release, architecture, artifact and version details
+with pastel badges. Downloads, archive extraction, apt and post-install
+commands share the [updater display](#updater). Redirected runs stay plain.
 
 **Usage:** `install-git-release [OPTIONS] PROJECT`
 
@@ -3015,6 +2992,16 @@ headless || echo "a desktop is installed"
 ### `updater`
 Updates a selectable set of system packages, desktop applications, and CLI tools using their appropriate package managers, vendor repositories, install scripts, or Git releases. With no software arguments, it processes every supported type except entries explicitly disabled in the script.
 
+In an interactive terminal, the current step and final totals use pastel
+badges. Each package command displays its last ten lines in an indented,
+muted window. Success clears the window. Failure keeps the tail visible.
+`--verbose` also prints the commands being run. Normal updates keep a plain
+log in `/var/log/updater.log`, including package lines that scrolled away.
+Dry runs leave version comparisons and proposed changes on screen.
+Redirected streams, CI,
+`TERM=dumb` and `NO_COLOR` disable the live display. Set `CLI_NOTICE_THEME`
+and `CLI_NOTICE_SCHEME` to change the defaults.
+
 **Usage:** `updater [OPTIONS] [SOFTWARE ...]`
 
 | Argument / Flag | Description |
@@ -3493,6 +3480,8 @@ The extension also keeps the monitors in `$XDG_RUNTIME_DIR/cli-helpers/monitors`
 Applies a personal set of GNOME settings for the current user with `gsettings`/`dconf`: keyboard layout and NumLock, shortcuts (no workspace, input source or window group switching keys, show desktop on Super+D, Shift+Print records the screen), dark Yaru theme and monospace font, clock and panel, mouse/touchpad, power (no suspend, no dimming), dock (layout, behavior, pinned apps: Chrome, the default terminal, Firefox, the Outlook and Teams web apps (these three looked up with `app-shortcut --entry`, as the shortcuts `terminal`, `outlook` and `teams` find them), Slack, Sublime Text, Files and Settings > Displays), Files (list view columns, icon captions; with a nautilus-python extension, Shift+Delete asks with Cancel focused and then moves to the trash like Delete, which does not ask, and the dialogs confirming a permanent delete or emptying the trash focus Cancel; in these dialogs Tab goes from Cancel straight to Delete) and hidden files in the GTK 4 file chooser, extensions (no desktop icons, tiling assistant), Ptyxis, and app settings of Evolution, Evince, Meld, gedit and Drawing. The pinned apps replace what is pinned, in that order; GNOME skips one that is not installed. The dock leaves out apps hidden from the app grid, as the panels of Settings are, so Displays gets a copy of its entry in `~/.local/share/applications` that shows it (also in the app grid), written again on every run. Refuses to run as root, since that would change root's settings. Run it with `make gnome-settings`.
 
 `updater desktop-apps` installs GNOME Sushi and Eye of GNOME. In Files, press **Space** to preview a selection, use the arrow keys to move through the current view, and press **Space** again to close the preview.
+
+For HEIC photos, the same step installs the image loader (`heif-gdk-pixbuf`), Files thumbnailer (`heif-thumbnailer`) and, where packaged separately, the HEVC decoder (`libheif-plugin-libde265`) via APT. Files can remember failed attempts from before the decoder was installed. If a photo opens but still lacks a thumbnail, check for `thumbnail::failed` with `gio info -a 'thumbnail::*' photo.heic`.
 
 For double-clicks, `gnome-apply-settings` enables **Match Files sort order** in Eye of GNOME. When a gallery opens, Next and Previous follow the local folder's saved sort column and direction for name, size, type, or date modified, accessed or created. Downloads defaults to newest first. Reopen the gallery after changing the order in Files. Search rankings, remote folders and selections across folders are outside the plugin's scope.
 

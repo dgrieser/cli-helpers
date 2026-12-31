@@ -36,8 +36,9 @@ fi
 create_editable_diff() {
     local src="${1}"
     local dest="${2}"
-    local tmp_file=$(mktemp)
-    
+    local tmp_file
+    tmp_file=$(mktemp) || return 1
+
     meld "${src}" "${dest}" -o "${tmp_file}" &>/dev/null
     echo "${tmp_file}"
 }
@@ -53,13 +54,13 @@ exec 7<<<"$(find "${SOURCE_DIR}" \( -type f -o -type l \) 2>/dev/null)"
 
 while read -r -u 7 src_file; do
     prompt_for_continue=0
-    rel_path="${src_file#${SOURCE_DIR}/}"
+    rel_path="${src_file#"${SOURCE_DIR}"/}"
     dest_file="${DEST_DIR}/${rel_path}"
     if [ -L "${src_file}" ]; then
         # Handle symbolic link
-        if [ -e "${dest_file}" ]; then
-            src_file_link="$(readlink "${src_file}")"
-            dest_file_link="$(readlink "${dest_file}")"
+        src_file_link="$(readlink -- "${src_file}")" || exit 1
+        if [ -e "${dest_file}" ] || [ -L "${dest_file}" ]; then
+            dest_file_link="$(readlink -- "${dest_file}")"
 
             if [ "${src_file_link}" != "${dest_file_link}" ]; then
                 prompt_for_continue=1
@@ -72,18 +73,18 @@ while read -r -u 7 src_file; do
                 [ ${?} -eq 130 ] && exit 130
                 case ${link_choice} in
                     u)
-                        ln -sf "$(readlink "${src_file}")" "${dest_file}"
-                        log_ok "Updated symbolic link: ${dest_file}"
+                        ln -sfT -- "${src_file_link}" "${dest_file}" || exit 1
+                        log_label ok "Updated symbolic link" "" path "${dest_file}"
                         ;;
                     *)
-                        log_info "Skipped: ${src_file}"
+                        log_label info Skipped "" path "${src_file}"
                         ;;
                 esac
             fi
         else
             mkdir -p "$(dirname "${dest_file}")"
-            ln -sf "$(readlink "${src_file}")" "${dest_file}"
-            log_ok "Created symbolic link: ${dest_file}"
+            ln -sfT -- "${src_file_link}" "${dest_file}" || exit 1
+            log_label ok "Created symbolic link" "" path "${dest_file}"
         fi
     elif [ -f "${dest_file}" ]; then
         if ! diff "${src_file}" "${dest_file}" > /dev/null; then
@@ -105,25 +106,28 @@ while read -r -u 7 src_file; do
                         break
                         ;;
                     e)
-                        tmp_file=$(create_editable_diff "${src_file}" "${dest_file}")
+                        tmp_file=$(create_editable_diff "${src_file}" "${dest_file}") || exit 1
                         if [ ! -s "${tmp_file}" ]; then
                             log_warn "Edit was aborted."
                         elif diff "${tmp_file}" "${dest_file}" > /dev/null; then
-                            log_info "Files identical after editing. Skipped: ${src_file}"
+                            rm -- "${tmp_file}"
+                            log_label info Skipped "" path "${src_file}" text " (identical after editing)"
+                            break
+                        elif prompt-yes-no "Apply changes"; then
+                            if ! cp -- "${tmp_file}" "${dest_file}"; then
+                                log_error "Could not save changes. Edited copy kept at " path "${tmp_file}"
+                                exit 1
+                            fi
+                            rm -- "${tmp_file}"
+                            log_label ok "Edited and saved" "" path "${dest_file}"
                             break
                         else
-                            if prompt-yes-no "Apply changes"; then
-                                cat "{tmp_file}" > "${dest_file}"
-                                log_ok "Edited and saved: ${dest_file}"
-                                break
-                            else
-                                log_warn "Edit was aborted."
-                            fi
+                            log_warn "Edit was aborted."
                         fi
-                        rm "${tmp_file}"
+                        rm -- "${tmp_file}"
                         ;;
                     *)
-                        log_info "Skipped: ${src_file}"
+                        log_label info Skipped "" path "${src_file}"
                         break
                         ;;
                 esac

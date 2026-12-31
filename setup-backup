@@ -125,7 +125,7 @@ EOF
 }
 
 info() {
-    log_info "$1"
+    log_heading $'\n'"$1"
 }
 
 warning() {
@@ -196,7 +196,7 @@ choose_keyrings() {
     local -a files items=() checked=()
     mapfile -t files < <(find "${KEYRING_DIR}" -maxdepth 1 -type f -name '*.keyring' 2>/dev/null | sort)
     keyring_files=("${files[@]}")
-    [ "${#files[@]}" -le 1 ] || [ ! -t 0 ] && return 0
+    [ "${#files[@]}" -le 1 ] || (( ! ask_enabled )) && return 0
     default="$(cat "${KEYRING_DIR}/default" 2>/dev/null)"
     default="${KEYRING_DIR}/${default:-login}.keyring"
     [ -f "${default}" ] && checked=(--checked "${default}")
@@ -657,8 +657,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+ask_enabled=0
+log_terminal input && ask_enabled=1
 if [ -z "${folder}" ]; then
-    [ -t 0 ] || fail "No FOLDER given and no terminal to ask for one"
+    (( ask_enabled )) || fail "No FOLDER given and no terminal to ask for one"
     folder="$(choose_folder)"
     [ "${?}" -eq 130 ] && { echo 1>&2; fail "Aborted"; }
     [ -z "${folder}" ] && fail "No folder given"
@@ -666,13 +668,13 @@ fi
 folder="${folder/#\~/${HOME}}"
 [ -d "${folder}" ] || fail "No such folder: ${folder}"
 
-[ -t 0 ] && store_ssh_config
-[ -t 0 ] && store_codeium_key
+(( ask_enabled )) && store_ssh_config
+(( ask_enabled )) && store_codeium_key
 # Sublime Text writes its session (and the unsaved text) only now and then and
 # when it closes, so a running one may have newer text than the session file
 if [ -d "${SUBLIME_DIR}" ] && pgrep -x sublime_text > /dev/null 2>&1; then
     warning "Sublime Text is running, its session file may miss the latest unsaved text"
-    if [ -t 0 ]; then
+    if (( ask_enabled )); then
         while pgrep -x sublime_text > /dev/null 2>&1; do
             ask "Close Sublime Text now, then continue (no: back up the session as it is)?" || break
         done
@@ -681,7 +683,7 @@ fi
 # a running Chrome writes its databases all the time, a copy of them may be broken
 if [ -d "${CHROME_DIR}" ] && pgrep -x chrome > /dev/null 2>&1; then
     warning "Chrome is running, the copy of its profile may have broken databases"
-    if [ -t 0 ]; then
+    if (( ask_enabled )); then
         while pgrep -x chrome > /dev/null 2>&1; do
             ask "Close Chrome now, then continue (no: back up the profile as it is)?" || break
         done
@@ -710,7 +712,7 @@ backup_git "${backup}"
 
 if [ "${#failed[@]}" -gt 0 ]; then
     info "Done, but these failed:"
-    log_error "$(printf '  %s\n' "${failed[@]}")"
+    log_text "$(printf '  %s\n' "${failed[@]}")"
     exit 1
 fi
 info "Done, it holds private keys, the keyring files, the Chrome profile and the agent sessions: keep it somewhere safe"

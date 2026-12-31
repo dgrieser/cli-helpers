@@ -130,7 +130,7 @@ FIREFOX_LEGACY_TLS_PREFS=(
 failed=()
 
 info() {
-    log_info "$1"
+    log_heading $'\n'"$1"
 }
 
 warning() {
@@ -187,7 +187,7 @@ run_updater() {
 finish() {
     if [ "${#failed[@]}" -gt 0 ]; then
         info "Done, but these failed or were skipped, see /var/log/updater.log:"
-        log_error "$(printf '  %s\n' "${failed[@]}")"
+        log_text "$(printf '  %s\n' "${failed[@]}")"
         exit 1
     fi
     info "Done"
@@ -1598,7 +1598,7 @@ while [ "${#}" -gt 0 ]; do
     shift
 done
 [ "$(id -u)" -eq 0 ] && fail "Run ${APP_NAME} as your user, it asks for sudo itself"
-[ -t 0 ] || fail "Run ${APP_NAME} in a terminal, it asks questions"
+log_terminal input || fail "Run ${APP_NAME} in a terminal, it asks questions"
 command -v python3 > /dev/null 2>&1 || fail "python3 is required for the prompts"
 
 # no desktop installed, e.g. a server or a Raspberry Pi OS Lite

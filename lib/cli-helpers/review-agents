@@ -11,6 +11,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from urllib.parse import urljoin
@@ -48,12 +49,36 @@ impact and concise fixes. If none qualify, say so. Do not edit, publish or start
 another review."""
 
 
-def progress(name, text, *, error=False):
-    line = f"[{name}] {text}"
-    if error:
-        cli_log.error(line)
-    else:
-        cli_log.info(line)
+LIVE = False
+PROGRESS_LOCK = threading.Lock()
+HEARTBEAT = 15
+
+
+def progress(name, text, *, error=False, detail=False, tick=False, done=False):
+    # Only the private picker pipe carries transient records. The terminal
+    # belongs to the foreground process, including during a menu choice.
+    with PROGRESS_LOCK:
+        if not LIVE:
+            if tick:
+                return
+            emit = cli_log.error if error else cli_log.muted
+            emit(f"[{name}] {text}")
+            return
+        if detail:
+            for row in cli_log.roll_frame(f"{name} · {text}"):
+                sys.stderr.write("\x1e+\t" + row + "\n")
+            sys.stderr.flush()
+            return
+        kind = "=" if tick else "!" if error else "-"
+        sys.stderr.write(f"\x1e{kind}{name}\t")
+        emit = cli_log.error if error else cli_log.ok if done else cli_log.info
+        emit(text, label=name)
+
+
+def heartbeat(name, start, stop):
+    action = "Verifying findings" if "verification" in name else "Reviewing"
+    while not stop.wait(HEARTBEAT):
+        progress(name, f"{action} · {time.monotonic() - start:.0f}s elapsed", tick=True)
 
 
 def events(command, prompt, env=None):
@@ -124,12 +149,12 @@ class Codex:
             item = params.get("item", {})
             kind = item.get("type")
             if method == "item/started" and kind == "commandExecution":
-                progress("Codex", item["command"])
+                progress("Codex", item["command"], detail=True)
             elif method == "item/started" and kind == "mcpToolCall":
-                progress("Codex", item["tool"])
+                progress("Codex", item["tool"], detail=True)
             elif method == "item/completed" and kind == "reasoning":
                 for text in item["summary"]:
-                    progress("Codex", text)
+                    progress("Codex", text, detail=True)
             elif method == "item/completed" and kind == "agentMessage":
                 answer = item["text"].strip()
             elif method == "item/completed" and kind == "exitedReviewMode":
@@ -164,12 +189,31 @@ def claude_command(settings):
             *(f"Bash(git {verb}:*)" for verb in GIT_READS)]
 
 
+def claude_activity(event):
+    # Only tool metadata belongs in progress, never the private prompt,
+    # tool results, assistant response or model thinking.
+    if event.get("type") == "assistant":
+        for item in event["message"]["content"]:
+            if item.get("type") == "tool_use":
+                args = item.get("input") or {}
+                detail = args.get("file_path") or args.get("pattern") or args.get("command") or ""
+                progress("Claude", f"{item['name']} {detail}".rstrip(), detail=True)
+
+
 def claude(settings, prompt):
-    command = claude_command(settings) + ["--output-format", "json"]
-    result = subprocess.run(command, input=prompt, text=True, stdout=subprocess.PIPE)
-    response = json.loads(result.stdout)
-    if result.returncode or response.get("is_error"):
-        raise RuntimeError(response.get("result") or "Claude failed")
+    command = claude_command(settings) + ["--verbose", "--output-format", "stream-json"]
+    response = None
+    try:
+        for event in events(command, prompt):
+            claude_activity(event)
+            if event["type"] == "result":
+                response = event
+    except RuntimeError as exc:
+        if response and response.get("is_error") and response.get("result"):
+            raise RuntimeError(response["result"]) from exc
+        raise
+    if not response or response.get("is_error"):
+        raise RuntimeError((response or {}).get("result") or "Claude failed")
     return response["result"]
 
 
@@ -189,6 +233,7 @@ class ClaudeSession:
         print(json.dumps(message), file=self.process.stdin, flush=True)
         for line in self.process.stdout:
             event = json.loads(line)
+            claude_activity(event)
             if event["type"] == "result":
                 if event.get("is_error"):
                     raise RuntimeError(event.get("result") or "Claude failed")
@@ -248,7 +293,7 @@ def opencode(role, prompt, variant=None, session=None, steps=None):
             params = state.get("input") or {}
             detail = (params.get("path") or params.get("filePath") or params.get("pattern")
                       or params.get("command") or state.get("status", ""))
-            progress("DeepSeek", f"{tool} {detail}")
+            progress("DeepSeek", f"{tool} {detail}", detail=True)
         elif kind == "text":
             parts.append(part["text"])
         elif kind == "error":
@@ -347,15 +392,24 @@ def review_prompt(args):
 
 
 def run_reviewer(name, reviewer, *args, **kwargs):
-    progress(name, "reviewing")
+    progress(name, "Verifying findings" if "verification" in name else "reviewing")
     start = time.monotonic()
+    stop = threading.Event()
+    timer = threading.Thread(target=heartbeat, args=(name, start, stop), daemon=True)
+    if LIVE:
+        timer.start()
     try:
-        result = reviewer(*args, **kwargs)
+        try:
+            result = reviewer(*args, **kwargs)
+        finally:
+            if LIVE:
+                stop.set()
+                timer.join()
         if isinstance(result, str):
             result = result.strip()
         if not result:
             raise RuntimeError("empty response")
-        progress(name, f"finished in {time.monotonic() - start:.1f}s")
+        progress(name, f"finished in {time.monotonic() - start:.1f}s", done=True)
         return result
     except AGENT_ERRORS as exc:
         progress(name, f"failed: {exc}", error=True)
@@ -575,11 +629,12 @@ def watch(work, args):
     baseline = work / "resume-watch.json"
     if baseline.exists():
         baseline.replace(work / "watch-state.json")
-    review_watch.wait(work, request, head, watch_progress)
+    review_watch.wait(work, request, head, watch_progress,
+                      tick=(lambda text: progress("Watch", text, tick=True)) if LIVE else None)
 
 
 def show_progress(fd, until=None):
-    if sys.stderr.isatty() and os.getenv("TERM") != "dumb" and os.get_terminal_size(2).columns:
+    if cli_log.terminal("controls"):
         # Use the same renderer as prompt-select, including in an uninstalled checkout.
         local = Path(__file__).resolve().parents[2] / "prompt"
         if local.is_file():
@@ -603,6 +658,8 @@ def show_progress(fd, until=None):
 
 
 def main():
+    global LIVE
+    LIVE = os.environ.pop("CODE_REVIEW_LIVE", "") == "1"
     if os.environ.pop("CODE_REVIEW_PROGRESS_TTY", None):
         os.environ["CLI_NOTICE_COLOR"] = "always"
     work = Path(sys.argv[1]).resolve()

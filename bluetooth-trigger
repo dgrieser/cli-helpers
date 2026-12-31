@@ -12,7 +12,7 @@ import cli_log  # noqa: E402
 
 
 def device_added(path):
-    cli_log.info("Device seen: " + path)
+    cli_log.info(path, label="Device seen")
     #device = bus.get_object('org.bluez', path)
     #properties = device.GetAll('org.bluez.Device1', dbus_interface='org.freedesktop.DBus.Properties')
     #print("Device seen: " + properties['Address'])
@@ -21,7 +21,7 @@ def device_added(path):
     #    # Add your script execution here
 
 def device_removed(path):
-    cli_log.info("Device removed: " + path)
+    cli_log.info(path, label="Device removed")
     #device = bus.get_object('org.bluez', path)
     #properties = device.GetAll('org.bluez.Device1', dbus_interface='org.freedesktop.DBus.Properties')
     #print("Device removed: " + properties['Address'])

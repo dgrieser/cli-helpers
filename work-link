@@ -194,6 +194,11 @@ class AuthBudget:
 
 class Reporter:
     def __init__(self, quiet=False):
+        # The renderer reads its settings when the first notice starts it.
+        os.environ.setdefault("CLI_NOTICE_NO_COLON", "1")
+        os.environ.setdefault("CLI_NOTICE_LABEL_WIDTH", "7")
+        os.environ.setdefault("CLI_NOTICE_BOLD_LABELS", "1")
+        os.environ.setdefault("CLI_NOTICE_LABEL_ROLES", "Running=primary,Wi-Fi=primary,VPN=secondary")
         self.quiet = quiet
         self.last = None
 
@@ -204,7 +209,7 @@ class Reporter:
             # These lines are also the result of "status". Preserve stdout for
             # callers following the connection and the menu's terminal checks.
             with redirect_stderr(sys.stdout):
-                emit(f"{label:>7}  {message}")
+                emit(" " + message, label=label)
             self.last = label, message
 
 
@@ -787,7 +792,7 @@ def helper_exit_error(command, result):
 
 def credentials(config, ask):
     if ask:
-        if not sys.stdin.isatty():
+        if not cli_log.terminal("input"):
             raise ValueError("--ask requires a terminal.")
         password = getpass("VPN password: ")
         code = getpass("One-time code: ")
@@ -1453,6 +1458,7 @@ def choose_action(prompt, healthy, used, watching, default):
         actions.append(("watch", "Start the automatic connection watcher"))
     actions.append(("quit", "Leave the connection unchanged"))
     items = [(command, f"{command:<15}  {hint}") for command, hint in actions]
+    print(flush=True)
     return prompt.select("What would you like to do?", items, default=default)
 
 
@@ -1521,6 +1527,7 @@ def interactive(args, report, budget):
                 if extensions is not None:
                     report("VPN", "The watcher may retry immediately after a reset.")
                 counts = f"VPN attempts {used.total}/{VPN_LIMIT}, possible logins {used.auth}/{AUTH_LIMIT}"
+                print(flush=True)
                 confirmed = prompt.confirm(f"Run reset-auth ({counts})?", esc_aborts=True)
                 if confirmed is None:
                     return result
@@ -1589,7 +1596,7 @@ def main():
     report = Reporter(quiet=args.quiet)
     try:
         budget = AuthBudget(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state" / NAME)
-        if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+        if len(sys.argv) == 1 and cli_log.terminal():
             return interactive(args, report, budget)
         return run_command(args, report, budget)
     except BlockingIOError:

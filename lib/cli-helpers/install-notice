@@ -16,7 +16,7 @@ from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 LATEST = "https://api.github.com/repos/mittwald/cli-kit/releases/latest"
-PINNED = "v0.18.0"
+PINNED = {"v0.18.0", "v0.19.0", "v0.20.0", "v0.21.0"}
 FILES = ("cli-notice.LICENSE", "lib-notice", "cli_notice.py", "cli-notice")
 RECEIPT = ".cli-notice-release"
 STABLE = r"v[0-9]+\.[0-9]+\.[0-9]+"
@@ -43,7 +43,7 @@ def installed_version(directory, suffix):
     # release predates receipts, so recognize its verified payloads as well.
     manifest = directory / RECEIPT
     if not manifest.is_file():
-        manifest = HERE / f"cli-notice-{PINNED}.files"
+        manifest = HERE / "cli-notice-v0.18.0.files"
     try:
         digest = fingerprint(directory)
         for line in manifest.read_text().splitlines():
@@ -69,7 +69,7 @@ def latest_version():
 def download(version, suffix):
     name = f"cli-notice-{version[1:]}{suffix}"
     base = f"https://github.com/mittwald/cli-kit/releases/download/{version}/"
-    if version == PINNED:
+    if version in PINNED:
         checksums = (HERE / f"cli-notice-{version}.sha256").read_text()
     else:
         with urlopen(base + "checksums.txt", timeout=30) as response:

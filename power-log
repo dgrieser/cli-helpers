@@ -49,9 +49,9 @@ done
 
 terminal=0
 color=0
-if [ -t 1 ]; then
+if log_terminal stdout; then
     terminal=1
-    if [ -z "${NO_COLOR+x}" ] && [ -n "${TERM:-}" ] && [ "${TERM}" != dumb ]; then
+    if log_terminal color; then
         color=1
     fi
 fi

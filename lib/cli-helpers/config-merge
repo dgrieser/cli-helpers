@@ -1033,7 +1033,7 @@ def main():
             verb = "Would update" if args.dry_run else "Updating"
             cli_log.info(f"{verb} {dst}:")
             for change in changes:
-                cli_log.info(f"  {change}")
+                cli_log.text(f"  {change}")
             if args.dry_run:
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)

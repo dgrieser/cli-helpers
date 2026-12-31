@@ -20,7 +20,7 @@ else
     files="${@}"
 fi
 
-if [ -t 0 ]; then
+if log_terminal interactive; then
     echo "(Press h for help)"
 fi
 

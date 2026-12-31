@@ -6,6 +6,11 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 
 ARRAY_PREFIXES = ("[", "@as", "@aas")
@@ -198,7 +203,7 @@ def color_enabled(color_mode: str) -> bool:
         return True
     if color_mode == "never":
         return False
-    return sys.stdout.isatty()
+    return cli_log.terminal("color")
 
 
 def pad_cell(text: str, width: int) -> str:

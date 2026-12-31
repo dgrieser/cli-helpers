@@ -142,7 +142,7 @@ ask_excludes() {
 }
 
 step() {
-    log_info "[" time "$(date +%T)" text "] [$1/$steps] $2"
+    log_heading $'\n'"[$(date +%T)] [$1/$steps] $2"
 }
 
 # add_existing PATH...: append the paths (globs already expanded) that exist to the
@@ -237,7 +237,7 @@ while [ "${#}" -gt 0 ]; do
 done
 
 if [ -z "${src}" ]; then
-    [ -t 0 ] && [ -t 2 ] || usage
+    log_terminal interactive >&2 || usage
     interactive=1
 fi
 command -v mksquashfs >/dev/null || fail "mksquashfs not found (apt install squashfs-tools)"
@@ -348,8 +348,8 @@ if [ "${default_excludes}" -eq 1 ]; then
             "${h}".local/share/JetBrains/*/caches
     done
 fi
-log_info "  homes: ${homes[*]:-none}"
-log_info "  $(wc -l < "${excl_tmp}") fixed paths"
+log_text "  homes: ${homes[*]:-none}"
+log_text "  $(wc -l < "${excl_tmp}") fixed paths"
 
 if [ "${default_excludes}" -eq 1 ] && [ "${#homes[@]}" -gt 0 ]; then
     step 2 "Finding browser/electron app caches in ~/.config, ~/.var, ~/snap"
@@ -379,13 +379,13 @@ fi
 if [ "${dry_run}" -eq 1 ]; then
     echo
     sort -u "${excl_tmp}"
-    log_info "  total: $(sort -u "${excl_tmp}" | wc -l) excluded paths"
+    log_text "  total: $(sort -u "${excl_tmp}" | wc -l) excluded paths"
     exit 0
 fi
 
 mkdir -p "$(dirname "${out}")" || fail "cannot create $(dirname "${out}")"
 sort -u "${excl_tmp}" > "${excl}"
-log_info "  total: $(wc -l < "${excl}") excluded paths (list: ${excl})"
+log_text "  total: $(wc -l < "${excl}") excluded paths (list: ${excl})"
 
 if [ "${interactive}" -eq 1 ]; then
     echo
@@ -401,8 +401,9 @@ if [ "${interactive}" -eq 1 ]; then
 fi
 
 step 4 "Building squashfs image ${out}"
-log_info "  free space: $(df -h --output=avail "$(dirname "${out}")" | tail -1 | tr -d ' ')"
-log_info "  mksquashfs first scans the whole source tree (may take minutes without output), then shows a progress bar. Log: ${log}"
+log_text "  free space: $(df -h --output=avail "$(dirname "${out}")" | tail -1 | tr -d ' ')"
+log_text "  mksquashfs first scans the whole source tree (may take minutes without output),"
+log_text "  then shows a progress bar. Log: ${log}"
 if [ -n "${compress}" ] && [ "${compress}" != "none" ]; then
     comp_args=(-comp "${compress}")
 else
@@ -418,4 +419,4 @@ mksquashfs "${src}" "${out}" "${comp_args[@]}" -b 1M \
 step 5 "Done"
 ls -lh "${out}"
 el=$((SECONDS - start))
-log_ok "$(printf 'Elapsed: %dh %02dm %02ds' $((el / 3600)) $((el % 3600 / 60)) $((el % 60)))"
+log_text "$(printf '  elapsed: %dh %02dm %02ds' $((el / 3600)) $((el % 3600 / 60)) $((el % 60)))"

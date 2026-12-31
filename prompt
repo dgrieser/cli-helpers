@@ -220,14 +220,7 @@ def truncate(text, width):
 
 
 def colors_enabled(stream):
-    if os.environ.get('NO_COLOR') is not None:
-        return False
-    if os.environ.get('TERM', '') in ('', 'dumb'):
-        return False
-    try:
-        return stream is not None and stream.isatty()
-    except (OSError, ValueError):
-        return False
+    return stream is not None and cli_log.terminal("color", stdout=stream)
 
 
 class Theme:
@@ -318,7 +311,7 @@ class Terminal:
     def size(self):
         try:
             size = os.get_terminal_size(self.out.fileno())
-            return size.columns, size.lines
+            return size.columns or 80, size.lines or 24
         except (OSError, ValueError, AttributeError):
             size = shutil.get_terminal_size(fallback=(80, 24))
             return size.columns, size.lines
@@ -497,8 +490,28 @@ class Progress:
         self.fd = fd
         self.until = until
         self.lines = deque()
+        self.details = deque(maxlen=10)
+        self.status = {}
+        self.failed = False
+        self.visible = cli_log.terminal("controls")
         self.partial = b''
         self.done = False
+
+    def append(self, raw):
+        """Private progress records carry a detail, timer or durable status."""
+        line = raw.rstrip(b'\r').decode(errors='replace')
+        if line.startswith('\x1e') and '\t' in line and len(line) > 1:
+            name, line = line[2:].split('\t', 1)
+            kind = chr(raw[1])
+            if kind == '+':
+                self.details.append(line)
+                return
+            if kind == '=':
+                self.status[name] = line
+                return
+            self.status.pop(name, None)
+            self.failed |= kind == '!'
+        self.lines.append(line)
 
     def wait(self, size, keyboard=False):
         inputs = [fd for fd in (self.fd, self.until) if fd is not None]
@@ -513,13 +526,14 @@ class Progress:
             data = os.read(self.fd, 65536)
             if not data:
                 self.fd = None
-            elif not sys.stderr.isatty():
+            elif not self.visible:
                 sys.stderr.buffer.write(data)
                 sys.stderr.buffer.flush()
             else:
                 lines = (self.partial + data).split(b'\n')
                 self.partial = lines.pop()
-                self.lines.extend(line.rstrip(b'\r').decode(errors='replace') for line in lines)
+                for line in lines:
+                    self.append(line)
         # Drain writes that preceded the completion signal. When a separate
         # signal is expected, closing the log alone must not end the picker.
         if self.until in ready and self.fd in ready:
@@ -534,12 +548,16 @@ class Progress:
     def draw(self, renderer, frame, size, cursor_col=0):
         width, rows = size
         available = max(0, rows - len(frame))
-        if len(self.lines) > available:
-            # Retire older lines to scrollback, outside the live frame.
+        room = max(0, available - len(self.status) - len(self.details))
+        if len(self.lines) > room:
+            # Only durable events move into scrollback.
             renderer.clear()
-            while len(self.lines) > available:
+            while len(self.lines) > room:
                 self.term.write(progress_line(self.lines.popleft(), width) + '\r\n')
         frame.extend(progress_line(line, width) for line in self.lines)
+        frame.extend(progress_line(line, width) for line in self.status.values() if len(frame) < rows)
+        if remaining := max(0, rows - len(frame)):
+            frame.extend(progress_line(line, width) for line in list(self.details)[-remaining:])
         if frame:
             renderer.draw(frame, cursor_line=0, cursor_col=cursor_col)
 
@@ -558,6 +576,9 @@ class Progress:
         width, _ = self.term.size()
         for line in self.lines:
             self.term.write(progress_line(line, width) + '\r\n')
+        if self.failed:
+            for line in self.details:
+                self.term.write(progress_line(line, width) + '\r\n')
         if self.partial:
             self.term.write(progress_line(self.partial.decode(errors='replace'), width))
         self.term.flush()
@@ -1430,7 +1451,7 @@ def input_with_default(default=''):
 
 
 def is_interactive():
-    return sys.__stdin__.isatty() and sys.__stdout__.isatty()
+    return cli_log.terminal(stdin=sys.__stdin__, stdout=sys.__stdout__)
 
 
 def run_single_line_mode(args, prompt, prompt_base, prompt_char, default, exit_code_pattern):
@@ -1921,7 +1942,7 @@ def main():
 
     # on a terminal both input modes get a real editor, piped input and secrets
     # keep using the plain line reader below
-    if not prompt_protected and sys.stdin is not None and sys.stdin.isatty():
+    if not prompt_protected and cli_log.terminal("input"):
         if prompt_single_line:
             run_single_line_mode(args, prompt, prompt_base, prompt_char, prompt_default, prompt_exit_code_pattern)
         else:

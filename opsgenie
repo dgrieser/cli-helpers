@@ -127,7 +127,7 @@ def load_module(name):
 
 
 def interactive():
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    return cli_log.terminal()
 
 
 # ---------- API ----------
@@ -596,7 +596,7 @@ def command_list(args):
     alerts = client.alerts(query, args.limit, args.sort)
     if args.json:
         print_json(alerts)
-    elif not sys.stdout.isatty():
+    elif not cli_log.terminal("stdout"):
         print_rows(alerts)
     elif alerts:
         print_table(alerts)
@@ -652,7 +652,7 @@ def command_note(args):
     client = Client()
     reference = args.alert or choose_alerts(client, args, "open")[0]
     text = args.text
-    if text is None and sys.stdin.isatty():
+    if text is None and cli_log.terminal("stdin"):
         text = load_module("prompt").multiline("Note (Ctrl-D sends it)")
         if text is None:
             sys.exit(1)

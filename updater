@@ -126,7 +126,7 @@ EOF
 is_interactive() {
     if [ -z "${INTERACTIVE}" ]; then
         INTERACTIVE=0
-        [ -t 0 ] && [ -t 1 ] && INTERACTIVE=1
+        log_terminal interactive && INTERACTIVE=1
     fi
     [ "${INTERACTIVE}" -eq 1 ]
 }
@@ -368,6 +368,8 @@ run_selected_software() {
     local index
     local -a queue=()
     local -A unavailable=()
+    local step started=$SECONDS
+    local completed=0 skipped=0 failed=0
 
     for group in gnome gui; do
         reason="$(group_unavailable_reason "${group}")"
@@ -378,16 +380,15 @@ run_selected_software() {
         is_install_type_selected "${item}" && queue+=("${item}")
     done
 
+    if log_pretty; then
+        log_heading "Software updates"
+        local mode="Install"
+        [ "$dry_run" -eq 0 ] || mode="Preview"
+        log_label info "$mode" "${#queue[@]} selected · ${PLATFORM}"
+    fi
     for index in "${!queue[@]}"; do
         item="${queue[${index}]}"
-        if [ "${software_disabled[${item}]}" -eq 1 ]; then
-            warning "${item} is disabled"
-            continue
-        fi
-        if [ -n "${software_needed[${item}]+ran}" ]; then
-            log_info "${APP_NAME}: ${item} was already updated for another software"
-            continue
-        fi
+        step="$((index + 1))/${#queue[@]}"
         reason="$(software_unavailable_reason "${item}")"
         for group in "${!unavailable[@]}"; do
             is_group_member "${group}" "${item}" || continue
@@ -395,29 +396,65 @@ run_selected_software() {
             [ "${group}" = "gui" ] && is_install_type_named "${item}" && continue
             reason="${unavailable[${group}]}"
         done
+        if [ "${software_disabled[${item}]}" -eq 1 ]; then
+            reason="disabled"
+        elif [ -n "${software_needed[${item}]+ran}" ]; then
+            reason="already updated for another software"
+        fi
         if [ -n "${reason}" ]; then
-            log_info "${APP_NAME}: Skipping ${item}: ${reason}"
+            ((skipped+=1))
+            if log_pretty; then
+                log_label warn Skipped "$step · " primary "$item" text " · $reason"
+            elif [ "$reason" = disabled ]; then
+                warning "${item} is disabled"
+            elif [ -n "${software_needed[${item}]+ran}" ]; then
+                log_info "${APP_NAME}: ${item} was already updated for another software"
+            else
+                log_info "${APP_NAME}: Skipping ${item}: ${reason}"
+            fi
             continue
         fi
 
-        echo 1>&2
-        log_info "${APP_NAME}: ${UPDATE_MESSAGE//%PKGNAME%/${item}}"
+        if log_pretty; then
+            local action=Updating
+            [ "$dry_run" -eq 0 ] || action=Checking
+            log_label info "$action" "$step · " primary "$item"
+        else
+            echo 1>&2
+            log_info "${APP_NAME}: ${UPDATE_MESSAGE//%PKGNAME%/${item}}"
+        fi
         selected="${item}"
         export selected
         handler="${software_handlers[${item}]}"
         release_no_build=0
         "${handler}"; status=$?
         if [ "${status}" -eq "${NO_BUILD}" ] && [ "${release_no_build}" -eq 1 ]; then
-            log_info "${APP_NAME}: Skipping ${item}: its release has no build for ${PLATFORM}"
+            ((skipped+=1))
+            if log_pretty; then
+                log_label warn Skipped "" primary "$item" text " · no build for $PLATFORM"
+            else
+                log_info "${APP_NAME}: Skipping ${item}: its release has no build for ${PLATFORM}"
+            fi
         elif [ "${status}" -ne 0 ]; then
+            ((failed+=1))
             error "Failed to update ${item}"
             update_failed=1
             if (( index + 1 < ${#queue[@]} )) && ! continue_after_failure "${item}"; then
                 error "Aborted, skipping the rest: ${queue[*]:index+1}"
+                ((skipped+=${#queue[@]} - index - 1))
                 break
             fi
+        else
+            ((completed+=1))
         fi
     done
+    if log_pretty; then
+        local level=ok label=Done
+        if (( failed )); then level=error; label=Failed; fi
+        log_text ""
+        log_label "$level" "$label" "$completed completed · $skipped skipped · $failed failed · $((SECONDS-started))s"
+        [ "$dry_run" -ne 0 ] || log_text "           " path "$LOGFILE_PATH"
+    fi
 }
 
 # continue_after_failure ITEM: whether the run goes on after ITEM failed; asked
@@ -578,7 +615,7 @@ apt_add_with_repo() {
 # apt_add_with_repo writes, e.g. teamviewer.list), so keep the local one; env, as
 # sudo drops DEBIAN_FRONTEND and an assignment after an empty SUDO is the command
 apt_get_noninteractive() {
-    LC_ALL=C ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get -y \
+    LC_ALL=C log_run ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get -y \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "${@}"
 }
 
@@ -643,8 +680,16 @@ apt_broken_sources() {
 # every apt install after it
 apt_update() {
     local output status files file
+    require_cmd apt-get || return 1
+    if log_pretty; then log_label info Sources "Refresh apt indexes"
+    else log_info "${APP_NAME}: Updating sources..."; fi
     while true; do
-        if [ "${verbose}" -eq 1 ]; then
+        if log_pretty; then
+            # Keep diagnostics for apt_broken_sources even when the tail clears.
+            output="$(LC_ALL=C notice_roll --tee -- ${SUDO} apt-get update 2>&"$_log_display")"
+            status=$?
+            [[ -z $_log_copy ]] || printf '%s\n' "$output" >&"$_log_copy"
+        elif [ "${verbose}" -eq 1 ]; then
             output="$(LC_ALL=C ${SUDO} apt-get update 2>&1 | tee /dev/stderr; exit "${PIPESTATUS[0]}")"
             status=$?
         else
@@ -670,16 +715,19 @@ apt_update() {
             verbose "${SUDO} mv -f ${file} ${file}.disabled"
             ${SUDO} mv -f "${file}" "${file}.disabled" || return 1
         done
-        log_info "${APP_NAME}: Updating sources again..."
+        if log_pretty; then log_label info Retry "Refresh apt indexes"
+        else log_info "${APP_NAME}: Updating sources again..."; fi
     done
 }
 
 apt_upgrade() {
-    require_cmd apt-get || return 1
+    apt_update || return 1
+    apt_upgrade_from_cache "$@"
+}
+
+apt_upgrade_from_cache() {
     # no packages: upgrade everything installed; otherwise install/upgrade just these
     local -a pkgs=("${@}")
-    log_info "${APP_NAME}: Updating sources..."
-    apt_update || return 1
 
     if [ "${dry_run}" -eq 0 ]; then
         if [ "${#pkgs[@]}" -gt 0 ]; then
@@ -730,10 +778,10 @@ helm_plugin_update() {
 
     if ${SUDO_USER} helm plugin list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qFx "${name}"; then
         verbose "${SUDO_USER} helm plugin update ${name}"
-        ${SUDO_USER} helm plugin update "${name}"
+        log_run ${SUDO_USER} helm plugin update "${name}"
     else
         verbose "${SUDO_USER} helm plugin install --verify=false ${url}"
-        ${SUDO_USER} helm plugin install --verify=false "${url}"
+        log_run ${SUDO_USER} helm plugin install --verify=false "${url}"
     fi
 }
 
@@ -781,7 +829,7 @@ go_install_update() {
         updates+="${name}\t${installed_version:-<unknown>}\t${version}\n"
         [ "${dry_run}" -eq 1 ] && continue
         verbose "${SUDO_USER} ${go_env[*]} ${go_cmd} install ${path}@latest"
-        ${SUDO_USER} "${go_env[@]}" "${go_cmd}" install "${path}@latest" || return 1
+        log_run ${SUDO_USER} "${go_env[@]}" "${go_cmd}" install "${path}@latest" || return 1
     done
     if [ -n "${updates}" ]; then
         echo -e "NAME\tCURRENT\tUPDATE\n${updates%\\n}" | column -t -s $'\t'
@@ -805,8 +853,17 @@ cargo_install_update() {
         fi
         # cargo install skips a crate that is already up to date
         verbose "${SUDO_USER} ${cargo_cmd} install --locked ${crate}"
-        ${SUDO_USER} "${cargo_cmd}" install --locked "${crate}" || return 1
+        log_run ${SUDO_USER} "${cargo_cmd}" install --locked "${crate}" || return 1
     done
+}
+
+# Dry runs have no log. Keep the whole proposed change visible after success.
+run_with_preview() {
+    if [ "$dry_run" -eq 1 ]; then
+        "$@"
+    else
+        log_run "$@"
+    fi
 }
 
 pip_update() {
@@ -819,7 +876,7 @@ pip_update() {
     local pip_args=()
     [ "${dry_run}" -eq 1 ] && pip_args+=("--dry-run")
     verbose "${SUDO} ${pip_packages} ${pip_args[*]} ${name} ${*}"
-    ${SUDO} "${pip_packages}" "${pip_args[@]}" "${name}" "${@}"
+    run_with_preview ${SUDO} "${pip_packages}" "${pip_args[@]}" "${name}" "${@}"
 }
 
 gnome_extension_update() {
@@ -856,7 +913,7 @@ gnome_extension_update() {
             curl_retry -fsSL "${ego_url}${download_url}" -o "${tmp_zip}" || return 1
             chmod 644 "${tmp_zip}"
             verbose "${SUDO_USER} gnome-extensions install --force ${tmp_zip}"
-            ${SUDO_USER} gnome-extensions install --force "${tmp_zip}" || return 1
+            log_run ${SUDO_USER} gnome-extensions install --force "${tmp_zip}" || return 1
         fi
     else
         log_ok "${APP_NAME}: ${uuid} ${installed_version} is up to date"
@@ -920,9 +977,9 @@ gnome_extension_from_git() {
         tmp_dir="$(${SUDO_USER} mktemp -d)" || return 1
         trap '${SUDO_USER} rm -rf "${tmp_dir}"; trap - RETURN' RETURN
         verbose "${SUDO_USER} git clone --depth 1 ${url} ${tmp_dir}"
-        ${SUDO_USER} git clone --quiet --depth 1 "${url}" "${tmp_dir}" || return 1
+        log_run ${SUDO_USER} git clone --quiet --depth 1 "${url}" "${tmp_dir}" || return 1
         verbose "${SUDO_USER} make -s -C ${tmp_dir} install"
-        ${SUDO_USER} make -s -C "${tmp_dir}" install || return 1
+        log_run ${SUDO_USER} make -s -C "${tmp_dir}" install || return 1
         commit="$(${SUDO_USER} git -C "${tmp_dir}" rev-parse HEAD)"
         echo "${commit}" | ${SUDO_USER} tee "${commit_file}" > /dev/null
     fi
@@ -950,11 +1007,11 @@ git_repo_update() {
         case "${repo}" in
             */*/*)
                 verbose "${SUDO_USER} glab repo clone https://${repo} ${dir}"
-                ${SUDO_USER} glab repo clone "https://${repo}" "${dir}" -- --quiet
+                log_run ${SUDO_USER} glab repo clone "https://${repo}" "${dir}" -- --quiet
                 ;;
             *)
                 verbose "${SUDO_USER} gh repo clone ${repo} ${dir}"
-                ${SUDO_USER} gh repo clone "${repo}" "${dir}" -- --quiet
+                log_run ${SUDO_USER} gh repo clone "${repo}" "${dir}" -- --quiet
                 ;;
         esac
         return
@@ -964,7 +1021,7 @@ git_repo_update() {
         log_warn "${APP_NAME}: ${dir} has local changes, not pulling"
         return 0
     fi
-    ${SUDO_USER} git -C "${dir}" fetch --quiet || return 1
+    log_run ${SUDO_USER} git -C "${dir}" fetch --quiet || return 1
     behind="$(${SUDO_USER} git -C "${dir}" rev-list --count HEAD..@{upstream} 2>/dev/null)"
     if [ -z "${behind}" ] || [ "${behind}" -eq 0 ]; then
         log_ok "${APP_NAME}: ${dir} is up to date"
@@ -975,7 +1032,7 @@ git_repo_update() {
         return 0
     fi
     verbose "${SUDO_USER} git -C ${dir} pull --ff-only"
-    ${SUDO_USER} git -C "${dir}" pull --ff-only --quiet
+    log_run ${SUDO_USER} git -C "${dir}" pull --ff-only --quiet
 }
 
 # user_service_disable UNIT...: stops and disables the systemd user units that
@@ -1116,7 +1173,7 @@ claude_plugins_update() {
             continue
         fi
         verbose "${SUDO_USER} ${claude_cmd} plugin marketplace add ${repo}"
-        ${SUDO_USER} "${claude_cmd}" plugin marketplace add "${repo}" < /dev/null || return 1
+        log_run ${SUDO_USER} "${claude_cmd}" plugin marketplace add "${repo}" < /dev/null || return 1
     done < <(jq -r '.extraKnownMarketplaces // {} | to_entries[] | select(.value.source.source == "github") | [.key, .value.source.repo] | @tsv' "${settings}")
 
     installed="$(jq -r '.plugins // {} | keys[]' "${installed_file}" 2>/dev/null)"
@@ -1128,7 +1185,7 @@ claude_plugins_update() {
             continue
         fi
         verbose "${SUDO_USER} ${claude_cmd} plugin install ${plugin}"
-        ${SUDO_USER} "${claude_cmd}" plugin install "${plugin}" < /dev/null || return 1
+        log_run ${SUDO_USER} "${claude_cmd}" plugin install "${plugin}" < /dev/null || return 1
     done < <(jq -r '.enabledPlugins // {} | to_entries[] | select(.value) | .key' "${settings}")
 }
 
@@ -1163,7 +1220,7 @@ repo_setup_dirs() {
     ${SUDO_USER} make -s -C "${dir}" check-dirs > /dev/null 2>&1 && return 0
     group="$(id -gn "${CURRENT_USER_NAME}")" || return 1
     verbose "${SUDO} make -s -C ${dir} setup-dirs INSTALL_GROUP=${group}"
-    ${SUDO} make -s -C "${dir}" setup-dirs "INSTALL_GROUP=${group}" > /dev/null
+    log_run ${SUDO} make -s -C "${dir}" setup-dirs "INSTALL_GROUP=${group}" > /dev/null
 }
 
 # helper_repo_update REPO [TARGET]: one of the own repos, cloned or pulled into
@@ -1182,7 +1239,7 @@ helper_repo_update() {
     repo_setup_dirs "${dir}" || return 1
     # the session bus lets the install read secrets from the keyring (secret-tool)
     verbose "${SUDO_USER} env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus make -s -C ${dir} ${target}"
-    ${SUDO_USER} env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus" make -s -C "${dir}" "${target}" > /dev/null
+    log_run ${SUDO_USER} env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus" make -s -C "${dir}" "${target}" > /dev/null
 }
 
 yazi_plugin_update() {
@@ -1206,10 +1263,10 @@ yazi_plugin_update() {
 
     for pkg in "${missing[@]}"; do
         verbose "${SUDO_USER} ya pkg add ${pkg}"
-        ${SUDO_USER} ya pkg add "${pkg}" || return 1
+        log_run ${SUDO_USER} ya pkg add "${pkg}" || return 1
     done
     verbose "${SUDO_USER} ya pkg upgrade"
-    ${SUDO_USER} ya pkg upgrade
+    log_run ${SUDO_USER} ya pkg upgrade
 }
 
 config_update() {
@@ -1474,7 +1531,7 @@ helm_repo_add() {
         return 0
     fi
     verbose "${SUDO_USER} helm repo add ${name} ${url}"
-    ${SUDO_USER} helm repo add "${name}" "${url}" > /dev/null
+    log_run ${SUDO_USER} helm repo add "${name}" "${url}" > /dev/null
 }
 
 flatpak_list_updates() {
@@ -1520,7 +1577,7 @@ flatpak_setup() {
             log_info "Would add flatpak remote flathub (${FLATHUB_REPO_URL})"
         else
             verbose "${SUDO} flatpak remote-add --system --if-not-exists flathub ${FLATHUB_REPO_URL}"
-            ${SUDO} flatpak remote-add --system --if-not-exists flathub "${FLATHUB_REPO_URL}" || return 1
+            log_run ${SUDO} flatpak remote-add --system --if-not-exists flathub "${FLATHUB_REPO_URL}" || return 1
         fi
     fi
 }
@@ -1540,23 +1597,26 @@ flatpak_update() {
         remote=""
     fi
     if [ "${dry_run}" -eq 0 ]; then
+        if log_pretty && [[ -n $pkg ]]; then
+            log_label info Flatpak "" primary "$pkg" text "${remote:+ · $remote}"
+        fi
         if [ -n "${pkg}" ]; then
             if [ -n "${ref_url}" ]; then
                 if ${SUDO_USER} flatpak list --app --columns=application 2>/dev/null | grep -qFx "${pkg}"; then
-                    ${SUDO_USER} flatpak update -y "${pkg}"
+                    log_run ${SUDO_USER} flatpak update -y "${pkg}"
                 else
                     # a flatpakref adds its remote; polkit only grants configure-remote with an
                     # interactive admin prompt, so install system-wide as root
                     verbose "${SUDO} flatpak install --system -y --from ${ref_url}"
-                    ${SUDO} flatpak install --system -y --from "${ref_url}"
+                    log_run ${SUDO} flatpak install --system -y --from "${ref_url}"
                 fi
             else
                 # --or-update: installs or updates, apps and runtimes (plugins) alike;
                 # PKG may carry a branch, e.g. org.gimp.GIMP.Plugin.GMic//3
-                ${SUDO_USER} flatpak install -y --or-update "${remote}" "${pkg}"
+                log_run ${SUDO_USER} flatpak install -y --or-update "${remote}" "${pkg}"
             fi
         else
-            ${SUDO_USER} flatpak update -y
+            log_run ${SUDO_USER} flatpak update -y
         fi
     else
         flatpak_list_updates "${pkg}"
@@ -1581,7 +1641,7 @@ curl_update() {
     require_cmd curl || return 1
     if [ "${dry_run}" -eq 0 ]; then
         verbose "curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
-        curl_script "${url}" ${SUDO_USER} "${shell[@]}" -s -- "${@}"
+        curl_script "${url}" log_run ${SUDO_USER} "${shell[@]}" -s -- "${@}"
     else
         log_trace "curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
     fi
@@ -1603,7 +1663,7 @@ nvm_load() {
 nvm_run() {
     # run as the user, so nothing in ~/.nvm ends up owned by root
     verbose "${SUDO_USER} bash -c '. ${NVM_DIR}/nvm.sh && nvm ${*}'"
-    ${SUDO_USER} bash -c '\. "${1}/nvm.sh" --no-use && shift && nvm "${@}"' bash "${NVM_DIR}" "${@}"
+    log_run ${SUDO_USER} bash -c '\. "${1}/nvm.sh" --no-use && shift && nvm "${@}"' bash "${NVM_DIR}" "${@}"
 }
 
 install_nodejs() {
@@ -1649,7 +1709,7 @@ install_nodejs() {
     if [ "${installed_nvm_version}" != "${nvm_version}" ]; then
         log_info "${APP_NAME}: Installing nvm ${installed_nvm_version} -> ${nvm_version}..."
         verbose "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh | ${SUDO_USER} bash"
-        curl_script "https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh" ${SUDO_USER} bash || return 1
+        curl_script "https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh" log_run ${SUDO_USER} bash || return 1
         nvm_load || { error "nvm not found in ${NVM_DIR} after install"; return 1; }
     fi
 
@@ -1728,8 +1788,9 @@ npm_update() {
             fi
         fi
         [ "${verbose}" -eq 1 ] && npm_args+=("--verbose")
+        log_pretty && log_label info npm "" primary "$pkg"
         [ "${verbose}" -eq 1 ] && log_trace "${sudo} npm ${npm_args[*]}"
-        ${sudo} npm "${npm_args[@]}"
+        log_run ${sudo} npm "${npm_args[@]}"
     else
         require_cmd jq || return 1
         # npm outdated lists only installed packages, so a missing one looked up to date
@@ -1804,7 +1865,13 @@ install_git_release() {
     done
     [ "${dry_run}" -eq 1 ] && install_git_args+=("--dry-run")
     [ "${dry_run}" -eq 0 ] && install_git_args+=("--yes")
-    install-git-release "${url}" "${install_git_args[@]}"
+    if log_pretty && [[ -n $_log_copy ]]; then
+        # Restore the original terminal for the child to probe. Share the
+        # already-open log pipe, never a path for a child to open as root.
+        UPDATER_LOG_FD="$_log_copy" install-git-release "$url" "${install_git_args[@]}" 1>&"$_log_stdout" 2>&"$_log_display"
+    else
+        install-git-release "${url}" "${install_git_args[@]}"
+    fi
     local status=$?
     # install-git-release exits with 4 when the release is not built for this
     # architecture
@@ -1933,7 +2000,7 @@ install_adb() {
     verbose "mkdir ${file_args[*]} -p ${git_dir}"
 	LC_ALL=C mkdir "${file_args[@]}" -p "${git_dir}"
     verbose "git clone https://github.com/M0Rf30/android-udev-rules.git ${tmp_dir}/android-udev-rules"
-    LC_ALL=C git clone "https://github.com/M0Rf30/android-udev-rules.git" "${tmp_dir}/android-udev-rules"; exit_code=$?
+    LC_ALL=C log_run git clone "https://github.com/M0Rf30/android-udev-rules.git" "${tmp_dir}/android-udev-rules"; exit_code=$?
 	[ "${exit_code}" -ne 0 ] && error "Failed to clone https://github.com/M0Rf30/android-udev-rules.git" && return 1
     (
         verbose "cd ${tmp_dir}/android-udev-rules"
@@ -1993,12 +2060,12 @@ install_adb() {
 # audio of a laptop): on a headless system it is skipped unless it is named itself.
 software-010-firmware@base() {
     require_cmd fwupdmgr || return 1
-    ${SUDO} fwupdmgr get-devices --force \
-        && ${SUDO} fwupdmgr refresh --force \
-        && ${SUDO} fwupdmgr get-updates \
+    log_run ${SUDO} fwupdmgr get-devices --force \
+        && log_run ${SUDO} fwupdmgr refresh --force \
+        && run_with_preview ${SUDO} fwupdmgr get-updates \
         || return 1
     if [ "${dry_run}" -eq 0 ]; then
-        yes | ${SUDO} fwupdmgr update
+        yes | log_run ${SUDO} fwupdmgr update
     fi
 }
 software-011-hardware@base@gui() {
@@ -2085,9 +2152,16 @@ software-033-dev-tools@dev() {
         isympy3 mkdocs oidc-agent
 }
 software-034-desktop-apps@base@gui() {
+    # Older releases bundle the HEVC decoder in libheif1. Check the refreshed
+    # package list before requesting the separate plugin for HEIC photos.
+    local -a heif=(heif-gdk-pixbuf heif-thumbnailer)
+    apt_update || return 1
+    if LC_ALL=C apt-cache policy libheif-plugin-libde265 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+        heif+=(libheif-plugin-libde265)
+    fi
     # Space in Files previews with Sushi. Eye of GNOME uses a Python plugin
     # enabled by gnome-apply-settings to follow the folder's sort order.
-    apt_upgrade eog gnome-sushi python3-gi \
+    apt_upgrade_from_cache eog gnome-sushi python3-gi "${heif[@]}" \
         evince clapper drawing vlc keepassxc dconf-editor qdirstat filezilla gitk meld gparted || return 1
     # the default apps: VLC for audio, Image Viewer for images, Sublime Text for text,
     # ssh://, tel: and webcal: links (video stays with the system's player)
@@ -2654,7 +2728,7 @@ chrome_first_start() {
     local session_env=("env" "XDG_RUNTIME_DIR=/run/user/${CURRENT_USER_ID}" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${CURRENT_USER_ID}/bus")
     [ -n "${DISPLAY}" ] && session_env+=("DISPLAY=${DISPLAY}")
     [ -n "${WAYLAND_DISPLAY}" ] && session_env+=("WAYLAND_DISPLAY=${WAYLAND_DISPLAY}")
-    if [ ! -t 0 ] || { [ -z "${DISPLAY}" ] && [ -z "${WAYLAND_DISPLAY}" ]; }; then
+    if ! is_interactive || { [ -z "${DISPLAY}" ] && [ -z "${WAYLAND_DISPLAY}" ]; }; then
         log_info "${APP_NAME}: Chrome has no profile yet: start it once, close it and run: ${APP_NAME} chrome"
         return 1
     fi
@@ -2998,7 +3072,7 @@ playwright_chromium() {
             return 0
         fi
         verbose "${user_env[*]} ${playwright} install chromium --no-shell"
-        "${user_env[@]}" "${playwright}" install chromium --no-shell || return 1
+        log_run "${user_env[@]}" "${playwright}" install chromium --no-shell || return 1
     fi
     ldd "${executable}" 2>/dev/null | grep -q "not found" || return 0
     if [ "${dry_run}" -eq 1 ]; then
@@ -3006,7 +3080,7 @@ playwright_chromium() {
         return 0
     fi
     verbose "${SUDO} env PATH=${PATH} ${playwright} install-deps chromium"
-    ${SUDO} env PATH="${PATH}" "${playwright}" install-deps chromium
+    log_run ${SUDO} env PATH="${PATH}" "${playwright}" install-deps chromium
 }
 software-185-bahn-probonio-bot@personal() {
     # uploads the Deutschland-Ticket bill to Probonio; its make install copies it to
@@ -3041,7 +3115,7 @@ software-185-bahn-probonio-bot@personal() {
         local make_cmd=("make")
         [ -n "${SUDO_USER}" ] && make_cmd=("sudo" "-n" "-u" "${CURRENT_USER_NAME}" "env" "PATH=${PATH}" "HOME=${CURRENT_USER_HOME}" "make")
         verbose "${make_cmd[*]} -C ${dir} install"
-        "${make_cmd[@]}" -C "${dir}" install || return 1
+        log_run "${make_cmd[@]}" -C "${dir}" install || return 1
         if ! secret-tool lookup service bahn-probonio-bot key bahn-username > /dev/null 2>&1; then
             log_info "${APP_NAME}: no bahn-probonio-bot credentials in the keyring yet, run: probonio-store-credentials; probonio-submit-bill --login"
         fi
@@ -3086,7 +3160,7 @@ software-210-himalaya@comms() {
     config_update jq "${CURRENT_USER_HOME}/.jq" || return 1
     if ! ${SUDO_USER} "${session_env[@]}" secret-tool lookup service himalaya account "${account}" > /dev/null 2>&1; then
         log_info "${APP_NAME}: store the password of ${account} once in the keyring:"
-        log_info "  secret-tool store --label=\"himalaya ${account}\" service himalaya account ${account}"
+        log_text "  secret-tool store --label=\"himalaya ${account}\" service himalaya account ${account}"
     fi
 }
 
@@ -3106,7 +3180,7 @@ software-250-gradia@desktop@gui() {
             log_info "Would let ${app} talk to org.freedesktop.Flatpak"
         else
             verbose "${SUDO_USER} flatpak override --user --talk-name=org.freedesktop.Flatpak ${app}"
-            ${SUDO_USER} flatpak override --user --talk-name=org.freedesktop.Flatpak "${app}" || return 1
+            log_run ${SUDO_USER} flatpak override --user --talk-name=org.freedesktop.Flatpak "${app}" || return 1
         fi
     fi
     # its settings live in the keyfile of the sandbox, not in dconf
@@ -3210,7 +3284,7 @@ software-300-threema@comms@gui() {
     [ "${dry_run}" -eq 1 ] && return 0
     # access to all files, e.g. to send attachments from anywhere (system-wide override, needs root)
     verbose "${SUDO} flatpak override --system ch.threema.threema-desktop --filesystem=host"
-    ${SUDO} flatpak override --system ch.threema.threema-desktop --filesystem=host
+    log_run ${SUDO} flatpak override --system ch.threema.threema-desktop --filesystem=host
 }
 # Files extensions in Python, e.g. safe-delete.py of gnome-apply-settings (Shift+Delete asks, then trashes; Cancel focused in delete dialogs)
 software-310-nautilus-python@base@gnome() { apt_upgrade "python3-nautilus"; }
@@ -3293,7 +3367,7 @@ opencode_auth_update() {
         | sed -n 's/^attribute\.provider = //p' | sort -u)"
     if [ -z "${providers}" ]; then
         log_info "${APP_NAME}: no opencode API keys in the keyring yet, store each once with:"
-        log_info "  secret-tool store --label=\"opencode PROVIDER\" service opencode provider PROVIDER"
+        log_text "  secret-tool store --label=\"opencode PROVIDER\" service opencode provider PROVIDER"
         return 0
     fi
     auth="{}"
@@ -3647,7 +3721,7 @@ codex_caveman_update() {
         return 0
     fi
     verbose "${npx_cmd[*]} skills add JuliusBrussee/caveman -a codex -g -y"
-    (cd /tmp && "${npx_cmd[@]}" skills add JuliusBrussee/caveman -a codex -g -y)
+    (cd /tmp && log_run "${npx_cmd[@]}" skills add JuliusBrussee/caveman -a codex -g -y)
 }
 # the ChatGPT desktop app (with Codex); its package adds the apt repo of OpenAI
 # on install, but names only amd64 there, so the latest package is compared and
@@ -3744,7 +3818,7 @@ software-445-ollama@dev() {
     bin_dir_mode="$(stat -c '%a' "${bin_dir}")" || return 1
     # the install script sets up /usr/local and the ollama systemd service, so it runs as root
     verbose "curl -fsSL https://ollama.com/install.sh | ${SUDO} sh"
-    curl_script "https://ollama.com/install.sh" ${SUDO} sh || rc=1
+    curl_script "https://ollama.com/install.sh" log_run ${SUDO} sh || rc=1
     verbose "chown ${bin_dir_owner} ${bin_dir}"
     ${SUDO} chown "${bin_dir_owner}" "${bin_dir}" || rc=1
     verbose "chmod ${bin_dir_mode} ${bin_dir}"
@@ -3779,7 +3853,7 @@ software-450-aws@dev() {
     unzip "${aws_file_path}" -d "${aws_folder_path}" || return 1
     install_args=("--install-dir" "${aws_target_parent_folder}/${aws_name}" "--bin-dir" "${aws_target_parent_folder}/bin")
     [ -d "${aws_target_parent_folder}/${aws_name}" ] && install_args+=("--update")
-    ${SUDO} "${aws_folder_path}/aws/install" "${install_args[@]}" || return 1
+    log_run ${SUDO} "${aws_folder_path}/aws/install" "${install_args[@]}" || return 1
     "${aws_target_parent_folder}/bin/${aws_name}" --version || return 1
     # the completion is a program of the AWS CLI, bash only has to call it
     completion_update aws printf 'complete -C aws_completer aws\n' || return 1
@@ -3813,8 +3887,8 @@ aws_config_update() {
                END { if (p != "") print p "\t" e }' | sort -u)"
     if [ -z "${items}" ]; then
         log_info "${APP_NAME}: no AWS access keys in the keyring yet, store each profile once with:"
-        log_info "  jq -nc '{Version: 1, AccessKeyId: env.AWS_ACCESS_KEY_ID, SecretAccessKey: env.AWS_SECRET_ACCESS_KEY}' \\"
-        log_info "    | secret-tool store --label=\"aws PROFILE\" service aws profile PROFILE endpoint URL"
+        log_text "  jq -nc '{Version: 1, AccessKeyId: env.AWS_ACCESS_KEY_ID, SecretAccessKey: env.AWS_SECRET_ACCESS_KEY}' \\"
+        log_text "    | secret-tool store --label=\"aws PROFILE\" service aws profile PROFILE endpoint URL"
         return 0
     fi
     while IFS=$'\t' read -r profile endpoint; do
@@ -3859,7 +3933,7 @@ software-460-aws-v1@dev() {
     curl_retry -sS -L "${aws_url}" -o "${aws_file_path}" || return 1
     unzip "${aws_file_path}" -d "${aws_folder_path}" || return 1
     # its shebang wants "python", which recent Ubuntu does not ship
-    ${SUDO} python3 "${aws_folder_path}/awscli-bundle/install" \
+    log_run ${SUDO} python3 "${aws_folder_path}/awscli-bundle/install" \
         -i "${aws_target_parent_folder}/${aws_name}" \
         -b "${aws_target_parent_folder}/bin/${aws_name}" \
         || return 1
@@ -4060,7 +4134,7 @@ software-552-netrchy@dev@mw() {
     local install_args=()
     [ "${dry_run}" -eq 1 ] && install_args+=("--dry-run")
     verbose "${SUDO_USER:+${SUDO_USER} }netrchy install ${install_args[*]}"
-    ${SUDO_USER} "${session_env[@]}" netrchy install "${install_args[@]}"
+    run_with_preview ${SUDO_USER} "${session_env[@]}" netrchy install "${install_args[@]}"
 }
 software-560-go-tools@dev() {
     go_install_update \
@@ -4094,7 +4168,7 @@ software-565-rustup@dev() {
             return 0
         fi
         verbose "${SUDO_USER} ${rustup_cmd} update"
-        ${SUDO_USER} "${rustup_cmd}" update
+        log_run ${SUDO_USER} "${rustup_cmd}" update
         return
     fi
     needs packages curl || return $(( $? == 3 ? 0 : 1 ))
@@ -4104,7 +4178,7 @@ software-565-rustup@dev() {
     fi
     # ~/.profile and ~/.bashrc already source ~/.cargo/env
     verbose "curl -fsSL https://sh.rustup.rs | ${SUDO_USER} sh -s -- -y --no-modify-path"
-    curl_script "https://sh.rustup.rs" ${SUDO_USER} sh -s -- -y --no-modify-path
+    curl_script "https://sh.rustup.rs" log_run ${SUDO_USER} sh -s -- -y --no-modify-path
 }
 software-570-gitlab-timelogs@dev() { cargo_install_update gitlab-timelogs; }
 # powerline_drop_cwd CONFIG: removes the stock "cwd" segment from the user's prompt
@@ -4259,6 +4333,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+log_updates_init
 loggedin_id_name="$(loggedin --id-name)" || fail "Failed to run loggedin --id-name"
 CURRENT_USER_ID="$(echo "${loggedin_id_name}" | cut -d: -f1)"
 CURRENT_USER_NAME="$(echo "${loggedin_id_name}" | cut -d: -f2)"
@@ -4313,16 +4388,20 @@ if [ "${dry_run}" -eq 0 ]; then
         ${SUDO} chown "${CURRENT_USER_NAME}":"${CURRENT_USER_NAME}" "${LOGFILE_PATH}"
     fi
     if is_interactive; then
+        if log_pretty; then
+            exec {_log_stdout}>&1
+            exec {_log_copy}> >(${SUDO_USER} tee -a "${LOGFILE_PATH}" >/dev/null)
+        fi
         exec 1> >(${SUDO_USER} tee -a "${LOGFILE_PATH}")
         exec 2> >(${SUDO_USER} tee -a "${LOGFILE_PATH}" 1>&2)
-        log_info "Running ${APP_NAME} in interactive mode..."
+        log_pretty || log_info "Running ${APP_NAME} in interactive mode..."
     else
         exec 1> >(${SUDO_USER} tee -a "${LOGFILE_PATH}" &>/dev/null)
         exec 2>&1
     fi
 else
     UPDATE_MESSAGE="Checking %PKGNAME% upgrade"
-    log_info "Running ${APP_NAME} in dry-run mode..."
+    log_pretty || log_info "Running ${APP_NAME} in dry-run mode..."
 fi
 
 # node and npm may only be available through nvm
@@ -4331,7 +4410,8 @@ nvm_load
 run_selected_software
 
 if [ "${update_failed}" -ne 0 ]; then
+    log_pretty && exit 1
     fail "One or more updates failed"
 fi
 
-log_info "${APP_NAME}: Done"
+log_pretty || log_info "${APP_NAME}: Done"

@@ -54,7 +54,7 @@ def update_preferences(profile_dir, preferences_file, dry_run):
         return
     cli_log.info(f"{'Would update' if dry_run else 'Updating'} {path}:")
     for change in changes:
-        cli_log.info(f"  {change}")
+        cli_log.text(f"  {change}")
     if dry_run:
         return
     tmp = path + ".cli-helpers"

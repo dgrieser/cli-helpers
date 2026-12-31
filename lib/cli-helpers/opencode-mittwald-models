@@ -392,7 +392,7 @@ def main():
     saved = read_json(args.answers, {})
     answers = json.loads(json.dumps(saved))
     # a dry run asks nothing, since it keeps no answer
-    asker = Asker(not args.dry_run and not args.no_input and sys.stdin.isatty())
+    asker = Asker(not args.dry_run and not args.no_input and cli_log.terminal("input"))
     # each provider's models from what its own API lists; the page and the
     # answers are shared, so a question is asked once per model
     described = {}

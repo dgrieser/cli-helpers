@@ -3,17 +3,94 @@
 # renderer on the first message. Keep diagnostics usable during bootstrap.
 declare -F _cli_helpers_log >/dev/null && return 0
 _cli_log_dir=${BASH_SOURCE[0]%/*}
+_log_pretty=0
 if [[ ${CLI_LOG_BOOTSTRAP:-0} != 1 && -r $_cli_log_dir/lib-notice ]]; then
     . "$_cli_log_dir/lib-notice"
 fi
 
+# Keep bootstrap usable before the first installation of cli-notice.
+log_terminal() {
+    local mode=${1:-interactive}
+    if declare -F notice_terminal >/dev/null && notice_available; then
+        notice_terminal "$mode"
+        return
+    fi
+    [[ $mode != stdin ]] || { [[ -t 0 ]]; return; }
+    case ${CI:-} in ''|false|no|off|0) ;; *) return 1 ;; esac
+    case $mode in
+        input) [[ -t 0 ]] ;;
+        interactive) [[ -t 0 && -t 1 ]] ;;
+        stdout) [[ -t 1 ]] ;;
+        stderr) [[ -t 2 ]] ;;
+        controls) [[ -t 2 && ${TERM:-} != dumb ]] ;;
+        color|animate|pretty)
+            [[ ! -v NO_COLOR && -n ${TERM:-} && $TERM != dumb && $TERM != unknown &&
+               ${CLI_NOTICE_COLOR:-auto} != never ]] || return 1
+            case $mode in
+                color) [[ -t 1 ]] ;;
+                animate) [[ -t 2 ]] ;;
+                pretty) [[ -t 0 && -t 1 && -t 2 ]] ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# Configure update commands once, before command substitutions or log tees
+# replace the original descriptors. A partial installation stays plain.
+log_updates_init() {
+    _log_pretty=0
+    _log_copy=
+    if declare -F notice_roll >/dev/null && notice_available && log_terminal pretty; then
+        _log_pretty=1
+        exec {_log_display}>&2
+        export CLI_NOTICE_THEME="${CLI_NOTICE_THEME:-badge}" CLI_NOTICE_SCHEME="${CLI_NOTICE_SCHEME:-pastel}"
+        export CLI_NOTICE_LABEL_WIDTH="${CLI_NOTICE_LABEL_WIDTH:-8}" CLI_NOTICE_NO_COLON="${CLI_NOTICE_NO_COLON:-1}"
+        export CLI_NOTICE_COLOR=auto
+    else
+        export CLI_NOTICE_COLOR=never
+    fi
+}
+
+log_pretty() { [[ ${_log_pretty:-0} == 1 ]]; }
+
+# Only use this for commands whose output is diagnostic. The renderer
+# inherits stdin, returns the program's status and keeps a failed tail.
+log_run() {
+    if ! log_pretty; then
+        "$@"
+    elif [[ -n $_log_copy ]]; then
+        notice_roll --tee -- "$@" 1>&"$_log_copy" 2>&"$_log_display"
+    else
+        notice_roll -- "$@" 2>&"$_log_display"
+    fi
+}
+
 _cli_helpers_log() {
-    local level=$1 prefix=$2 message=$3
-    shift 3
+    if log_pretty; then
+        _cli_log_emit "$@" 2>&"$_log_display"
+        # Reuse the same streaming renderer with a non-terminal destination
+        # so the log gets plain, redacted notices without cursor movement.
+        [[ -z $_log_copy ]] || _cli_log_emit "$@" 2>&"$_log_copy"
+    else
+        _cli_log_emit "$@"
+    fi
+}
+
+_cli_log_emit() {
+    local level=$1 prefix=$2 label=$3 message=$4
+    shift 4
+    local -a emit=("notice_$level")
+    if [[ -n $label ]]; then
+        emit=(notice_label "$level" "$label")
+        prefix="$label"
+        [[ $level != debug ]] || prefix="+ $label"
+        [[ ${CLI_NOTICE_NO_COLON:-0} == 1 ]] || prefix+=:
+        prefix+=' '
+    fi
     # Trace callers already check their own --verbose / dry-run setting.
     local -x CLI_NOTICE_DEBUG=1
     if declare -F notice_available >/dev/null && notice_available &&
-       declare -F "notice_$level" >/dev/null && "notice_$level" "$message" "$@"; then
+       declare -F "${emit[0]}" >/dev/null && "${emit[@]}" "$message" "$@"; then
         return 0
     fi
     # Role/value pairs become ordinary text without the renderer.
@@ -21,11 +98,27 @@ _cli_helpers_log() {
         message+=$2
         shift 2
     done
+    # Older bindings may only support the standard levels. Keep their
+    # credential redaction even if a newer style or role is unavailable.
+    if declare -F notice_info >/dev/null && notice_available &&
+       [[ $level != info || -n $label ]] && notice_info "$prefix$message"; then
+        return 0
+    fi
     printf '%s%s\n' "$prefix" "$message" >&2
 }
 
-log_error() { _cli_helpers_log error 'ERROR: ' "$@"; }
-log_warn()  { _cli_helpers_log warn 'WARN: ' "$@"; }
-log_info()  { _cli_helpers_log info '' "$@"; }
-log_ok()    { _cli_helpers_log ok 'OK: ' "$@"; }
-log_trace() { _cli_helpers_log debug '+ ' "$@"; }
+log_error() { _cli_helpers_log error 'ERROR: ' '' "$@"; }
+log_warn()  { _cli_helpers_log warn 'WARN: ' '' "$@"; }
+log_info()  { _cli_helpers_log info '' '' "$@"; }
+log_ok()    { _cli_helpers_log ok 'OK: ' '' "$@"; }
+log_trace() { _cli_helpers_log debug '+ ' '' "$@"; }
+log_muted() { _cli_helpers_log muted '' '' "$@"; }
+log_heading() { _cli_helpers_log heading '' '' "$@"; }
+log_text() { _cli_helpers_log text '' '' "$@"; }
+log_label() {
+    if (( $# < 3 || $# % 2 != 1 )) || [[ ! $1 =~ ^(error|warn|info|ok|debug)$ || -z $2 ]]; then
+        printf '%s\n' 'usage: log_label LEVEL LABEL MESSAGE [ROLE VALUE]...' >&2
+        return 2
+    fi
+    _cli_helpers_log "$1" '' "${@:2}"
+}

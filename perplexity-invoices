@@ -317,7 +317,7 @@ def command_download(args):
             continue
         target = os.path.join(args.output, invoice_filename(invoice))
         if os.path.exists(target) and not args.force:
-            cli_log.info(f"Exists: {target}")
+            cli_log.info(target, label="Exists")
             continue
         try:
             download(url, target)
@@ -654,15 +654,15 @@ def setup_wizard():
     if username:
         stored = password_source({**current, "username": username})
         if not keyring_available():
-            cli_log.warn("  No keyring (Secret Service) reachable on this machine")
+            cli_log.text("  No keyring (Secret Service) reachable on this machine")
             store_in_file = confirm(f"Store the password in {EMAIL_CONFIG} (mode 0600)?",
                                     bool(current.get("password")))
             if not store_in_file:
-                cli_log.info(f"  Then set $SMTP_PASSWORD for {APP_NAME} send")
+                cli_log.text(f"  Then set $SMTP_PASSWORD for {APP_NAME} send")
         if keyring_available() or store_in_file:
             password = ask_password(f"Password (empty: keep the one of the {stored})" if stored else "Password")
             if not password and not stored:
-                cli_log.warn("  No password entered, set $SMTP_PASSWORD for the send")
+                cli_log.text("  No password entered, set $SMTP_PASSWORD for the send")
 
     sender = ask_valid("Sender address", current.get("from") or (username if "@" in username else ""),
                        lambda a: None if valid_address(a) else f"invalid e-mail address \"{a}\"")
@@ -713,7 +713,7 @@ def command_setup_email(args):
         send_test_mail(load_config())
     else:
         # piped input would answer every question with its default at its end
-        if not sys.stdin.isatty():
+        if not cli_log.terminal("input"):
             fail(f"{APP_NAME} setup-email asks on a terminal, stdin is none")
         setup_wizard()
 
@@ -733,7 +733,7 @@ def command_send(args):
 
     if args.dry_run:
         for invoice in pending:
-            cli_log.info(f"Would send: {label(invoice)}")
+            cli_log.info(label(invoice), label="Would send")
         return
     failed = 0
     attached, pdfs = [], []
@@ -763,7 +763,7 @@ def command_send(args):
         else:
             record["to"] = config["to"]
         sent[invoice["invoice_id"]] = record
-        cli_log.ok(f"{'Marked as sent' if args.mark_sent else 'Sent'}: {label(invoice)}")
+        cli_log.ok(label(invoice), label="Marked as sent" if args.mark_sent else "Sent")
     save_json(SENT_STATE, sent, 0o600)
     if failed:
         sys.exit(1)

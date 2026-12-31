@@ -403,7 +403,7 @@ def verbose(message):
 
 
 def muted(message):
-    cli_log.info(message)
+    cli_log.muted(message)
 
 
 def which(command):
@@ -3372,7 +3372,7 @@ def take_over(agent, key):
     try:
         return terminate_session(agent, key, wait=True)
     except SystemExit:
-        if sys.stderr.isatty():
+        if cli_log.terminal("stderr"):
             tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
                     capture=False)
         raise
@@ -4012,11 +4012,11 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
             elif not copy_messages(agent, key):
                 return False
         except SystemExit:
-            if sys.stderr.isatty():
+            if cli_log.terminal("stderr"):
                 tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
                         capture=False)
             raise
-        if sys.stderr.isatty():
+        if cli_log.terminal("stderr"):
             # the confirmation stays readable before the picker is drawn again
             time.sleep(1)
         return True
@@ -4024,7 +4024,7 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
         try:
             focus_session(agent, key)
         except SystemExit:
-            if sys.stderr.isatty():
+            if cli_log.terminal("stderr"):
                 tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
                         capture=False)
             raise
@@ -4032,7 +4032,7 @@ def session_action(action, agent, key, answer_file=None, current_directory=None,
         try:
             terminate_session(agent, key)
         except SystemExit:
-            if sys.stderr.isatty():
+            if cli_log.terminal("stderr"):
                 tty_run(['bash', '-c', 'read -r -s -n 1 -p "Press any key to go back"'],
                         capture=False)
             raise
@@ -4845,7 +4845,7 @@ def print_rendered(agent, key, last_only=False):
     messages = index.messages(view['key'])
     if last_only:
         messages = messages[-1:]
-    color = sys.stdout.isatty()
+    color = cli_log.terminal("color")
     header = f"Session ID: {view['id']}"
     sys.stdout.write((f'{C_MUTED}{header}{C_RESET}' if color else header) + '\n\n')
     sys.stdout.write(render(messages, agent=agent, color=color))

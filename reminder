@@ -156,7 +156,7 @@ print_reminders() {
     # adding a blank row after each one. So cap the width at cols - 4 (padded
     # output = cols - 2, as glow lets lines with inline code run a column or
     # two past it); without a configured width, glow's own limit of 120 applies.
-    if [ -t 1 ]; then
+    if log_terminal stdout; then
         local cfg cols width=""
         cfg="${GLOW_CONFIG:-${XDG_CONFIG_HOME:-${HOME}/.config}/glow/glow.yml}"
         [ -f "${cfg}" ] && width="$(sed -nE 's/^[[:space:]]*width:[[:space:]]*"?([0-9]+)"?[[:space:]]*(#.*)?$/\1/p' "${cfg}" | head -1)"
@@ -221,7 +221,7 @@ save_reminder() {
         target="${REMINDER_DIR}/${slug}-${ts}.md"
     fi
 
-    cp "${tmp}" "${target}"
+    cp -T -- "${tmp}" "${target}" || return 1
     printf '%s\n' "${target}"
 }
 
@@ -242,7 +242,7 @@ sel=0
 saved_stty=""                 # original tty settings, restored on exit
 view="open"                   # "open" (active) | "done" (completed)
 declare -A pending=()         # real file -> 1 if flagged for its view's action on save
-change_log=()                 # coloured, one-per-line summary of changes applied on save
+change_log=()                 # action and title or draft path, reported after leaving the alternate screen
 term_cols=80                  # cached terminal size; recomputed only on SIGWINCH
 term_lines=24
 need_winch=1                  # 1 => refresh term size on next render
@@ -693,7 +693,7 @@ confirm_discard() {
 # Apply pending toggles across both views: an open reminder flagged done gets a
 # _<timestamp> suffix; a done reminder flagged for reopen gets that suffix
 # stripped (back to <name>.md). Keyed by path, so the current view is irrelevant.
-# Each applied move appends a coloured line to change_log (title read before mv).
+# Read the title before moving the file.
 commit_pending() {
     local p ts target title
     for p in "${!pending[@]}"; do
@@ -704,19 +704,41 @@ commit_pending() {
             *.md_*)
                 target="${p%%.md_*}.md"
                 [ -e "${target}" ] && target="${p%%.md_*}-$(date +%Y-%m-%dT%H-%M-%S).md"
-                mv "${p}" "${target}" && change_log+=("${C_DONE}↺ reopened ${C_RESET}${title}")
+                mv "${p}" "${target}" && change_log+=(reopened "${title}")
                 ;;
             *.md)
                 ts="$(date +%Y-%m-%dT%H-%M-%S)"
-                mv "${p}" "${p}_${ts}" && change_log+=("${C_BOX_ON}✓ done     ${C_RESET}${title}")
+                mv "${p}" "${p}_${ts}" && change_log+=("done" "${title}")
                 ;;
         esac
     done
     return 0
 }
 
+report_changes() {
+    local status=0
+    local -x CLI_NOTICE_NO_COLON="${CLI_NOTICE_NO_COLON:-1}"
+    local -x CLI_NOTICE_LABEL_ROLES="${CLI_NOTICE_LABEL_ROLES:-~ edited=primary,↺ reopened=detail}"
+    # Keep the action column left-aligned. Notice trims spaces on labels.
+    local -x CLI_NOTICE_LABEL_WIDTH=0
+    while (( $# )); do
+        case "$1" in
+            reopened) log_label info "↺ reopened" "$2" ;;
+            done)     log_label ok   "✓ done"     "    $2" ;;
+            added)    log_label ok   "+ added"    "   $2" ;;
+            edited)   log_label info "~ edited"   "  $2" ;;
+            failed)
+                log_error "Could not save reminder. Draft kept at " path "$2"
+                status=1
+                ;;
+        esac
+        shift 2
+    done
+    return "${status}"
+}
+
 edit_mode() {
-    [ -t 1 ] || fail "Edit mode requires a terminal."
+    log_terminal stdout || fail "Edit mode requires a terminal."
 
     view="open"
     pending=()
@@ -921,19 +943,22 @@ edit_mode() {
                 declare -A saved_map=()
                 for p in "${created[@]}"; do
                     title="$(get_title "${p}")"
-                    saved="$(save_reminder "${p}")"
+                    if ! saved="$(save_reminder "${p}")"; then
+                        change_log+=(failed "${p}")
+                        continue
+                    fi
                     saved_map["${p}"]="${saved}"
-                    change_log+=("${C_OPEN}+ added    ${C_RESET}${title}")
+                    change_log+=(added "${title}")
                     # A new reminder flagged done is saved, then marked done.
                     if [ -n "${new_done[${p}]:-}" ] && [ -f "${saved}" ]; then
                         ts="$(date +%Y-%m-%dT%H-%M-%S)"
                         mv "${saved}" "${saved}_${ts}" \
-                            && change_log+=("${C_BOX_ON}✓ done     ${C_RESET}${title}")
+                            && change_log+=("done" "${title}")
                     fi
                 done
                 for p in "${!edited_work[@]}"; do
                     cp "${edited_work[${p}]}" "${p}" \
-                        && change_log+=("${C_BOX_OFF}~ edited   ${C_RESET}$(get_title "${p}")")
+                        && change_log+=(edited "$(get_title "${p}")")
                 done
                 commit_pending
                 # Rewrite ORDER_FILE only when something was actually applied,
@@ -954,6 +979,8 @@ edit_mode() {
                     done
                     persist_order "${ordered[@]}"
                 fi
+                # Only remove drafts that were successfully copied.
+                created=("${!saved_map[@]}")
                 break
                 ;;
             esc)
@@ -993,9 +1020,7 @@ edit_mode() {
     tput rmcup
     trap - EXIT INT TERM WINCH
 
-    # Report what the save applied, one coloured change per line. Printed after
-    # the clear so it survives onto the cleared screen.
-    [ "${#change_log[@]}" -gt 0 ] && log_info "$(printf '%s\n' "${change_log[@]}")"
+    [ "${#change_log[@]}" -gt 0 ] && report_changes "${change_log[@]}"
 }
 
 # --- argument parsing -------------------------------------------------------
@@ -1035,9 +1060,9 @@ case "${mode}" in
     add)
         tmp="$(compose_reminder)"
         if [ -n "${tmp}" ]; then
-            path="$(save_reminder "${tmp}")"
+            path="$(save_reminder "${tmp}")" || fail "Could not save reminder. Draft kept at ${tmp}"
             rm -f "${tmp}"
-            log_ok "Saved: ${path}"
+            log_label ok Saved "" path "${path}"
             # A new item was applied: rewrite the order file. The new reminder is
             # untracked (newest), so it lands on top; existing order is preserved.
             order_paths=()

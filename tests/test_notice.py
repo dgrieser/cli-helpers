@@ -52,6 +52,21 @@ def checkout(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def gnome_calls(checkout, monkeypatch):
+    # Never let an installer regression touch the developer's running desktop.
+    commands = checkout / "commands"
+    commands.mkdir()
+    stub = commands / "gnome-extensions"
+    stub.write_text('#!/bin/sh\necho "$@" >> "$GNOME_CALLS"\n')
+    stub.chmod(0o755)
+    calls = checkout / "gnome-calls"
+    monkeypatch.setenv("PATH", f"{commands}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GNOME_CALLS", str(calls))
+    monkeypatch.setenv("ENABLE_GNOME_EXTENSION", "1")
+    return calls
+
+
 def test_bad_checksum_preserves_existing_files(checkout):
     archive = stage_archive(checkout)
     archive.write_bytes(b"corrupt")
@@ -62,19 +77,20 @@ def test_bad_checksum_preserves_existing_files(checkout):
     assert not (checkout / LIB / "lib-notice").exists()
 
 
-def test_default_download_uses_pinned_checksum(checkout, monkeypatch):
+@pytest.mark.parametrize("version", ["0.18.0", "0.19.0", "0.20.0", "0.21.0"])
+def test_default_download_uses_pinned_checksum(checkout, monkeypatch, version):
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     archive = stage_archive(checkout)
-    name = archive.name.replace("1.2.3", "0.18.0")
-    url = f"https://github.com/mittwald/cli-kit/releases/download/v0.18.0/{name}"
+    name = archive.name.replace("1.2.3", version)
+    url = f"https://github.com/mittwald/cli-kit/releases/download/v{version}/{name}"
     installer = checkout / LIB / "install-notice"
-    manifest = installer.with_name("cli-notice-v0.18.0.sha256")
+    manifest = installer.with_name(f"cli-notice-v{version}.sha256")
     assert name in manifest.read_text()
 
     def download(request, timeout):
         if request == LATEST:
-            return io.BytesIO(b'{"tag_name":"v0.18.0"}')
+            return io.BytesIO(b'{"tag_name":"v' + version.encode() + b'"}')
         assert request == url
         return io.BytesIO(archive.read_bytes())
 
@@ -104,7 +120,7 @@ def test_version_override_downloads_its_own_checksums(checkout, monkeypatch):
 
 @pytest.mark.parametrize("target", ["install", "install-links"])
 @pytest.mark.parametrize("with_notices", [False, True])
-def test_install_and_uninstall(checkout, target, with_notices):
+def test_install_and_uninstall(checkout, target, with_notices, gnome_calls):
     dest = checkout / "stage"
     installed = dest / "usr/local/lib/cli-helpers"
     make = ["make", "-s", f"DESTDIR={dest}", "PREFIX=/usr/local", "MODULES=", "INSTALL_USER_ASSETS=0"]
@@ -124,8 +140,21 @@ def test_install_and_uninstall(checkout, target, with_notices):
     assert result.stderr.startswith(b"info ") == with_notices
     assert b"start Chrome once" in result.stderr
     subprocess.run(make + ["uninstall"], cwd=checkout, check=True, capture_output=True)
+    assert not gnome_calls.exists()
     for name in FILES:
         assert not os.path.lexists(installed / name)
+
+
+def test_staging_skips_live_extensions_even_with_user_assets(checkout, gnome_calls):
+    make = ["make", "-s", f"DESTDIR={checkout / 'stage'}", "INSTALL_USER_ASSETS=1"]
+    subprocess.run(make + ["install-gnome-extension", "uninstall"], cwd=checkout, check=True, capture_output=True)
+    assert not gnome_calls.exists()
+
+
+def test_no_user_assets_skips_extension_install(checkout, gnome_calls):
+    subprocess.run(["make", "-s", "INSTALL_USER_ASSETS=0", "install-gnome-extension"],
+                   cwd=checkout, check=True, capture_output=True)
+    assert not gnome_calls.exists()
 
 
 def test_broken_renderer_keeps_existing_diagnostics(checkout):
@@ -322,6 +351,46 @@ print('result')
     assert result.stderr == b"Reading file name\nOK: 100%\nWARN: -n\nERROR: missing\n"
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("no_colon", ["0", "1"])
+def test_custom_labels_with_missing_or_older_bindings(checkout, legacy, no_colon):
+    helpers = checkout / LIB
+    if legacy:
+        (helpers / "lib-notice").write_text("""
+notice_available() { return 0; }
+notice_info() { echo "legacy $1" >&2; }
+""")
+        (helpers / "cli_notice.py").write_text("""
+import sys
+def available(): return True
+def info(message): print("legacy", message, file=sys.stderr)
+""")
+    env = dict(os.environ, CLI_NOTICE_NO_COLON=no_colon, CLI_NOTICE_LABEL_WIDTH="0")
+    for command in [
+        ["bash", "-euc", """
+            . ./lib-log
+            log_heading Devices
+            log_label info "Device seen" "" path /dev/test
+            log_text "  detail"
+            log_muted scanning
+            log_info next
+        """],
+        [sys.executable, "-c", """
+import cli_log
+cli_log.heading("Devices")
+cli_log.info("/dev/test", label="Device seen")
+cli_log.text("  detail")
+cli_log.muted("scanning")
+cli_log.info("next")
+"""],
+    ]:
+        result = subprocess.run(command, cwd=helpers, env=env, capture_output=True, check=True, text=True)
+        assert result.stdout == ""
+        separator = " " if no_colon == "1" else ": "
+        lines = ["Devices", "Device seen" + separator + "/dev/test", "  detail", "scanning", "next"]
+        assert result.stderr.splitlines() == [("legacy " if legacy else "") + line for line in lines]
+
+
 def test_notice_commands_load_from_another_directory(checkout, tmp_path):
     """The command's own library wins even with a symlink and a different cwd."""
     (checkout / LIB / "lib-notice").write_text("""
@@ -348,8 +417,8 @@ def error(message): print(f"python <{message}>", file=sys.stderr)
 
 
 @pytest.mark.parametrize("language", ["bash", "python"])
-@pytest.mark.parametrize("theme", ["line", "bar"])
-def test_notice_stream_matches_cli_and_starts_once(checkout, language, theme):
+@pytest.mark.parametrize("theme,no_colon", [("line", "0"), ("line", "1"), ("bar", "0")])
+def test_notice_stream_matches_cli_and_starts_once(checkout, language, theme, no_colon):
     renderer = ROOT / LIB / "cli-notice"
     if not renderer.is_file():
         pytest.skip("make notice to exercise the real renderer")
@@ -360,7 +429,7 @@ def test_notice_stream_matches_cli_and_starts_once(checkout, language, theme):
     wrapper.write_text('#!/bin/sh\necho "$@" >> starts\nexec "$RENDERER" "$@"\n')
     wrapper.chmod(0o755)
     env = dict(os.environ, RENDERER=str(renderer), CLI_NOTICE_THEME=theme, CLI_NOTICE_SCHEME="pastel",
-               CLI_NOTICE_COLOR="always", CLI_NOTICE_DEBUG="1")
+               CLI_NOTICE_COLOR="always", CLI_NOTICE_DEBUG="1", CLI_NOTICE_NO_COLON=no_colon)
     env.pop("NO_COLOR", None)
     if language == "bash":
         command = ["bash", "-euc", """
@@ -380,13 +449,29 @@ cli_log.warn("password=abc123")
 cli_log.ok("100%")
 cli_log.error("missing")
 """]
+    messages = [("info", "Reading"), ("debug", "step"), ("warn", "password=abc123"),
+                ("ok", "100%"), ("error", "missing")]
+    calls = [[level, "--", message] for level, message in messages]
+    usage = subprocess.run([renderer, "--help"], capture_output=True, check=True).stdout
+    if b"--label" in usage:
+        if language == "bash":
+            command[-1] += '\nlog_label warn "Job queued" "retry at 09:30"\nlog_info next'
+        else:
+            command[-1] += '\ncli_log.warn("retry at 09:30", label="Job queued")\ncli_log.info("next")'
+        calls.extend([["warn", "--label", "Job queued", "--", "retry at 09:30"], ["info", "next"]])
+    if b"--label-width" in usage:
+        env.update(CLI_NOTICE_LABEL_WIDTH="12", CLI_NOTICE_LABEL_ROLES="Job queued=primary", CLI_NOTICE_BOLD_LABELS="1")
+        if language == "bash":
+            command[-1] += '\nlog_heading Files\nlog_text "  /tmp/report"\nlog_muted "Progress 50%"'
+        else:
+            command[-1] += '\ncli_log.heading("Files")\ncli_log.text("  /tmp/report")\ncli_log.muted("Progress 50%")'
+        calls.extend([["heading", "Files"], ["text", "  /tmp/report"], ["muted", "Progress 50%"]])
     result = subprocess.run(command, cwd=helpers, capture_output=True, env=env, timeout=10, check=True)
     assert result.stdout == b""
     assert (helpers / "starts").read_text().splitlines() == ["--stream"]
     expected = b"".join(
-        subprocess.run([renderer, level, "--", message], capture_output=True, check=True, env=env).stderr
-        for level, message in [("info", "Reading"), ("debug", "step"), ("warn", "password=abc123"),
-                               ("ok", "100%"), ("error", "missing")]
+        subprocess.run([renderer, *args], capture_output=True, check=True, env=env).stderr
+        for args in calls
     )
     assert b"\033[" in expected and b"abc123" not in expected
     assert result.stderr == expected

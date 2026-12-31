@@ -358,7 +358,7 @@ def parse_args():
         save_config(args, given)
         if args.brutto is None:
             sys.exit(0)
-    terminal = sys.stdin.isatty() and sys.stderr.isatty()
+    terminal = cli_log.terminal(stdout=sys.stderr)
     if (args.brutto is None or args.interactive) and not terminal:
         parser.error("BRUTTO is required" if args.brutto is None else "--interactive needs a terminal")
     if args.brutto is None or args.interactive:

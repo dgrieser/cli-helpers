@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import shlex
@@ -524,11 +525,16 @@ def test_parallel_review_and_verification(repo, monkeypatch, flags, slow):
     assert "DeepSeek" not in prompt and not (repo / "followup.args").exists()
 
 
-def rendered_notice(level, message, color):
+def rendered_notice(level, message, color, label=""):
     if not (LIB / "cli-notice").is_file():
-        return ("ERROR: " if level == "error" else "") + message
-    env = dict(os.environ, CLI_NOTICE_COLOR="always" if color else "never")
-    return subprocess.run([LIB / "cli-notice", level, "--", message], check=True,
+        return (f"{label:>8} " if label else "ERROR: " if level == "error" else "") + message
+    if level == "muted" and "def muted(" not in (LIB / "cli_notice.py").read_text():
+        return message
+    env = dict(os.environ, CLI_NOTICE_COLOR="always" if color else "never",
+               CLI_NOTICE_THEME="badge", CLI_NOTICE_SCHEME="pastel", CLI_NOTICE_LABEL_WIDTH="8",
+               CLI_NOTICE_NO_COLON="1")
+    args = ["--label", label] if label else []
+    return subprocess.run([LIB / "cli-notice", level, *args, "--", message], check=True,
                           capture_output=True, text=True, env=env).stderr.rstrip("\n")
 
 
@@ -549,11 +555,63 @@ def test_terminal_progress(repo, monkeypatch, term, no_color, color):
                             capture_output=True, text=True, timeout=12)
     assert result.returncode == 2, result.stdout
     assert "\033]2;" not in result.stdout and "\033[22;2t" not in result.stdout
-    lines = result.stdout.splitlines()
-    for line in ("Reviewing whole repository (--full)", "[Codex] reviewing", "[Claude] reviewing"):
-        assert rendered_notice("info", line, color) in lines
-    assert rendered_notice("error", "[Codex] Incomplete review — failed: Claude", color) in lines
+    lines = re.sub(r"\033\[\d*[AJ]", "", result.stdout).splitlines()
+    assert "\x1e" not in result.stdout
+    if term == "dumb":
+        assert "[Codex] reviewing" in lines and "[Claude] reviewing" in lines
+        assert "\033" not in result.stdout
+    else:
+        for name in ("Codex", "Claude"):
+            assert rendered_notice("info", "reviewing", color, name) in lines
+        assert rendered_notice("error", "Incomplete review — failed: Claude", color, "Codex") in lines
     assert "Codex finding" in lines
+
+
+def test_review_window_replaces_timers_and_retires_tools():
+    from unittest.mock import Mock
+
+    ui = runpy.run_path(str(ROOT / "prompt"))
+    term = Mock()
+    term.size.return_value = (90, 20)
+    window = ui["Progress"](term, 3, None)
+    window.append(b"\x1e-Watch\tWatch New review comment")
+    for remaining in (121, 105, 88, 72, 56, 39, 23, 7):
+        window.append(f"\x1e=Watch\tWatch Update review in {remaining}s if quiet".encode())
+    for index in range(32):
+        window.append(f"\x1e+\t  + Codex command {index}".encode())
+    window.append(b"\x1e=Claude\tClaude Reviewing 30s")
+    renderer = Mock()
+    window.draw(renderer, ["After review"], term.size())
+    lines = renderer.draw.call_args.args[0]
+    assert lines[:4] == ["After review", "Watch New review comment", "Watch Update review in 7s if quiet",
+                         "Claude Reviewing 30s"]
+    assert lines[4:] == [f"  + Codex command {index}" for index in range(22, 32)]
+    window.append(b"\x1e-Claude\tClaude finished")
+    assert list(window.status) == ["Watch"]
+    window.finish()
+    assert [call.args[0] for call in term.write.call_args_list] == [
+        "Watch New review comment\r\n", "Claude finished\r\n"]
+
+
+def test_streamed_claude_tools_and_failed_result(monkeypatch, capsys):
+    with patch.object(sys, "path", [str(LIB), *sys.path]):
+        module = runpy.run_path(str(LIB / "review-agents"))
+
+    def failed(*args):
+        yield {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "private advice"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "README.md"}},
+        ]}}
+        yield {"type": "result", "is_error": True, "result": "quota exhausted"}
+        raise RuntimeError("claude exited with status 1")
+
+    claude = module["claude"]
+    monkeypatch.setitem(claude.__globals__, "events", failed)
+    with pytest.raises(RuntimeError, match="quota exhausted"):
+        claude(module["MODELS"]["review"], "test")
+    module["progress"]("Watch", "temporary", tick=True)
+    error = capsys.readouterr().err
+    assert "Read README.md" in error and "private advice" not in error and "temporary" not in error
 
 
 def test_redirected_progress(repo, monkeypatch):
@@ -624,13 +682,15 @@ def test_progress_tracks_terminal_width_while_idle(repo, mode):
     (repo / "bin/prompt-select").unlink()
     (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
     command = "glab api " + "path/" * 34 + "discussions"
-    line = "[Watch] Checking " + data["target"]["url"] if mode == "watch" else "[Codex] " + command
     env = dict(os.environ, TERM="xterm-256color", PROGRESS_COMMAND=command,
                PROGRESS_DURING="watch" if mode == "watch" else "codex")
     env.pop("NO_COLOR", None)
     args = {"watch": ["--watch"], "review": ["full"], "print": ["--print", "full"]}[mode]
     env["CLI_NOTICE_COLOR"] = "auto"
-    rendered = rendered_notice("info", line, True)
+    if mode == "watch":
+        rendered = rendered_notice("info", "Checking " + data["target"]["url"], True, "Watch")
+    else:
+        rendered = rendered_notice("muted", "  + Codex · " + command, True)
     clip_progress = runpy.run_path(str(ROOT / "prompt"))["progress_line"]
     activity = "Watching" if mode == "watch" else "Reviewing"
     prefix = f"\033]2;{repo.name} @ main • MR !1 • "
@@ -674,7 +734,7 @@ def test_cancel_progress_after_picker(repo, args):
                PROGRESS_DURING="codex", PROGRESS_COMMAND="sleep 300")
     with pexpect.spawn(str(ROOT / "code-review"), args, encoding="utf-8", timeout=4,
                        dimensions=(16, 75), env=env) as child:
-        child.expect_exact("[Codex] sleep 300")
+        child.expect_exact("+ Codex · sleep 300")
         if "--print" not in args:
             child.send("\r")
             child.expect_exact("After review: Nothing")
@@ -1270,6 +1330,8 @@ def test_watch_withdrawn_reply_restarts_timer(old, remaining):
 
 
 @pytest.mark.parametrize("diagnostic", ["dial tcp 192.0.2.1:443: i/o timeout", "gh: error connecting to api.github.com",
+                                        'Get "https://gitlab.example/api/v4/projects/1/merge_requests/1":\n'
+                                        "  dial tcp: lookup gitlab.example on 127.0.0.53:53: server misbehaving.",
                                         "HTTP 502", "HTTP 429", "gh: API rate limit already exceeded (HTTP 403)",
                                         "gh: You have exceeded a secondary rate limit. Please wait. (HTTP 403)"])
 def test_watch_retries_read_failures_without_losing_baseline(capsys, diagnostic):
@@ -1505,13 +1567,13 @@ def test_enter_after_post_watches_and_rechecks_on_reply(remote_repo, fast_watch)
     (repo / "bin/prompt-select").unlink()
     (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
     with pexpect.spawn(str(ROOT / "code-review"), [URL], encoding="utf-8", timeout=10,
-                       dimensions=(30, 120), env=dict(os.environ, NO_COLOR="1")) as child:
+                       dimensions=(30, 120), env=dict(os.environ, NO_COLOR="1", TERM="xterm-256color")) as child:
         child.expect_exact("❯ 1  Copy response")
         child.send("j\t\r")
         child.expect_exact("Posted 1.")
         child.expect_exact("❯ 1  Watch MR !1, pull and check again")
         child.send("\r")
-        child.expect_exact("[Watch] New review comment")
+        child.expect_exact("Watch New review comment")
         child.expect_exact("Updated report")
         child.expect_exact("❯ 1  Copy response")
         child.send("q")
@@ -1994,7 +2056,7 @@ fi
         assert title in output, output
         output = output.split(title, 1)[1]
     assert output.endswith("\033[23;2t")
-    assert "[Watch] Request head changed" in result.stdout
+    assert "Watch Request head changed" in result.stdout or "[Watch] Request head changed" in result.stdout
     assert (repo / "start-menus").read_text().count("After ") == 1 + choose_later
     assert ("After review:" in (repo / "start-menus").read_text()) == choose_later
     assert "After watch and review:" in (repo / "start-menus").read_text()
@@ -2092,7 +2154,7 @@ exec {git} "$@"
     reviewed = case in ("ready", "rewritten", "rewound")
     assert ["--cycle watch|recheck|approve" in line for line in menus] == [False, True, not reviewed], result.stdout
     assert (repo / "watched").read_text() == "projects/team%2Frepo/merge_requests/1"
-    assert ("MR closed" if case == "stopped" else "[Watch] Request head changed") in result.stdout
+    assert ("MR closed" if case == "stopped" else "Request head changed") in result.stdout
     assert not (repo / "asked").exists()
     assert (repo / "fetch").exists() == (case not in ("stopped", "dirty"))
     assert (repo / "recheck.args").exists() == reviewed
@@ -2402,6 +2464,7 @@ def test_auto_single_round(resume_request, monkeypatch, outcome):
         assert (repo / "approved").read_text() == head
     if outcome == "findings":
         assert "Posted " in output
+        assert "Approval skipped" in output and "review has findings" in output
         assert (repo / "questions").read_text().splitlines() == ["Continue Auto for another 1 round?"]
     else:
         assert not (repo / "questions").exists()
@@ -2431,7 +2494,8 @@ def test_select_auto_during_review(resume_request, answer, rounds):
     repo, _, head = resume_request
     (repo / "bin/prompt-select").unlink()
     (repo / "bin/prompt-select").symlink_to(ROOT / "prompt-select")
-    env = dict(os.environ, NO_COLOR="1", PROGRESS_DURING="codex", PROGRESS_COMMAND="Waiting", OUTCOME="clean")
+    env = dict(os.environ, NO_COLOR="1", TERM="xterm-256color",
+               PROGRESS_DURING="codex", PROGRESS_COMMAND="Waiting", OUTCOME="clean")
     with pexpect.spawn(str(ROOT / "code-review"), [URL], env=env, encoding="utf-8", timeout=10,
                        dimensions=(30, 120)) as child:
         child.expect_exact("❯ 2  Nothing")
@@ -2443,7 +2507,7 @@ def test_select_auto_during_review(resume_request, answer, rounds):
         if not answer:
             child.setwinsize(20, 50)
             child.expect_exact("Auto rounds: 5")
-            child.expect_exact("[Codex] Waiting")
+            child.expect_exact("+ Codex · Waiting")
             child.expect_exact("\r\033[14C")
         if answer:
             child.send(answer)
@@ -2581,6 +2645,49 @@ def test_auto_conflicting_thread_actions(tmp_path, case):
         assert len(prompts) == 2
 
 
+@pytest.mark.parametrize("case", ["empty", "no_action", "unanswered", "uncertain", "findings", "reply"])
+def test_auto_rechecks_followup_on_resolved_thread(tmp_path, case):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    root = dict(id=10, thread=10, discussion_id="discussion10", resolved=True, body="Issue")
+    other = dict(root, id=20, thread=20, discussion_id="discussion20")
+    notes = [root, dict(root, id=11, body="Incomplete fix"), other]
+    state = dict(watch.initial_state(request, "b"*40, None), threads=request.threads(notes),
+                 followups={"10": 11}, reviewed=True)
+    # A reply on a different resolved thread must not clear this follow-up.
+    notes.append(dict(other if case == "unanswered" else root, id=21, body="Fixed now"))
+    data = dict(snapshot(), existing_comments=notes)
+    with patch.object(request, "poll", return_value=(HEAD, request.threads(notes))):
+        batch = watch.wait_for_activity(request, state, print, Clock())
+    assert batch["followups"] == {"10": 11}
+    path = tmp_path / "watch-state.json"
+    watch.save(path, state)
+    watch.save(tmp_path / "watch-batch.json", batch)
+    watch.save(tmp_path / "context.json", dict(codex_review="Previous finding"))
+    actions = []
+    if case in ("no_action", "uncertain"):
+        actions.append(dict(action=case, root="10"))
+    if case == "reply":
+        actions.append(dict(action="reply", root="10", evidence="Missing check", prose="Problem bleibt."))
+    plan = dict(head_sha=HEAD, complete=True, actions=actions)
+    latest = dict(data, existing_comments=notes + [dict(root, id=22, body="Problem bleibt.")])
+    messages = []
+    with patch.object(watch, "check_checkout"), patch.object(request, "own_threads", return_value=["10"]), \
+            patch.object(request, "snapshot", side_effect=[data, data, data, latest]), \
+            patch.object(request, "resolve") as resolve, patch.object(request, "reply", return_value=22):
+        watch.process_update(tmp_path, request, None, messages.append)
+        (tmp_path / "watch-full.json").replace(tmp_path / "reviewed-request.json")
+        watch.save(tmp_path / "context.json", dict(outcome="findings" if case == "findings" else "clean"))
+        ready = watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, messages.append)
+        resolve.assert_not_called()
+    assert ready == (case in ("empty", "no_action"))
+    saved = json.loads(path.read_text())
+    assert saved["followups"] == ({} if ready else {"10": 22 if case == "reply" else 11})
+    if ready:
+        assert "No changes to publish." in messages
+    else:
+        assert any("Approval skipped" in m and "10" in m for m in messages)
+
+
 @pytest.mark.parametrize("case", ["open", "uncertain", "other", "stale", "failure"])
 def test_auto_approval_blockers(tmp_path, case):
     request = PullRequest("gitlab", "example", "team/repo", "1", URL)
@@ -2601,5 +2708,10 @@ def test_auto_approval_blockers(tmp_path, case):
             with pytest.raises(ValueError, match="another reviewer|Incomplete"):
                 watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, print)
         else:
-            assert not watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, print)
+            messages = []
+            assert not watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, messages.append)
+            if case == "open":
+                assert "open threads (10)" in messages[-1]
+            if case == "uncertain":
+                assert "uncertain" in messages[-1]
         resolve.assert_not_called()

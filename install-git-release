@@ -162,7 +162,15 @@ function abort() {
 }
 
 function success() {
-    log_ok "Done"
+    if ! log_pretty; then
+        log_ok "Done"
+    elif (( DRY_RUN )); then
+        log_label ok Checked "" primary "${project##*/}" text " · preview only"
+    elif [[ -n $BINARY ]]; then
+        log_label ok Ready "" path "$target_path/$BINARY"
+    else
+        log_label ok Ready "" primary "${project##*/}" text " · package installed"
+    fi
     cleanup
     exit 0
 }
@@ -263,7 +271,8 @@ function download_with_api() {
         for pattern in "${PATTERNS[@]}"; do
             # shellcheck disable=SC2053
             [[ "${name}" == ${pattern} ]] || continue
-            log_info "Downloading ${name}..."
+            if log_pretty; then log_label info Download "" path "$name"
+            else log_info "Downloading ${name}..."; fi
             api_curl "${project}" -o "${tmpfolder}/${name}" "${url}" || { error "Failed to download ${url}"; return 1; }
             downloaded=1
             break
@@ -290,7 +299,7 @@ function download_artifacts() {
         done
         if ! command -v gh &> /dev/null; then
             log_info "gh not found, using the GitHub API..."
-        elif gh "${args[@]}" 1>&2; then
+        elif log_run gh "${args[@]}" 1>&2; then
             return 0
         else
             log_warn "gh failed, trying the GitHub API..."
@@ -301,7 +310,7 @@ function download_artifacts() {
         done
         if ! command -v glab &> /dev/null; then
             log_info "glab not found, using the GitLab API..."
-        elif glab "${args[@]}" 1>&2; then
+        elif log_run glab "${args[@]}" 1>&2; then
             return 0
         else
             log_warn "glab failed, trying the GitLab API..."
@@ -399,7 +408,7 @@ function store_cached_pattern() {
         pattern=""
     done
     if [ -z "${pattern}" ] && ! pattern="$(generalize_artifact_name "${name}")"; then
-        log_info "No version-free pattern for '${name}', not caching it"
+        log_pretty || log_info "No version-free pattern for '${name}', not caching it"
         return 0
     fi
     [ "$(read_cached_pattern "${key}")" = "${pattern}" ] && return 0
@@ -409,7 +418,8 @@ function store_cached_pattern() {
         [ -f "${PATTERN_CACHE}" ] && K="${key}" awk -F'\t' '$1 != ENVIRON["K"]' "${PATTERN_CACHE}"
         printf '%s\t%s\n' "${key}" "${pattern}"
     } > "${tmp}" && mv -f "${tmp}" "${PATTERN_CACHE}"; then
-        log_info "Cached artifact pattern '${pattern}'"
+        if log_pretty; then log_muted "           Saved  $pattern"
+        else log_info "Cached artifact pattern '${pattern}'"; fi
     else
         rm -f "${tmp}"
     fi
@@ -475,7 +485,9 @@ function print_version_table() {
 	local name="${1}"; shift
 	local current="${1}"; shift
 	local update="${1}"; shift
-	if [ "${current}" == "${update}" ]; then
+	if log_pretty && [[ $current != "$update" ]]; then
+		log_label info Version "" primary "$name" text " · " secondary "${current:-(not installed)}" text " → " primary "$update"
+	elif [ "${current}" == "${update}" ]; then
 		log_ok "${name} is up to date"
 	else
 		echo -e "NAME\tCURRENT\tUPDATE\n${name}\t${current}\t${update}" | column -t -s $'\t'
@@ -1027,10 +1039,14 @@ function choose_binary_from_files() {
 function retrieve_binary_from_archive() {
     local artifact="${1}"
     local archive_type="${2}"
-    log_info "Unpacking archive '${artifact}'..."
+    log_pretty || log_info "Unpacking archive '${artifact}'..."
     files="$(archive_ls "${artifact}" "${archive_type}")"
-    list_files "${files}" >&2
     count=$(echo "${files}" | wc -l)
+    if log_pretty; then
+        log_label info Archive "$archive_type · $count entries"
+    else
+        list_files "${files}" >&2
+    fi
     readme_file="$(find_readme "${files}")"
     if [ -n "${readme_file}" ]; then
         if prompt_readme "${readme_file}"; then
@@ -1100,7 +1116,7 @@ function extract_binary_from_archive() {
 
     SUDO=""
     [ ! -w "${target_path}" ] && SUDO="sudo"
-    LC_ALL=C ${SUDO} mv -vf "${tmpdir}/${archive_binary}" "${target_path}/${binary}"
+    LC_ALL=C log_run ${SUDO} mv -vf "${tmpdir}/${archive_binary}" "${target_path}/${binary}"
 }
 
 function extract_binary_to_dir() {
@@ -1111,13 +1127,13 @@ function extract_binary_to_dir() {
     case "${archive_type}" in
         zip)
             # -j strips directories so the file lands directly in ${target_dir}
-            unzip -o -j "${artifact}" "${binary_path}" -d "${target_dir}" 1>&2
+            log_run unzip -o -j "${artifact}" "${binary_path}" -d "${target_dir}" 1>&2
             ;;
         tar)
             # count path components to strip so the file lands in ${target_dir}
             local component_count
             component_count=$(echo "${binary_path}" | tr -cd '/' | wc -c)
-            tar -xvf "${artifact}" -C "${target_dir}" --strip-components="${component_count}" "${binary_path}" 1>&2
+            log_run tar -xvf "${artifact}" -C "${target_dir}" --strip-components="${component_count}" "${binary_path}" 1>&2
             ;;
         *)
             fail "Unsupported archive type: ${archive_type} for '${artifact}'"
@@ -1131,10 +1147,10 @@ function extract_archive_to_dir() {
     local target_dir="${3}"
     case "${archive_type}" in
         zip)
-            unzip -q -o "${artifact}" -d "${target_dir}" 1>&2
+            log_run unzip -q -o "${artifact}" -d "${target_dir}" 1>&2
             ;;
         tar)
-            tar -xf "${artifact}" -C "${target_dir}" 1>&2
+            log_run tar -xf "${artifact}" -C "${target_dir}" 1>&2
             ;;
         *)
             fail "Unsupported archive type: ${archive_type} for '${artifact}'"
@@ -1235,10 +1251,10 @@ function install_bundle_from_archive() {
     target_bundle_dir="${bundle_path}/${package}"
     ${SUDO} mkdir -p "${bundle_path}" || return 1
     ${SUDO} rm -rf "${target_bundle_dir}.tmp" || return 1
-    LC_ALL=C ${SUDO} mv -vf "${stage_dir}" "${target_bundle_dir}.tmp" || return 1
+    LC_ALL=C log_run ${SUDO} mv -vf "${stage_dir}" "${target_bundle_dir}.tmp" || return 1
     rm -rf "${stage_parent}"
     ${SUDO} rm -rf "${target_bundle_dir}" || return 1
-    LC_ALL=C ${SUDO} mv -vf "${target_bundle_dir}.tmp" "${target_bundle_dir}" || return 1
+    LC_ALL=C log_run ${SUDO} mv -vf "${target_bundle_dir}.tmp" "${target_bundle_dir}" || return 1
 
     SUDO="$(sudo_for_path "${install_path}")"
     ${SUDO} mkdir -p "${install_path}" || return 1
@@ -1246,7 +1262,7 @@ function install_bundle_from_archive() {
     tmp_link="${link_path}.tmp"
     ${SUDO} rm -f "${tmp_link}" || return 1
     ${SUDO} ln -s "${target_bundle_dir}/${staged_binary_path}" "${tmp_link}" || return 1
-    LC_ALL=C ${SUDO} mv -vf "${tmp_link}" "${link_path}" || return 1
+    LC_ALL=C log_run ${SUDO} mv -vf "${tmp_link}" "${link_path}" || return 1
 
     BINARY="${package}"
     return 0
@@ -1320,7 +1336,8 @@ function install_binary() {
         fi
     fi
 
-    log_info "Detected binary '${binary_path}'..."
+    if log_pretty; then log_label info Binary "" path "$install_name"
+    else log_info "Detected binary '${binary_path}'..."; fi
     if [ "${DRY_RUN}" -eq 1 ]; then
         local new_version
         local current_version
@@ -1335,7 +1352,7 @@ function install_binary() {
         prompt_install "${install_name}" "${target_path}"
         SUDO=""
         [ ! -w "${target_path}" ] && SUDO="sudo"
-        ${SUDO} cp -v "${binary_path}" "${target_path}/${install_name}" || return 1
+        log_run ${SUDO} cp -v "${binary_path}" "${target_path}/${install_name}" || return 1
         ${SUDO} chmod +x "${target_path}/${install_name}" || return 1
         # setting global variable
         BINARY="${install_name}"
@@ -1354,8 +1371,9 @@ function install_deb() {
         remove_stale_installs "${artifact}"
         return 0
     else
-        log_info "Installing '${artifact}' using apt..."
-        sudo apt install "${artifact}" 1>&2 || return 1
+        if log_pretty; then log_label info Package "Install with apt"
+        else log_info "Installing '${artifact}' using apt..."; fi
+        log_run sudo apt install "${artifact}" 1>&2 || return 1
         # only after the install, so a failed one leaves the old commands
         remove_stale_installs "${artifact}"
         check_deb_commands "${artifact}"
@@ -1529,12 +1547,16 @@ function run_post_install() {
         if [ "${DRY_RUN}" -eq 1 ]; then
             echo 1>&2
             log_info "[dry-run] would run post-install command in '${work_dir}':"
-            log_info "  ${cmd}"
+            log_text "  ${cmd}"
             continue
         fi
-        echo 1>&2
-        log_info "Running post-install command in '${work_dir}':"
-        log_info "  ${cmd}"
+        if log_pretty; then
+            log_label info Hook "" detail "$cmd"
+        else
+            echo 1>&2
+            log_info "Running post-install command in '${work_dir}':"
+            log_text "  ${cmd}"
+        fi
         if ! (
             cd "${work_dir}" || exit 1
             export -f sudo_for_path
@@ -1544,7 +1566,7 @@ function run_post_install() {
             ARTIFACT="${artifact}" \
             UNPACK_DIR="${work_dir}" \
             SUDO="${sudo}" \
-            bash -c "${cmd}" 1>&2
+            log_run bash -c "${cmd}" 1>&2
         ); then
             error "Post-install command failed: ${cmd}"
             rc=1
@@ -1660,6 +1682,11 @@ while [ $# -gt 0 ]; do
 done
 
 [ -z "${project}" ] && usage
+log_updates_init
+if log_pretty && [[ ${UPDATER_LOG_FD:-} =~ ^[0-9]+$ ]] && { true >&"$UPDATER_LOG_FD"; } 2>/dev/null; then
+    _log_copy=$UPDATER_LOG_FD
+fi
+unset UPDATER_LOG_FD
 [ -z "${ARCH}" ] && ARCH="$(detect_arch)"
 [ -z "${ARCH}" ] && fail "Failed to detect the architecture, pass it with --arch"
 # the patterns as given, {arch} still in them
@@ -1669,7 +1696,7 @@ mapfile -t PATTERNS < <(arch_patterns "${ARCH}" "${PATTERN_TEMPLATES[@]}")
 REGULAR_PATTERNS=( "${PATTERNS[@]}" )
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-    log_info "Running in dry-run mode..."
+    log_pretty || log_info "Running in dry-run mode..."
     TMP_DIR="$(mktemp -d)"
 fi
 target_path="${INSTALL_PATH}"
@@ -1692,7 +1719,18 @@ release_description=""
 [ -n "${RELEASE}" ] && release_description=" (release '${RELEASE}')"
 exclude_description=""
 [ ${#EXCLUDES[@]} -gt 0 ] && exclude_description=", excluding ${EXCLUDES[*]}"
-log_info "Retrieving ${ARCH} artifact from '${project}'${release_description} with patterns ${PATTERNS[*]}${exclude_description}..."
+if log_pretty; then
+    if [[ -z $_log_copy ]]; then
+        if (( DRY_RUN )); then log_heading "Release preview"
+        else log_heading "Install release"; fi
+    fi
+    log_label info Release "" primary "${project#https://}" text " · " ref "${RELEASE:-latest}" text " · $ARCH"
+    if (( ${#PATTERN_TEMPLATES[@]} || ${#EXCLUDES[@]} )); then
+        log_muted "           Match  ${PATTERN_TEMPLATES[*]:-Linux · $ARCH}${exclude_description}"
+    fi
+else
+    log_info "Retrieving ${ARCH} artifact from '${project}'${release_description} with patterns ${PATTERNS[*]}${exclude_description}..."
+fi
 
 if [[ ! "${project}" =~ ^(https?)://.* ]]; then
     echo 1>&2
@@ -1730,7 +1768,8 @@ artifact=""
 cached_pattern=""
 [ ${NO_CACHE} -eq 0 ] && cached_pattern="$(read_cached_pattern "${CACHE_KEY}")"
 if [ -n "${cached_pattern}" ]; then
-    log_info "Trying cached pattern ${cached_pattern}..."
+    if log_pretty; then log_muted "           Cache  $cached_pattern"
+    else log_info "Trying cached pattern ${cached_pattern}..."; fi
     PATTERNS=( "${cached_pattern}" )
     CACHED_ATTEMPT=1
     download_artifacts && artifact="$(collect_artifacts)"
@@ -1830,7 +1869,11 @@ BINARY=""
 artifact_tmp_path="/tmp/$(basename "${artifact}" | tr '.' '_')"
 manual_install=0
 
-echo 1>&2; log_info "Installing from '${artifact}'..."
+if log_pretty; then
+    log_label info Artifact "" path "${artifact##*/}"
+else
+    echo 1>&2; log_info "Installing from '${artifact}'..."
+fi
 if [[ "${artifact}" == *.deb ]]; then
     ARTIFACT_KIND="deb"
     install_deb "${artifact}" || manual_install=1
@@ -1863,9 +1906,13 @@ if [ ${manual_install} -eq 1 ]; then
 fi
 
 if [ "${DRY_RUN}" -eq 0 ] && [ -n "${BINARY}" ]; then
-    echo 1>&2
-    log_info "Printing version of '${target_path}/${BINARY}':"
-    binary_version "${target_path}/${BINARY}" 1>&2
+    if log_pretty; then
+        log_label info Version "" secondary "$(binary_version "$target_path/$BINARY")"
+    else
+        echo 1>&2
+        log_info "Printing version of '${target_path}/${BINARY}':"
+        binary_version "${target_path}/${BINARY}" 1>&2
+    fi
 fi
 
 run_post_install "${artifact}" "${ARTIFACT_KIND}" || abort
