@@ -21,35 +21,14 @@ from pathlib import Path
 
 helpers = Path(__file__).resolve().parent
 sys.path.insert(0, str(helpers))
+import cli_log  # noqa: E402
+from cli_log import fail  # noqa: E402
 from chrome_helpers import chrome_running, user_data_dir  # noqa: E402
-
-
-notice = None
-if (helpers / "cli_notice.py").is_file():
-    import cli_notice as notice
 
 
 # Chrome stores times as microseconds since 1601-01-01
 CHROME_EPOCH_OFFSET = 11644473600
 RUNNING = 3
-
-
-def log(message, *, error=False):
-    global notice
-    if notice and notice.available():
-        try:
-            emit = notice.error if error else notice.info
-            emit(message)
-            return
-        except (OSError, RuntimeError, ValueError):
-            # Keep applying the profile if the optional renderer cannot run.
-            notice = None
-    print(f"ERROR: {message}" if error else message, file=sys.stderr)
-
-
-def fail(message):
-    log(message, error=True)
-    sys.exit(1)
 
 
 def merge(dst, src, path, changes):
@@ -71,11 +50,11 @@ def update_preferences(profile_dir, preferences_file, dry_run):
     changes = []
     merge(preferences, shipped, "", changes)
     if not changes:
-        log("Chrome settings are up to date")
+        cli_log.ok("Chrome settings are up to date")
         return
-    log(f"{'Would update' if dry_run else 'Updating'} {path}:")
+    cli_log.info(f"{'Would update' if dry_run else 'Updating'} {path}:")
     for change in changes:
-        log(f"  {change}")
+        cli_log.info(f"  {change}")
     if dry_run:
         return
     tmp = path + ".cli-helpers"
@@ -101,9 +80,9 @@ def update_search_engines(profile_dir, engines_files, dry_run):
         existing = {row[0] for row in db.execute("SELECT keyword FROM keywords")}
         missing = [engine for engine in engines if engine["keyword"] not in existing]
         if not missing:
-            log("Chrome search engines are up to date")
+            cli_log.ok("Chrome search engines are up to date")
             return
-        log(f"{'Would add' if dry_run else 'Adding'} {len(missing)} search engine(s) to {path}: "
+        cli_log.info(f"{'Would add' if dry_run else 'Adding'} {len(missing)} search engine(s) to {path}: "
             + ", ".join(engine["keyword"] for engine in missing))
         if dry_run:
             return
@@ -140,10 +119,10 @@ def main():
 
     profile_dir = os.path.abspath(args.profile)
     if not os.path.isfile(os.path.join(profile_dir, "Preferences")):
-        log(f"{profile_dir} does not exist yet, start Chrome once")
+        cli_log.info(f"{profile_dir} does not exist yet, start Chrome once")
         return
     if chrome_running(os.path.dirname(profile_dir)):
-        log("Chrome is running and would overwrite the changes, close it and run this again")
+        cli_log.info("Chrome is running and would overwrite the changes, close it and run this again")
         sys.exit(RUNNING)
     update_preferences(profile_dir, os.path.join(args.data_dir, "preferences.json"), args.dry_run)
     engines_files = [os.path.join(args.data_dir, "search-engines.json")]

@@ -8,6 +8,11 @@ import termios
 import tty
 import select
 import re
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -95,7 +100,7 @@ def get_outputs_info():
             display_names = {**dbus_names, **edid_names}
             return names, display_names
         except (RuntimeError, json.JSONDecodeError) as e:
-            print(f"ERROR: {e}", file=sys.stderr)
+            cli_log.error(e)
             return [], {}
 
     result = subprocess.run(["xrandr", "--listmonitors"], capture_output=True, text=True)
@@ -165,7 +170,7 @@ def load_config(alias):
         with open(config_path, 'r') as f:
             return json.load(f)
     except (json.JSONDecodeError, IOError) as e:
-        print(f"ERROR: Failed to load preset '{alias}': {e}", file=sys.stderr)
+        cli_log.error(f"Failed to load preset '{alias}': {e}")
         return None
 
 def list_configs():
@@ -221,7 +226,7 @@ def get_current_gamma(output):
         try:
             return list(map(float, gnome_display_config("gamma", output).strip().split(":")))
         except RuntimeError as e:
-            print(f"ERROR: {e}", file=sys.stderr)
+            cli_log.error(e)
             return [1.0, 1.0, 1.0]
 
     result = subprocess.run(["xrandr", "--verbose"], capture_output=True, text=True)
@@ -244,7 +249,7 @@ def set_gamma(output, r, g, b):
         try:
             gnome_display_config("set-gamma", output, str(r), str(g), str(b))
         except RuntimeError as e:
-            print(f"ERROR: {e}", file=sys.stderr)
+            cli_log.error(e)
         return
 
     # inverse and round to 2 decimal places
@@ -328,19 +333,19 @@ def get_key():
 def interactive_mode(output=None, load_alias=None):
     outputs, display_names = get_outputs_info()
     if not outputs:
-        print("No outputs found.")
+        cli_log.error("No outputs found.")
         return
 
     # If load_alias is provided, load and apply config
     if load_alias:
         config_data = load_config(load_alias)
         if not config_data:
-            print(f"ERROR: Preset '{load_alias}' not found or invalid.", file=sys.stderr)
+            cli_log.error(f"Preset '{load_alias}' not found or invalid.")
             return
 
         valid, validation_result = validate_config_outputs(config_data, outputs, display_names)
         if not valid:
-            print(f"ERROR: Preset validation failed: {validation_result}", file=sys.stderr)
+            cli_log.error(f"Preset validation failed: {validation_result}")
             return
 
         # Apply configuration
@@ -348,15 +353,15 @@ def interactive_mode(output=None, load_alias=None):
             if output_name in outputs:
                 gamma = list(map(float, gamma_str.split(':')))
                 set_gamma(output_name, *gamma)
-        print(f"Preset '{load_alias}' loaded and applied successfully.")
+        cli_log.ok(f"Preset '{load_alias}' loaded and applied successfully.")
         return
 
     # Determine which output to use
     if output:
         if output not in outputs:
-            print(f"ERROR: Output '{output}' not found. Available outputs:", file=sys.stderr)
+            cli_log.error(f"Output '{output}' not found. Available outputs:")
             for o in outputs:
-                print(f"  {o}", file=sys.stderr)
+                cli_log.info(f"  {o}")
             return
         current_output = output
     else:
@@ -471,7 +476,7 @@ def interactive_mode(output=None, load_alias=None):
 def list_outputs():
     outputs = get_connected_outputs()
     if not outputs:
-        print("No outputs found.", file=sys.stderr)
+        cli_log.error("No outputs found.")
         return
     
     for output in outputs:
@@ -511,17 +516,17 @@ Controls:
         # Load config in non-interactive mode
         config_data = load_config(args.load)
         if not config_data:
-            print(f"ERROR: Preset '{args.load}' not found or invalid.", file=sys.stderr)
+            cli_log.error(f"Preset '{args.load}' not found or invalid.")
             return 1
         
         outputs, display_names = get_outputs_info()
         if not outputs:
-            print("ERROR: No outputs found.", file=sys.stderr)
+            cli_log.error("No outputs found.")
             return 1
 
         valid, validation_result = validate_config_outputs(config_data, outputs, display_names)
         if not valid:
-            print(f"ERROR: Preset validation failed: {validation_result}", file=sys.stderr)
+            cli_log.error(f"Preset validation failed: {validation_result}")
             return 1
         
         # Apply configuration
@@ -530,15 +535,15 @@ Controls:
         resolved_outputs = validation_result['resolved']
         
         if non_matching_outputs:
-            print(f"WARNING: Preset contains outputs not present: {non_matching_outputs}")
-            print(f"Only applying to matching outputs: {matching_outputs}")
+            cli_log.warn(f"Preset contains outputs not present: {non_matching_outputs}")
+            cli_log.info(f"Only applying to matching outputs: {matching_outputs}")
         
         for output_name in matching_outputs:
             gamma_str = resolved_outputs[output_name]
             gamma = list(map(float, gamma_str.split(':'))) 
             set_gamma(output_name, *gamma)
         
-        print(f"Preset '{args.load}' loaded and applied successfully.")
+        cli_log.ok(f"Preset '{args.load}' loaded and applied successfully.")
         return 0
     
     interactive_mode(args.output)

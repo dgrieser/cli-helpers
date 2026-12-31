@@ -1,10 +1,18 @@
 #!/usr/bin/python3
+from pathlib import Path
+import sys
+
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
+
+
 def device_added(path):
-    print("Device seen: " + path)
+    cli_log.info("Device seen: " + path)
     #device = bus.get_object('org.bluez', path)
     #properties = device.GetAll('org.bluez.Device1', dbus_interface='org.freedesktop.DBus.Properties')
     #print("Device seen: " + properties['Address'])
@@ -13,7 +21,7 @@ def device_added(path):
     #    # Add your script execution here
 
 def device_removed(path):
-    print("Device removed: " + path)
+    cli_log.info("Device removed: " + path)
     #device = bus.get_object('org.bluez', path)
     #properties = device.GetAll('org.bluez.Device1', dbus_interface='org.freedesktop.DBus.Properties')
     #print("Device removed: " + properties['Address'])

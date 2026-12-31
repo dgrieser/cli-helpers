@@ -1,5 +1,8 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+. "${_log_script%/*}/lib-log"
+
 set -euo pipefail
 
 BUS_NAME="de.david.grieser.CliHelpers.WindowBridge"
@@ -14,11 +17,9 @@ usage() {
 }
 
 fail_bridge() {
-    cat 1>&2 <<EOF
-ERROR: GNOME Wayland window control requires the ${EXTENSION_UUID} GNOME Shell extension.
+    log_error "GNOME Wayland window control requires the ${EXTENSION_UUID} GNOME Shell extension.
 Install the extension from ${EXTENSION_DIR}, then enable it with:
-  gnome-extensions enable ${EXTENSION_UUID}
-EOF
+  gnome-extensions enable ${EXTENSION_UUID}"
     exit 1
 }
 
@@ -31,15 +32,17 @@ call_bridge() {
 }
 
 unquote_gvariant_string() {
-    python3 -c '
+    CLI_LOG_DIR="$_cli_log_dir" python3 -c '
+import os, sys
+sys.path.insert(0, os.environ["CLI_LOG_DIR"])
+import cli_log
 import ast
-import sys
 
 value = ast.literal_eval(sys.stdin.read())
 if isinstance(value, tuple) and len(value) == 1 and isinstance(value[0], str):
     print(value[0])
 else:
-    sys.exit("ERROR: unexpected GVariant string response")
+    cli_log.fail("unexpected GVariant string response")
 '
 }
 

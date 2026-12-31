@@ -1,5 +1,8 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+. "${_log_script%/*}/lib-log"
+
 # curl_retry ARG...: curl --fail with ARGs, tried again after a dropped connection
 # or a temporary server error. A download continues where it stopped, unless the
 # file changed on the server (ETag). Without "-o FILE" the body is written to
@@ -78,7 +81,7 @@ curl_retry() {
             416) validator="" ;;
         esac
         [ -z "${validator}" ] && [ "${body}" != "/dev/null" ] && : > "${body}"
-        echo "WARNING: Download failed (curl exit code ${rc}), trying again in ${attempt}s (attempt $(( attempt + 1 )) of ${max_attempts})" 1>&2
+        log_warn "Download failed (curl exit code ${rc}), trying again in ${attempt}s (attempt $(( attempt + 1 )) of ${max_attempts})"
         sleep "${attempt}"
     done
 
@@ -99,7 +102,7 @@ curl_script() {
     local script
     script="$(curl_retry -fsSL "${url}")" || return 1
     if [ -z "${script}" ]; then
-        echo "ERROR: ${url} is empty" 1>&2
+        log_error "${url} is empty"
         return 1
     fi
     "${@}" <<< "${script}"

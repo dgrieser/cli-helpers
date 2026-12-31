@@ -12,11 +12,12 @@ import argparse
 import sys
 from pathlib import Path
 
+import cli_log
+
 try:
     from fontTools.ttLib import TTFont
 except ImportError as exc:
-    print(f"ERROR: python3-fonttools is required to change a font's line height: {exc}", file=sys.stderr)
-    sys.exit(1)
+    cli_log.fail(f"python3-fonttools is required to change a font's line height: {exc}")
 
 
 # the glyphs that have to fit in the line: printable ASCII and Latin-1 (accents on
@@ -86,7 +87,7 @@ def main():
         try:
             font = TTFont(path)
         except Exception as exc:  # fontTools raises many types on a broken file
-            print(f"ERROR: {path}: not a font: {exc}", file=sys.stderr)
+            cli_log.error(f"{path}: not a font: {exc}")
             status = 1
             continue
         units = font["head"].unitsPerEm
@@ -95,8 +96,8 @@ def main():
         # the space left over goes half above and half below the glyphs
         spare = line - (high - low)
         if spare < 0:
-            print(f"WARNING: {path}: glyphs reach beyond a line height of {args.line_height}, "
-                  f"they need {(high - low) / units:.2f}", file=sys.stderr)
+            cli_log.warn(f"{path}: glyphs reach beyond a line height of {args.line_height}, "
+                  f"they need {(high - low) / units:.2f}")
         descent = -low + spare // 2
         ascent = line - descent
 

@@ -53,7 +53,7 @@ fi
 pid=$(pidof -x "${bin_path}")
 if [ "${pid}" != "$$" ]; then
     window-focus-by-title "${name}"
-    echo "Focus on ${bin_name}"
+    log_info "Focus on ${bin_name}"
     exit 0
 fi
 
@@ -66,7 +66,7 @@ trap 'rm -rf "${PID_FILE}" "${EXIT_FILE}"' EXIT
 
 launcher_terminal_command || exit 1
 shell_cmd=("${launcher_shell_env[@]}" "${SCRIPT_DIR}/${bin_name}" --shell "${PID_FILE}" "${EXIT_FILE}")
-echo "+ ${launcher_terminal_cmd[*]} ${shell_cmd[*]}" >&2
+log_trace "${launcher_terminal_cmd[*]} ${shell_cmd[*]}"
 "${launcher_terminal_cmd[@]}" "${shell_cmd[@]}" &
 launcher_window_raise
 

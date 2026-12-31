@@ -4,6 +4,11 @@ import sys
 import re
 
 from markdown_to_mrkdwn import SlackMarkdownConverter
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser(
@@ -31,8 +36,7 @@ def main():
         print(slack_text)
         sys.exit(0)
     except Exception as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail(e)
 
 if __name__ == "__main__":
     main()

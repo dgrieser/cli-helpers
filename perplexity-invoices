@@ -40,6 +40,8 @@ LIB = Path(__file__).resolve().parent / "lib" / "cli-helpers"
 if not LIB.is_dir():
     LIB = Path("/usr/local/lib/cli-helpers")
 sys.path.insert(0, str(LIB))
+import cli_log  # noqa: E402
+from cli_log import fail  # noqa: E402
 from chrome_helpers import user_data_dir  # noqa: E402
 
 APP_NAME = os.path.basename(sys.argv[0])
@@ -85,17 +87,8 @@ PRESETS = [
 ]
 
 
-def log(message):
-    print(message, file=sys.stderr)
-
-
 def warning(message):
-    log(f"WARNING: {message}")
-
-
-def fail(message):
-    log(f"ERROR: {message}")
-    sys.exit(1)
+    cli_log.warn(message)
 
 
 def downloads_dir():
@@ -324,12 +317,12 @@ def command_download(args):
             continue
         target = os.path.join(args.output, invoice_filename(invoice))
         if os.path.exists(target) and not args.force:
-            log(f"Exists: {target}")
+            cli_log.info(f"Exists: {target}")
             continue
         try:
             download(url, target)
         except RuntimeError as error:
-            log(f"ERROR: Download of {invoice['invoice_id']} failed: {error}")
+            cli_log.error(f"Download of {invoice['invoice_id']} failed: {error}")
             failed += 1
             continue
         print(target)
@@ -541,12 +534,12 @@ def test_mail(config):
 
 
 def send_test_mail(config):
-    log(f"Sending a test mail to {', '.join(config['to'])} ...")
+    cli_log.info(f"Sending a test mail to {', '.join(config['to'])} ...")
     try:
         send_mail(config, test_mail(config))
     except RuntimeError as error:
         fail(str(error))
-    log("Test mail sent")
+    cli_log.info("Test mail sent")
 
 
 # ---------- setup-email ----------
@@ -600,7 +593,7 @@ def ask_valid(question, default, check):
         problem = check(answer)
         if not problem:
             return answer
-        log(f"ERROR: {problem}")
+        cli_log.error(problem)
 
 
 def ask_password(question):
@@ -624,7 +617,7 @@ def setup_wizard():
         for path in OTHER_EMAIL_CONFIGS:
             current = load_json(path)
             if current:
-                print(f"Defaults taken from {path}\n")
+                cli_log.info(f"Defaults taken from {path}\n")
                 current = {key: value for key, value in current.items()
                            if key in ("host", "port", "security", "username", "from", "to")}
                 break
@@ -661,15 +654,15 @@ def setup_wizard():
     if username:
         stored = password_source({**current, "username": username})
         if not keyring_available():
-            print("  No keyring (Secret Service) reachable on this machine")
+            cli_log.warn("  No keyring (Secret Service) reachable on this machine")
             store_in_file = confirm(f"Store the password in {EMAIL_CONFIG} (mode 0600)?",
                                     bool(current.get("password")))
             if not store_in_file:
-                print(f"  Then set $SMTP_PASSWORD for {APP_NAME} send")
+                cli_log.info(f"  Then set $SMTP_PASSWORD for {APP_NAME} send")
         if keyring_available() or store_in_file:
             password = ask_password(f"Password (empty: keep the one of the {stored})" if stored else "Password")
             if not password and not stored:
-                print("  No password entered, set $SMTP_PASSWORD for the send")
+                cli_log.warn("  No password entered, set $SMTP_PASSWORD for the send")
 
     sender = ask_valid("Sender address", current.get("from") or (username if "@" in username else ""),
                        lambda a: None if valid_address(a) else f"invalid e-mail address \"{a}\"")
@@ -713,7 +706,7 @@ def command_setup_email(args):
         if os.path.exists(EMAIL_CONFIG):
             os.remove(EMAIL_CONFIG)
         clear_keyring_password()
-        log("E-mail settings and stored SMTP password removed")
+        cli_log.info("E-mail settings and stored SMTP password removed")
     elif args.show:
         print(f"E-mail settings ({EMAIL_CONFIG}):\n{describe_config(load_config())}")
     elif args.test:
@@ -733,14 +726,14 @@ def command_send(args):
     invoices = Client(args.user_data_dir, args.profile).invoices(args.since)
     pending = [invoice for invoice in reversed(invoices) if invoice["invoice_id"] not in sent]
     if not pending:
-        log("No invoices to send")
+        cli_log.info("No invoices to send")
         return
     def label(invoice):
         return f"{invoice_date(invoice)} {invoice['invoice_id']} {invoice_amount(invoice)}"
 
     if args.dry_run:
         for invoice in pending:
-            print(f"Would send: {label(invoice)}")
+            cli_log.info(f"Would send: {label(invoice)}")
         return
     failed = 0
     attached, pdfs = [], []
@@ -752,7 +745,7 @@ def command_send(args):
             try:
                 pdfs.append(fetch_pdf(invoice["invoice_pdf"]))
             except RuntimeError as error:
-                log(f"ERROR: Download of {invoice['invoice_id']} failed, not sent: {error}")
+                cli_log.error(f"Download of {invoice['invoice_id']} failed, not sent: {error}")
                 failed += 1
                 continue
             attached.append(invoice)
@@ -770,7 +763,7 @@ def command_send(args):
         else:
             record["to"] = config["to"]
         sent[invoice["invoice_id"]] = record
-        print(f"{'Marked as sent' if args.mark_sent else 'Sent'}: {label(invoice)}")
+        cli_log.ok(f"{'Marked as sent' if args.mark_sent else 'Sent'}: {label(invoice)}")
     save_json(SENT_STATE, sent, 0o600)
     if failed:
         sys.exit(1)
@@ -780,7 +773,7 @@ def command_login(args):
     cookies, key = read_cookies(args.user_data_dir, args.profile)
     _account, old_session = session(cookies)
     if old_session and not args.force:
-        log("Already logged in to perplexity.ai in Chrome (--force opens the login anyway)")
+        cli_log.info("Already logged in to perplexity.ai in Chrome (--force opens the login anyway)")
         return
     profile_arg = f"--profile-directory={args.profile}"
     browser = "chromium" if "chromium" in os.path.basename(args.user_data_dir.rstrip("/")) else "google-chrome"
@@ -789,14 +782,14 @@ def command_login(args):
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except FileNotFoundError:
         fail(f"{browser} not found")
-    log(f"Log in to perplexity.ai in Chrome, waiting up to {args.timeout}s for the login ...")
+    cli_log.info(f"Log in to perplexity.ai in Chrome, waiting up to {args.timeout}s for the login ...")
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         time.sleep(LOGIN_POLL_SECONDS)
         cookies, key = read_cookies(args.user_data_dir, args.profile, key)
         _account, token = session(cookies)
         if token and token != old_session:
-            log("Logged in")
+            cli_log.info("Logged in")
             return
     fail("No login within the timeout (Chrome writes its cookies to disk with a delay, try again)")
 
@@ -867,7 +860,7 @@ def main():
     try:
         args.func(args)
     except KeyboardInterrupt:
-        log("Abort.")
+        cli_log.info("Abort.")
         sys.exit(1)
     except ImportError:
         fail("Python module cryptography not found (package python3-cryptography)")

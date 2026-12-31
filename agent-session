@@ -32,6 +32,12 @@ import unicodedata
 import urllib.parse
 import uuid
 from contextlib import closing
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
+from cli_log import error, fail  # noqa: E402
 
 APP_NAME = os.path.basename(sys.argv[0])
 SCRIPT_PATH = os.path.realpath(__file__)
@@ -391,22 +397,13 @@ def usage():
     sys.exit(1)
 
 
-def error(message):
-    print(f'ERROR: {message}', file=sys.stderr)
-
-
-def fail(message):
-    error(message)
-    sys.exit(1)
-
-
 def verbose(message):
     if verbose_enabled:
-        print('+ ' + str(message).replace('\n', '\n+ '), file=sys.stderr)
+        cli_log.debug(message)
 
 
 def muted(message):
-    print(f'{C_MUTED}{message}{C_RESET}', file=sys.stderr)
+    cli_log.info(message)
 
 
 def which(command):
@@ -5056,6 +5053,7 @@ def main(argv):
             index_only = True
         elif argument == '--verbose':
             verbose_enabled = True
+            os.environ["CLI_NOTICE_DEBUG"] = "1"
         elif argument.startswith('-') and argument != '-':
             error(f'Unknown option: {argument}')
             usage()

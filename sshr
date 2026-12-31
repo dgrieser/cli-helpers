@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "usage: $(basename "$0") [--prompt] [<ssh arguments>]" 1>&2
     exit 1
@@ -19,7 +24,7 @@ ssh_command=""
 if [ "$#" -lt 1 ]; then
     ssh_command="$(tail -n 50 "${HISTORY_FILE}" | tac | grep -E -m 1 "^ssh .+")"
     if [ -z "${ssh_command}" ]; then
-        echo "ERROR: No ssh command found in recent bash history." 1>&2
+        log_error "No ssh command found in recent bash history."
         exit 1
         usage
     fi
@@ -33,7 +38,7 @@ else
 fi
 
 host="$(echo "${ssh_command}" | sed -E "s/^ssh(\s-[^ ]+)*\s+([^-][^ ]+).*$/\2/" | cut -d @ -f 2- | sed 's|^ssh://||')"
-[ -z "${host}" ] && echo "ERROR: No host found in command." 1>&2 && usage
+[ -z "${host}" ] && log_error "No host found in command." && usage
 
 if [ "${PROMPT}" -eq 1 ]; then
     prompt-yes-no "Re-add host ${host} to known hosts"
@@ -44,7 +49,7 @@ fi
 
 actual_host="$(ssh -G "${host}" | awk '/^hostname / { print $2 }')"
 echo
-echo "Re-adding ${actual_host}..."
+log_info "Re-adding ${actual_host}..."
 ssh-keygen -f "${KNOWN_HOSTS}" -R "${actual_host}" 2>/dev/null
 ssh-keyscan -H "${actual_host}" >> "${KNOWN_HOSTS}"
 echo

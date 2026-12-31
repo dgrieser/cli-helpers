@@ -25,7 +25,8 @@
 # shellcheck disable=SC2329
 APP_NAME="$(basename "${0}")"
 REPO_DIR="$(cd "$(dirname "${0}")" && pwd)"
-. "${REPO_DIR}/lib/cli-helpers/local-config"
+. "$REPO_DIR/lib/cli-helpers/lib-log"
+. "$REPO_DIR/lib/cli-helpers/local-config"
 LOCAL_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
 SETUP_CONFIG="${LOCAL_CONFIG_DIR}/cli-helpers/setup.conf"
 setup_value() { local_config_value "${SETUP_CONFIG}" "${1}"; }
@@ -129,16 +130,15 @@ FIREFOX_LEGACY_TLS_PREFS=(
 failed=()
 
 info() {
-    echo 1>&2
-    echo -e "\033[1m${1}\033[0m" 1>&2
+    log_info "$1"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
     exit 1
 }
 
@@ -170,7 +170,7 @@ ask() {
 }
 
 run() {
-    echo "+ ${*}" 1>&2
+    log_trace "${*}"
     "${@}"
     interrupted "${?}"
 }
@@ -187,7 +187,7 @@ run_updater() {
 finish() {
     if [ "${#failed[@]}" -gt 0 ]; then
         info "Done, but these failed or were skipped, see /var/log/updater.log:"
-        printf '  %s\n' "${failed[@]}" 1>&2
+        log_error "$(printf '  %s\n' "${failed[@]}")"
         exit 1
     fi
     info "Done"
@@ -218,7 +218,7 @@ choose_backup() {
         items+=("${dir}"$'\t'"${dir}")
     done < <("${REPO_DIR}/setup-backup" --find)
     items+=("${other}"$'\t'"${other}" "${none}"$'\t'"${none}")
-    [ "${#items[@]}" -eq 2 ] && echo "No backups on the attached drives and media" 1>&2
+    [ "${#items[@]}" -eq 2 ] && log_info "No backups on the attached drives and media"
     choice="$(prompt_run prompt-select --delimiter $'\t' -p "Backup to restore from:" "${items[@]}")"
     [ -z "${choice}" ] || [ "${choice}" = "${none}" ] && return 0
     if [ "${choice}" = "${other}" ]; then
@@ -243,7 +243,7 @@ choose_backup() {
         return 0
     fi
     BACKUP_DIR="${choice}"
-    echo "Restoring from ${BACKUP_DIR}" 1>&2
+    log_info "Restoring from ${BACKUP_DIR}"
 }
 
 # restore_part PART TARGET: the files of PART of the backup into the folder
@@ -259,14 +259,14 @@ restore_part() {
         mkdir -p "$(dirname "${dst}/${rel}")" && cp -P -p "${file}" "${dst}/${rel}" \
             && count=$((count + 1)) || failed+=("restore ${1}/${rel}")
     done < <(find "${src}" \( -type f -o -type l \) -print0)
-    echo "${1}: restored ${count} files to ${dst}$([ "${kept}" -gt 0 ] && echo ", kept ${kept} that were there")" 1>&2
+    log_info "${1}: restored ${count} files to ${dst}$([ "${kept}" -gt 0 ] && echo ", kept ${kept} that were there")"
 }
 
 # has_part PART: whether the backup has PART; says so when not
 has_part() {
     [ -z "${BACKUP_DIR}" ] && return 1
     [ -d "${BACKUP_DIR}/${1}" ] && return 0
-    echo "No ${1}/ in the backup" 1>&2
+    log_info "No ${1}/ in the backup"
     return 1
 }
 
@@ -314,7 +314,7 @@ setup_keyring() {
 
     if [ -n "${BACKUP_DIR}" ]; then
         mapfile -t files < <(find "${BACKUP_DIR}/keyrings" -maxdepth 1 -type f -name '*.keyring' 2>/dev/null | sort)
-        [ "${#files[@]}" -eq 0 ] && echo "No keyring files in the backup" 1>&2
+        [ "${#files[@]}" -eq 0 ] && log_info "No keyring files in the backup"
         for file in "${files[@]}"; do
             run "${keyring_cli}" import "${file}" || failed+=("keyring-cli import ${file}")
         done
@@ -324,7 +324,7 @@ setup_keyring() {
     if [ "${#names[@]}" -gt 0 ] && ask "Restore the SSH keys of the keyring (${names[*]}) to ~/.ssh?"; then
         for name in "${names[@]}"; do
             if [ -e "${HOME}/.ssh/${name}" ]; then
-                echo "Kept ${HOME}/.ssh/${name}" 1>&2
+                log_info "Kept ${HOME}/.ssh/${name}"
                 continue
             fi
             run "${keyring_cli}" ssh-restore "${name}" || failed+=("keyring-cli ssh-restore ${name}")
@@ -334,7 +334,7 @@ setup_keyring() {
     # the SSH config is not in this public repo: it names internal hosts
     if secret-tool lookup type ssh-config name config > /dev/null 2>&1; then
         if [ -e "${HOME}/.ssh/config" ]; then
-            echo "Kept ${HOME}/.ssh/config" 1>&2
+            log_info "Kept ${HOME}/.ssh/config"
         elif ask "Restore the SSH config of the keyring to ~/.ssh/config?"; then
             run "${keyring_cli}" ssh-config-restore || failed+=("keyring-cli ssh-config-restore")
         fi
@@ -345,7 +345,7 @@ setup_keyring() {
     # its own (else it asks for Codeium: Sign In); a key that is there is kept
     if secret-tool lookup type codeium name api-key > /dev/null 2>&1; then
         if [ -n "$(jq -r '.apiKey // empty' "${codeium_config}" 2>/dev/null)" ] && [ -s "${codeium_sublime_key}" ]; then
-            echo "Kept the API key of Codeium in ${codeium_config} and ${codeium_sublime_key}" 1>&2
+            log_info "Kept the API key of Codeium in ${codeium_config} and ${codeium_sublime_key}"
         elif ask "Restore the API key of Codeium of the keyring for its plugins of Vim and Sublime Text?"; then
             run "${keyring_cli}" codeium-restore || failed+=("keyring-cli codeium-restore")
         fi
@@ -359,7 +359,7 @@ setup_keyring() {
         for name in "${names[@]}"; do
             type="$(nmcli -g connection.type connection show id "${name}" 2>/dev/null)"
             if [ -n "${type}" ]; then
-                echo "Kept network connection ${name}" 1>&2
+                log_info "Kept network connection ${name}"
                 continue
             fi
             type="$(secret-tool lookup type nm-connection name "${name}" part keyfile \
@@ -431,7 +431,7 @@ login_github() {
         fi
         gh auth login
     done
-    echo "Logged in to github.com" 1>&2
+    log_ok "Logged in to github.com"
 }
 
 # the keys that may log in over SSH from ssh/authorized_keys of the backup,
@@ -441,7 +441,7 @@ restore_ssh() {
     local src="${BACKUP_DIR}/ssh/authorized_keys" dst="${HOME}/.ssh/authorized_keys" key count=0
     has_part ssh || return 0
     if [ ! -f "${src}" ]; then
-        echo "No ssh/authorized_keys in the backup" 1>&2
+        log_info "No ssh/authorized_keys in the backup"
         return 0
     fi
     info "SSH: add the keys of authorized_keys from the backup"
@@ -460,7 +460,7 @@ restore_ssh() {
         fi
         count=$((count + 1))
     done < "${src}"
-    echo "ssh: added ${count} keys to ${dst}" 1>&2
+    log_info "ssh: added ${count} keys to ${dst}"
 }
 
 # the own scripts of ~/bin from bin/ of the backup, before setting up the VPN
@@ -492,7 +492,7 @@ setup_vpn() {
     fi
 
     if [ "$(nmcli -g connection.type connection show id "${VPN_NAME}" 2>/dev/null)" = vpn ]; then
-        echo "VPN connection ${VPN_NAME} is loaded" 1>&2
+        log_info "VPN connection ${VPN_NAME} is loaded"
     elif secret-tool lookup type nm-connection name "${VPN_NAME}" part keyfile > /dev/null 2>&1; then
         run "${REPO_DIR}/keyring-cli" nm-restore "${VPN_NAME}" || failed+=("keyring-cli nm-restore ${VPN_NAME}")
     else
@@ -647,13 +647,13 @@ method=auto
 never-default=true
 EOF
     if sudo cmp -s "${tmp}" "${dst}"; then
-        echo "VPN connection ${HOME_VPN_NAME} is up to date" 1>&2
+        log_ok "VPN connection ${HOME_VPN_NAME} is up to date"
         rm -f "${tmp}"
         return 0
     fi
     # no diff, the keyfile holds the secrets
     if sudo test -e "${dst}" && ! ask "Replace the ${HOME_VPN_NAME} connection ${dst}, it differs from the one of the keyring?"; then
-        echo "Kept ${dst}" 1>&2
+        log_info "Kept ${dst}"
         rm -f "${tmp}"
         # charon-nm installs no routes (see above): without its own route to the
         # home network, the kept connection sends nothing through the tunnel
@@ -691,7 +691,7 @@ install_etc_files() {
             [ ! -x "${src}" ] || mode=755
         fi
         if sudo cmp -s "${src}" "${dst}" && [ "$(sudo stat -c '%a:%u:%g' "${dst}")" = "${mode}:0:0" ]; then
-            echo "${dst} is up to date" >&2
+            log_ok "${dst} is up to date"
             continue
         fi
         if sudo test -e "${dst}"; then
@@ -700,7 +700,7 @@ install_etc_files() {
                 *) sudo diff -u "${dst}" "${src}" >&2 ;;
             esac
             if ! ask "Replace ${dst} with the new configuration?"; then
-                echo "Kept ${dst}" >&2
+                log_info "Kept ${dst}"
                 continue
             fi
         fi
@@ -793,7 +793,7 @@ dial_vpn() {
         if [ -r "${XDG_CONFIG_HOME:-${HOME}/.config}/work-link/config.toml" ] && ask "Dial it with work-link?"; then
             run "${WORK_LINK}" connect && continue
         fi
-        echo "Connect the ${VPN_NAME} VPN from GNOME or use work-link connect --ask" 1>&2
+        log_info "Connect the ${VPN_NAME} VPN from GNOME or use work-link connect --ask"
         ask "Try ${host} again?" || return 1
     done
 }
@@ -822,7 +822,7 @@ login_gitlab() {
         fi
         glab auth login --hostname "${host}"
     done
-    echo "Logged in to ${host}" 1>&2
+    log_ok "Logged in to ${host}"
 }
 
 install_gh_glab() {
@@ -848,7 +848,7 @@ store_work_ssh_key() {
     [ -n "${host}" ] || return 0
     info "${host}: store its host key in ~/.ssh/known_hosts"
     if ssh-keygen -F "${host}" > /dev/null 2>&1; then
-        echo "Kept the host key of ${host} in ${HOME}/.ssh/known_hosts" >&2
+        log_info "Kept the host key of ${host} in ${HOME}/.ssh/known_hosts"
         return 0
     fi
     if [ -n "${WORK_GITLAB}" ] && ! dial_vpn "${WORK_GITLAB}"; then
@@ -942,11 +942,11 @@ restore_sublime() {
     has_part sublime-text || return 0
     info "Sublime Text: restore its session (the open files and their unsaved text) from the backup"
     if diff -rq "${BACKUP_DIR}/sublime-text" "${dir}" > /dev/null 2>&1; then
-        echo "sublime-text: ${dir} has the session of the backup already" 1>&2
+        log_info "sublime-text: ${dir} has the session of the backup already"
         return 0
     fi
     if [ -e "${dir}" ] && ! ask "Replace the Sublime Text session here with the one of the backup (it is moved aside)?"; then
-        echo "Kept ${dir}" 1>&2
+        log_info "Kept ${dir}"
         return 0
     fi
     if pgrep -x sublime_text > /dev/null 2>&1; then
@@ -976,10 +976,10 @@ restore_chrome() {
     local -a files=()
     has_part chrome || return 0
     archive="${BACKUP_DIR}/chrome/google-chrome.tar.gz"
-    [ -f "${archive}" ] || { echo "No google-chrome.tar.gz in chrome/ of the backup" 1>&2; return 0; }
+    [ -f "${archive}" ] || { log_info "No google-chrome.tar.gz in chrome/ of the backup"; return 0; }
     info "Chrome: restore its profile (bookmarks, history, passwords, cookies, extensions, settings) and the key of its passwords and cookies from the backup"
     if [ -e "${dir}" ] && ! ask "Replace the Chrome profile here with the one of the backup (it is moved aside, its passwords and cookies cannot be read any more)?"; then
-        echo "Kept ${dir}" 1>&2
+        log_info "Kept ${dir}"
         return 0
     fi
     while pgrep -x chrome > /dev/null 2>&1; do
@@ -1034,14 +1034,14 @@ restore_agents() {
     info "Agents: restore the sessions, histories, memories and settings of Claude Code, Codex and opencode from the backup"
     for archive in "${BACKUP_DIR}/agents"/*.tar.gz; do
         [ -f "${archive}" ] || continue
-        echo "Restoring $(basename "${archive}" .tar.gz)" 1>&2
+        log_info "Restoring $(basename "${archive}" .tar.gz)"
         if tar -xzf "${archive}" -C "${HOME}" --skip-old-files; then
             count=$((count + 1))
         else
             failed+=("agents $(basename "${archive}")")
         fi
     done
-    echo "agents: restored ${count} to ${HOME}" 1>&2
+    log_info "agents: restored ${count} to ${HOME}"
 }
 
 # restore_git_repo DIR: the repo of DIR of git/ of the backup to its path under
@@ -1069,7 +1069,7 @@ restore_git_repo() {
         esac
     done < "${src}/manifest"
 
-    echo "${rel}" 1>&2
+    log_info "${rel}"
     if [ ! -e "${dst}/.git" ]; then
         if [ "${#remotes[@]}" -gt 0 ]; then
             # from origin, or the first remote; the others are added after the clone
@@ -1262,7 +1262,7 @@ login_agents() {
     local claude codex
     if claude="$(agent_cmd claude)"; then
         if "${claude}" auth status --json 2>/dev/null | grep -q '"loggedIn": *true'; then
-            echo "Claude Code is logged in" 1>&2
+            log_info "Claude Code is logged in"
         else
             info "Claude Code: log in to your Anthropic account"
             if ask "Log in to Claude Code (claude auth login)?"; then
@@ -1272,7 +1272,7 @@ login_agents() {
     fi
     if codex="$(agent_cmd codex)"; then
         if "${codex}" login status > /dev/null 2>&1; then
-            echo "Codex is logged in" 1>&2
+            log_info "Codex is logged in"
         else
             info "Codex: log in with ChatGPT or an API key"
             if ask "Log in to Codex (codex login)?"; then
@@ -1325,7 +1325,7 @@ select_categories() {
         list="$(members "${category}")"
         # on a headless system a category of desktop apps only has nothing to install
         if [ -z "${list}" ]; then
-            echo "Skipping ${category}${description:+ (${description})}: nothing in it for a headless system" 1>&2
+            log_info "Skipping ${category}${description:+ (${description})}: nothing in it for a headless system"
             continue
         fi
         info "${category}${description:+: ${description}}"
@@ -1408,7 +1408,7 @@ setup_kubeconfigs() {
         clusters+=("${cluster}")
     done < <(k-ctx list --remote 2>/dev/null | tail -n +2 | awk '{ print $1 }' | sort -u)
     if [ "${#clusters[@]}" -eq 0 ]; then
-        echo "Every cluster has a kubeconfig in ${HOME}/.kube" 1>&2
+        log_info "Every cluster has a kubeconfig in ${HOME}/.kube"
         return 0
     fi
 
@@ -1450,10 +1450,10 @@ firefox_profile_dir() {
 setup_firefox_legacy() {
     local hosts profile user_js overrides pref name value target host port fingerprint tmp
     local -a fingerprints=()
-    command -v firefox > /dev/null 2>&1 || { echo "Firefox is not installed, no legacy TLS for it" 1>&2; return 0; }
+    command -v firefox > /dev/null 2>&1 || { log_info "Firefox is not installed, no legacy TLS for it"; return 0; }
     hosts="$(secret-tool lookup type dotfile-secret name "${LEGACY_TLS_SECRET}" 2>/dev/null)"
     if [ -z "${hosts}" ]; then
-        echo "No ${LEGACY_TLS_SECRET} in the keyring, no legacy TLS for Firefox (store it: secret-tool store --label=\"dotfile ${LEGACY_TLS_SECRET}\" type dotfile-secret name ${LEGACY_TLS_SECRET})" 1>&2
+        log_info "No ${LEGACY_TLS_SECRET} in the keyring, no legacy TLS for Firefox (store it: secret-tool store --label=\"dotfile ${LEGACY_TLS_SECRET}\" type dotfile-secret name ${LEGACY_TLS_SECRET})"
         return 0
     fi
     info "Firefox: TLS 1.0/1.1 and certificate exceptions for ${hosts}"
@@ -1479,7 +1479,7 @@ setup_firefox_legacy() {
         # a line of the same preference with another value is replaced
         sed -i "/^user_pref(\"${name//./\\.}\",/d" "${user_js}"
         echo "user_pref(\"${name}\", ${value});" >> "${user_js}"
-        echo "${user_js}: ${name} = ${value}" 1>&2
+        log_info "${user_js}: ${name} = ${value}"
     done
 
     overrides="${profile}/cert_override.txt"
@@ -1505,12 +1505,12 @@ setup_firefox_legacy() {
             continue
         fi
         if grep -qF "${host}:${port}:	OID.2.16.840.1.101.3.4.2.1	${fingerprint}	" "${tmp}"; then
-            echo "Firefox trusts the certificate of ${host}:${port} already" 1>&2
+            log_info "Firefox trusts the certificate of ${host}:${port} already"
             continue
         fi
         sed -i "/^${host//./\\.}:${port}:	/d" "${tmp}"
         printf '%s:%s:\tOID.2.16.840.1.101.3.4.2.1\t%s\t\n' "${host}" "${port}" "${fingerprint}" >> "${tmp}"
-        echo "Firefox trusts the certificate of ${host}:${port} (SHA-256 ${fingerprint})" 1>&2
+        log_info "Firefox trusts the certificate of ${host}:${port} (SHA-256 ${fingerprint})"
     done
     cmp -s "${tmp}" "${overrides}" || install -m 600 "${tmp}" "${overrides}" || failed+=("firefox: write ${overrides}")
     rm -f "${tmp}"
@@ -1589,7 +1589,7 @@ while [ "${#}" -gt 0 ]; do
     case "${1}" in
         -l|--list) list_steps; exit 0 ;;
         -h|--help) usage ;;
-        -*)        echo "ERROR: Unknown option ${1}" 1>&2; usage ;;
+        -*)        log_error "Unknown option ${1}"; usage ;;
         *)
             list_steps | awk '{ print $1 }' | grep -qxF -- "${1}" || fail "Unknown step ${1}, see ${APP_NAME} --list"
             wanted+=("${1}")

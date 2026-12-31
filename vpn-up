@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage()
 {
     echo "Usage: vpn-up <vpn-name> [-d|--down]"
@@ -38,7 +43,7 @@ uuid_list="$(nmcli -t -f TYPE,NAME,UUID c | grep "^vpn:")"
 [ -n "${name}" ] && uuid_list="$(echo "${uuid_list}" | grep "^vpn:${name}")"
 uuid_list="$(echo "${uuid_list}" | cut -d ':' -f 3)"
 if [ -z "${uuid_list}" ]; then
-    echo "ERROR: No VPN found"
+    log_error "No VPN found"
     exit 1
 fi
 

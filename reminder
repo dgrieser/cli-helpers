@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 REMINDER_DIR="${HOME}/.cache/reminder"
 # Persisted display order for active reminders: one basename per line. Read on
@@ -64,7 +69,7 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -142,7 +147,7 @@ print_reminders() {
         [ -n "${f}" ] && reminders+=("${f}")
     done < <(list_files_ordered)
     if [ "${#reminders[@]}" -eq 0 ]; then
-        echo "No reminders." 1>&2
+        log_info "No reminders."
         return 0
     fi
     # glow pads each line to its wrap width PLUS the style's 2-column left
@@ -990,7 +995,7 @@ edit_mode() {
 
     # Report what the save applied, one coloured change per line. Printed after
     # the clear so it survives onto the cleared screen.
-    [ "${#change_log[@]}" -gt 0 ] && printf '%s\n' "${change_log[@]}" 1>&2
+    [ "${#change_log[@]}" -gt 0 ] && log_info "$(printf '%s\n' "${change_log[@]}")"
 }
 
 # --- argument parsing -------------------------------------------------------
@@ -1032,7 +1037,7 @@ case "${mode}" in
         if [ -n "${tmp}" ]; then
             path="$(save_reminder "${tmp}")"
             rm -f "${tmp}"
-            echo "Saved: ${path}" 1>&2
+            log_ok "Saved: ${path}"
             # A new item was applied: rewrite the order file. The new reminder is
             # untracked (newest), so it lands on top; existing order is preserved.
             order_paths=()
@@ -1041,7 +1046,7 @@ case "${mode}" in
             done < <(list_files_ordered)
             persist_order "${order_paths[@]}"
         else
-            echo "No reminder added." 1>&2
+            log_info "No reminder added."
         fi
         ;;
     edit)

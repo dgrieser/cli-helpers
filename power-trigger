@@ -6,6 +6,11 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+import sys
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 # On battery with the lid closed: power saver immediately. Suspend only when the
 # battery is low: under 30 % once the lid is closed for 30 minutes, under 10 % once it
@@ -53,12 +58,12 @@ def umount_cifs(force=False, lazy=False):
         subprocess.run(cmd, check=False)
 
 def on_lid_opened_event():
-    print(f'Detected lid open')
+    cli_log.info(f'Detected lid open')
     set_screens_on(True)
     schedule_network_wake_check()
 
 def on_lid_closed_event():
-    print(f'Detected lid close')
+    cli_log.info(f'Detected lid close')
     lock_screen()
     schedule_screens_off(SECONDS_DELAY_SCREEN_OFF_AFTER_LOCK)
 
@@ -69,13 +74,13 @@ def on_prepare_for_sleep(suspending):
         on_resume()
 
 def on_suspend():
-    print(f'Detected system suspend')
+    cli_log.info(f'Detected system suspend')
 
 def on_resume():
-    print(f'Detected system resume with lid {"open" if is_lid_open else "closed"}')
+    cli_log.info(f'Detected system resume with lid {"open" if is_lid_open else "closed"}')
     schedule_network_wake_check()
     if not is_lid_open and is_on_battery:
-        print('Lid still closed and on battery, checking the battery')
+        cli_log.info('Lid still closed and on battery, checking the battery')
         check_suspend()
 
 # A resume can kill systemd-logind (systemd watchdog, 2026-11-15) before it sends
@@ -92,11 +97,11 @@ def wake_network_if_stuck_asleep():
         logind = bus.get('org.freedesktop.login1', '/org/freedesktop/login1')
         if logind.PreparingForSleep:
             return False
-        print('NetworkManager is asleep but the system is not suspending, waking it up')
+        cli_log.info('NetworkManager is asleep but the system is not suspending, waking it up')
         nm.Sleep(False)
         notify('Network woken up', 'NetworkManager was still asleep after a resume.')
     except Exception as e:
-        print(f'Could not check or wake NetworkManager: {e}')
+        cli_log.warn(f'Could not check or wake NetworkManager: {e}')
     return False  # a GLib timeout callback, do not repeat
 
 def schedule_network_wake_check(delay=SECONDS_DELAY_NETWORK_WAKE_CHECK):
@@ -104,10 +109,10 @@ def schedule_network_wake_check(delay=SECONDS_DELAY_NETWORK_WAKE_CHECK):
 
 def on_logind_owner_changed(name, old_owner, new_owner):
     if not new_owner:
-        print('systemd-logind left the bus')
+        cli_log.info('systemd-logind left the bus')
         return
     # logind is up before this user service starts, so a new owner is a restart
-    print('systemd-logind restarted, sessions lost their devices and NetworkManager may still be asleep')
+    cli_log.info('systemd-logind restarted, sessions lost their devices and NetworkManager may still be asleep')
     schedule_network_wake_check()
     notify('systemd-logind restarted',
            'If keyboard or mouse do not respond anymore, log out and in again.', urgency='critical')
@@ -116,7 +121,7 @@ def notify(summary, body, urgency='normal'):
     try:
         subprocess.run(['notify-send', f'--urgency={urgency}', '--app-name=power-trigger', summary, body], check=False)
     except OSError as e:
-        print(f'Could not send notification: {e}')
+        cli_log.warn(f'Could not send notification: {e}')
 
 # The shared session bus of GLib (pydbus.SessionBus) raises SIGTERM when it closes.
 # A GNOME Shell crash restarts the session bus (gnome-session-restart-dbus.service),
@@ -142,7 +147,7 @@ def get_session_bus():
     return session_bus
 
 def on_session_bus_closed(*args):
-    print('Session bus closed, connecting again')
+    cli_log.info('Session bus closed, connecting again')
     schedule_session_bus_reconnect()
 
 def schedule_session_bus_reconnect():
@@ -158,7 +163,7 @@ def reconnect_session_bus():
     try:
         get_session_bus()
     except Exception as e:
-        print(f'Could not connect to the session bus: {e}')
+        cli_log.warn(f'Could not connect to the session bus: {e}')
         schedule_session_bus_reconnect()
     return False  # a GLib timeout callback, do not repeat
 
@@ -178,10 +183,10 @@ def set_screens_on(on):
         display = get_session_bus().get('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig')
         mode = MUTTER_POWER_SAVE_ON if on else MUTTER_POWER_SAVE_OFF
         if display.PowerSaveMode != mode:
-            print(f'Turning screens {"on" if on else "off"}')
+            cli_log.info(f'Turning screens {"on" if on else "off"}')
             display.PowerSaveMode = mode
     except Exception as e:
-        print(f'Could not turn screens {"on" if on else "off"}: {e}')
+        cli_log.warn(f'Could not turn screens {"on" if on else "off"}: {e}')
 
 def turn_screens_off_if_lid_closed():
     global screens_off_source
@@ -192,12 +197,12 @@ def turn_screens_off_if_lid_closed():
     try:
         get_session_bus()
     except Exception as e:
-        print(f'Could not turn screens off: {e}')
+        cli_log.warn(f'Could not turn screens off: {e}')
         return False
     since_change = time.monotonic() - last_monitors_change
     if since_change < SECONDS_MONITORS_SETTLE:
         wait = SECONDS_MONITORS_SETTLE - since_change
-        print(f'Monitors changed {since_change:.1f} seconds ago, turning screens off in {wait:.1f} seconds')
+        cli_log.info(f'Monitors changed {since_change:.1f} seconds ago, turning screens off in {wait:.1f} seconds')
         schedule_screens_off(wait)
         return False
     set_screens_on(False)
@@ -217,7 +222,7 @@ def read_backlights(attribute):
         try:
             levels[path.parent.name] = int(path.read_text())
         except (OSError, ValueError) as e:
-            print(f'Could not read {path}: {e}')
+            cli_log.warn(f'Could not read {path}: {e}')
     return levels
 
 def set_backlights(levels):
@@ -226,7 +231,7 @@ def set_backlights(levels):
             session = bus.get('org.freedesktop.login1', '/org/freedesktop/login1/session/auto')
             session.SetBrightness('backlight', device, level)
         except Exception as e:
-            print(f'Could not set brightness of {device} to {level}: {e}')
+            cli_log.warn(f'Could not set brightness of {device} to {level}: {e}')
 
 def use_ac_power():
     global power_profile_before, brightness_before
@@ -235,7 +240,7 @@ def use_ac_power():
     try:
         get_power_profiles().ActiveProfile = 'performance'
     except Exception as e:
-        print(f'Could not switch to performance: {e}')
+        cli_log.warn(f'Could not switch to performance: {e}')
     set_backlights(read_backlights('max_brightness'))
 
 def set_power_saver():
@@ -245,11 +250,11 @@ def set_power_saver():
         current = power_profiles.ActiveProfile
         if current == POWER_PROFILE_POWER_SAVER:
             return
-        print(f'Switching power profile from {current} to {POWER_PROFILE_POWER_SAVER}')
+        cli_log.info(f'Switching power profile from {current} to {POWER_PROFILE_POWER_SAVER}')
         power_profiles.ActiveProfile = POWER_PROFILE_POWER_SAVER
         power_profile_before = current
     except Exception as e:
-        print(f'Could not switch to power profile {POWER_PROFILE_POWER_SAVER}: {e}')
+        cli_log.warn(f'Could not switch to power profile {POWER_PROFILE_POWER_SAVER}: {e}')
 
 # any other profile in between, even power-saver chosen again later, belongs to the user
 def on_power_profiles_properties_changed(params):
@@ -258,7 +263,7 @@ def on_power_profiles_properties_changed(params):
     if power_profile_before is None or 'ActiveProfile' not in changed:
         return
     if changed['ActiveProfile'] != POWER_PROFILE_POWER_SAVER:
-        print(f'Power profile changed to {changed["ActiveProfile"]}, not restoring {power_profile_before} anymore')
+        cli_log.info(f'Power profile changed to {changed["ActiveProfile"]}, not restoring {power_profile_before} anymore')
         power_profile_before = None
 
 # leaves a profile alone that was changed after set_power_saver
@@ -271,17 +276,17 @@ def restore_power_profile():
         power_profiles = get_power_profiles()
         current = power_profiles.ActiveProfile
         if current != POWER_PROFILE_POWER_SAVER:
-            print(f'Power profile changed to {current} meanwhile, not restoring {previous}')
+            cli_log.info(f'Power profile changed to {current} meanwhile, not restoring {previous}')
         else:
-            print(f'Restoring power profile {previous}')
+            cli_log.info(f'Restoring power profile {previous}')
             power_profiles.ActiveProfile = previous
         power_profile_before = None
     except Exception as e:
         # keep it for the next restore attempt
-        print(f'Could not restore power profile {previous}: {e}')
+        cli_log.warn(f'Could not restore power profile {previous}: {e}')
 
 def lock_screen():
-    print('Locking screen')
+    cli_log.info('Locking screen')
     subprocess.run(['loginctl', 'lock-session'])
 
 def suspend_laptop():
@@ -289,11 +294,11 @@ def suspend_laptop():
     now = time.time()
     if suspend_pending:
         # the pending one may be dropped for a lid or power change, so check again
-        print(f'Suspend already pending, checking again in {SECONDS_DELAY_BETWEEN_SUSPENDS} seconds')
+        cli_log.info(f'Suspend already pending, checking again in {SECONDS_DELAY_BETWEEN_SUSPENDS} seconds')
         schedule_suspend_check(SECONDS_DELAY_BETWEEN_SUSPENDS)
         return
     if now - last_suspend_timestamp < SECONDS_DELAY_BETWEEN_SUSPENDS:
-        print(f'Last suspend call was less than {SECONDS_DELAY_BETWEEN_SUSPENDS} seconds ago, checking again later')
+        cli_log.info(f'Last suspend call was less than {SECONDS_DELAY_BETWEEN_SUSPENDS} seconds ago, checking again later')
         schedule_suspend_check(SECONDS_DELAY_BETWEEN_SUSPENDS)
         return
     last_suspend_timestamp = now
@@ -304,13 +309,13 @@ def suspend_laptop():
 def unmount_and_suspend(generation):
     global suspend_pending
     try:
-        print('Unmounting cifs')
+        cli_log.info('Unmounting cifs')
         umount_cifs(force=True)
         # the lid or the power source may change while the unmount runs, even back again
         if generation != power_state_generation:
-            print('Lid or power source changed while unmounting, not suspending')
+            cli_log.info('Lid or power source changed while unmounting, not suspending')
             return
-        print('Suspending laptop')
+        cli_log.info('Suspending laptop')
         subprocess.run(['systemctl', 'suspend'])
     finally:
         suspend_pending = False
@@ -325,7 +330,7 @@ def get_battery_percent():
     try:
         return float(battery.Percentage)
     except Exception as e:
-        print(f'Could not read the battery level: {e}')
+        cli_log.warn(f'Could not read the battery level: {e}')
         return None
 
 # how long the lid must be closed before a suspend at this battery level, None for never
@@ -352,10 +357,10 @@ def check_suspend():
         return
     level = 'unknown' if percent is None else f'{percent:.0f} %'
     if closed < required:
-        print(f'Battery at {level}, suspending once the lid is closed for {required} seconds')
+        cli_log.info(f'Battery at {level}, suspending once the lid is closed for {required} seconds')
         schedule_suspend_check(required - closed)
         return
-    print(f'Battery at {level} and lid closed for {closed:.0f} seconds, suspending')
+    cli_log.info(f'Battery at {level} and lid closed for {closed:.0f} seconds, suspending')
     suspend_laptop()
 
 def schedule_suspend_check(delay):
@@ -401,7 +406,7 @@ def on_upower_properties_changed(*args):
     is_lid_open, is_on_battery = lid_open, on_battery
 
     if power_changed:
-        print(f'Detected change to {"battery" if on_battery else "AC"} power')
+        cli_log.info(f'Detected change to {"battery" if on_battery else "AC"} power')
     if on_battery and not lid_open:
         start_closed_battery_period()
     elif power_changed and not on_battery:
@@ -461,8 +466,8 @@ for power_profiles_object in ('/org/freedesktop/UPower/PowerProfiles', '/net/had
         signal_fired=lambda sender, object, iface, signal, params: on_power_profiles_properties_changed(params)
     )
 
-print('Starting power trigger...')
-print(f'Currently running on {"battery" if is_on_battery else "AC"} power, battery at {get_battery_percent()} %')
+cli_log.info('Starting power trigger...')
+cli_log.info(f'Currently running on {"battery" if is_on_battery else "AC"} power, battery at {get_battery_percent()} %')
 reconnect_session_bus()
 if is_on_battery and not is_lid_open:
     start_closed_battery_period()

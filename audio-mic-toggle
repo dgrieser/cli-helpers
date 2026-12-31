@@ -28,6 +28,11 @@ import os
 import select
 import subprocess
 import sys
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 KEYCHRON_VENDOR = 0x3434
 # usage page 0xFF60, usage 0x61: the raw HID interface of QMK (VIA, Keychron Launcher)
@@ -259,7 +264,7 @@ def parse_key(value):
     try:
         row, col = (int(part) for part in value.split(","))
     except ValueError:
-        raise SystemExit(f"audio-mic-toggle: key must be ROW,COL, not '{value}'")
+        cli_log.fail(f"audio-mic-toggle: key must be ROW,COL, not '{value}'")
     return row, col
 
 
@@ -309,7 +314,7 @@ def main():
         try:
             light_keyboard(path, name, color, key)
         except KeyboardError as e:
-            print(f"audio-mic-toggle: {e}", file=sys.stderr)
+            cli_log.error(f"audio-mic-toggle: {e}")
             status = 1
     return status
 
@@ -318,6 +323,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except subprocess.CalledProcessError as e:
-        sys.exit(f"audio-mic-toggle: {' '.join(e.cmd)} failed (exit {e.returncode})")
+        cli_log.fail(f"audio-mic-toggle: {' '.join(e.cmd)} failed (exit {e.returncode})")
     except FileNotFoundError as e:
-        sys.exit(f"audio-mic-toggle: {e.filename} not found")
+        cli_log.fail(f"audio-mic-toggle: {e.filename} not found")

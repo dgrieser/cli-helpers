@@ -59,7 +59,7 @@ if [ "${1}" = "--run" ]; then
     "${@}"
     status=$?
     if [ "${keep}" -eq 1 ]; then
-        [ "${status}" -eq 0 ] || echo "${APP_NAME}: ${1} exited with status ${status}" 1>&2
+        [ "${status}" -eq 0 ] || log_error "${APP_NAME}: ${1} exited with status ${status}"
         read -rsp "Press Enter to close" _
     fi
     exit 0
@@ -74,13 +74,13 @@ while [ "${#}" -gt 0 ]; do
             shift
             theme_name="${1}"
             if ! [[ "${theme_name}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
-                echo "ERROR: THEME is one word of letters, digits, dashes and underscores, not ${theme_name}" 1>&2
+                log_error "THEME is one word of letters, digits, dashes and underscores, not ${theme_name}"
                 exit 1
             fi
             ;;
         -h | --help) usage; exit 0 ;;
         --) shift; break ;;
-        -*) echo "ERROR: unknown option ${1}" 1>&2; usage; exit 1 ;;
+        -*) log_error "unknown option ${1}"; usage; exit 1 ;;
         *) break ;;
     esac
     shift
@@ -95,7 +95,7 @@ fi
 # one word, so window-by-title also finds it on X11 (it compares wmctrl's first
 # title word); also a folder name
 if ! [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
-    echo "ERROR: NAME is one word of letters, digits and dashes, not ${name}" 1>&2
+    log_error "NAME is one word of letters, digits and dashes, not ${name}"
     exit 1
 fi
 
@@ -108,7 +108,7 @@ else
     runtime_base="/tmp/${APP_NAME}-$(id -u)"
     mkdir -m 700 -p "${runtime_base}" 2>/dev/null
     if [ -L "${runtime_base}" ] || [ ! -O "${runtime_base}" ]; then
-        echo "ERROR: ${runtime_base} is not a folder of your own" 1>&2
+        log_error "${runtime_base} is not a folder of your own"
         exit 1
     fi
     chmod 700 "${runtime_base}" || exit 1
@@ -118,7 +118,7 @@ launcher_themes=("${launcher_config_dir}/theme")
 if [ -n "${theme_name}" ]; then
     if [ ! -f "${launcher_lib_dir}/launcher/themes/${theme_name}" ] \
         && [ ! -f "${launcher_config_dir}/themes/${theme_name}" ]; then
-        echo "ERROR: there is no theme ${theme_name}" 1>&2
+        log_error "there is no theme ${theme_name}"
         exit 1
     fi
     launcher_themes+=("${launcher_lib_dir}/launcher/themes/${theme_name}" "${launcher_config_dir}/themes/${theme_name}")
@@ -131,7 +131,7 @@ mkdir -p "${launcher_runtime_dir}" || exit 1
 exec {lock}> "${launcher_runtime_dir}/lock" || exit 1
 if ! flock -n "${lock}"; then
     window-focus-by-title "${name}" >/dev/null 2>&1
-    echo "Focus on ${name}" 1>&2
+    log_info "Focus on ${name}"
     exit 0
 fi
 
@@ -142,7 +142,7 @@ trap 'rm -f "${PID_FILE}"' EXIT
 launcher_terminal_command || exit 1
 # the lock stays with this process, not with the window's
 run_cmd=("${launcher_shell_env[@]}" "${SCRIPT_DIR}/${APP_NAME}" --run "${PID_FILE}" "${keep}" -- "${@}")
-echo "+ ${launcher_terminal_cmd[*]} ${run_cmd[*]}" 1>&2
+log_trace "${launcher_terminal_cmd[*]} ${run_cmd[*]}"
 "${launcher_terminal_cmd[@]}" "${run_cmd[@]}" {lock}>&- &
 launcher_window_raise
 

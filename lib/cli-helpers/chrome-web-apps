@@ -29,6 +29,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cli_log  # noqa: E402
+from cli_log import fail  # noqa: E402
 from chrome_helpers import user_data_dir as chrome_user_data_dir  # noqa: E402
 
 CHROME = "/opt/google/chrome/google-chrome"
@@ -55,15 +57,6 @@ LOG_FULL, LOG_FIRST, LOG_MIDDLE, LOG_LAST = 1, 2, 3, 4
 TABLE_FOOTER = 48
 TABLE_MAGIC = 0xdb4775248b80fb57
 VALUE, DELETION = 1, 0
-
-
-def log(message):
-    print(message, file=sys.stderr)
-
-
-def fail(message):
-    log(f"ERROR: {message}")
-    sys.exit(1)
 
 
 def varint(buf, pos):
@@ -395,9 +388,9 @@ def set_default_handlers(handlers, dry_run):
         if current == entry:
             continue
         if current and desktop_entry_exists(current):
-            log(f"Kept {current} as the default for {scheme} links, not {entry}")
+            cli_log.info(f"Kept {current} as the default for {scheme} links, not {entry}")
             continue
-        log(f"{'Would set' if dry_run else 'Set'} {entry} as the default for {scheme} links")
+        cli_log.info(f"{'Would set' if dry_run else 'Set'} {entry} as the default for {scheme} links")
         if index is None:
             # after the last key of the section, before its blank lines
             at = end
@@ -429,7 +422,7 @@ def main():
 
     user_data_dir = os.path.abspath(args.user_data_dir)
     if not os.path.isdir(user_data_dir):
-        log(f"{user_data_dir} does not exist, Chrome has no profile yet")
+        cli_log.info(f"{user_data_dir} does not exist, Chrome has no profile yet")
         return
     applications_dir = os.path.join(data_home(), "applications")
     handlers = {}
@@ -453,12 +446,12 @@ def main():
             if change:
                 changes += 1
                 verb = f"Would {change[:-1]}" if args.dry_run else change.capitalize()
-                log(f"{verb} {name}.desktop: {app['name']}")
+                cli_log.info(f"{verb} {name}.desktop: {app['name']}")
             for scheme in app["schemes"]:
                 if scheme not in handlers or handlers[scheme][0] < app["last_used"]:
                     handlers[scheme] = (app["last_used"], f"{name}.desktop")
         if apps and not changes:
-            log(f"The desktop entries of the {len(apps)} web apps of the Chrome profile {profile} are up to date")
+            cli_log.ok(f"The desktop entries of the {len(apps)} web apps of the Chrome profile {profile} are up to date")
         changed = changed or changes > 0
     set_default_handlers({scheme: entry for scheme, (_, entry) in handlers.items()}, args.dry_run)
     if changed and not args.dry_run:

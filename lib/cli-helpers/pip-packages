@@ -30,6 +30,9 @@ import subprocess
 import sys
 import tempfile
 
+import cli_log
+from cli_log import fail
+
 
 DEFAULT_TARGET = "/usr/local/lib/python3/pip-packages"
 DEFAULT_MANIFESTS = "/usr/local/lib/python3/pip-packages.d"
@@ -69,15 +72,6 @@ for name, dist in sorted(active.items()):
             where = f" from {where.parent}" if where else ""
             print(f"{name} needs {req}, but {used.metadata['Name']} {used.version}{where} is imported")
 """
-
-
-def log(message):
-    print(message, file=sys.stderr)
-
-
-def fail(message):
-    log(f"ERROR: {message}")
-    sys.exit(1)
 
 
 def canonical(name):
@@ -164,7 +158,7 @@ def resolve(packages, provided):
         key = canonical(metadata["name"])
         if key in provided:
             if item.get("requested"):
-                log(f"{metadata['name']} is not installed, apt has it")
+                cli_log.info(f"{metadata['name']} is not installed, apt has it")
             continue
         ref = direct_ref(item.get("download_info", {})) if item.get("is_direct") else None
         resolved[key] = (metadata["name"], metadata["version"], ref)
@@ -248,7 +242,7 @@ def update_pth(pth, target, dry_run):
     except OSError:
         pass
     if dry_run:
-        log(f"Would write {target} to {pth}")
+        cli_log.info(f"Would write {target} to {pth}")
         return
     with open(pth, "w", encoding="utf-8") as handle:
         handle.write(content)
@@ -266,10 +260,10 @@ def update_links(target, bin_dir, dry_run):
         # a command of the same name from elsewhere is kept
         ours = os.path.islink(link) and (os.readlink(link).startswith(target_bin + "/") or not os.path.exists(link))
         if os.path.lexists(link) and not ours:
-            log(f"{link} is not from {target}, not linking {source}")
+            cli_log.info(f"{link} is not from {target}, not linking {source}")
             continue
         if dry_run:
-            log(f"Would link {link} -> {source}")
+            cli_log.info(f"Would link {link} -> {source}")
             continue
         if os.path.islink(link):
             os.remove(link)
@@ -279,7 +273,7 @@ def update_links(target, bin_dir, dry_run):
         link = os.path.join(bin_dir, entry)
         if os.path.islink(link) and os.readlink(link).startswith(target_bin + "/") and not os.path.exists(link):
             if dry_run:
-                log(f"Would remove the dangling link {link}")
+                cli_log.info(f"Would remove the dangling link {link}")
             else:
                 os.remove(link)
 
@@ -307,14 +301,14 @@ def main():
 
     if changed:
         if stale:
-            log(f"{target} was built for python {built_for(target)}, rebuilding for {PYTHON_VERSION}")
+            cli_log.info(f"{target} was built for python {built_for(target)}, rebuilding for {PYTHON_VERSION}")
         print_changes(current, wanted)
         if args.dry_run:
-            log(f"Would rebuild {target}")
+            cli_log.info(f"Would rebuild {target}")
         else:
             rebuild(target, wanted)
     else:
-        log("pip packages are up to date")
+        cli_log.ok("pip packages are up to date")
 
     if not args.dry_run:
         write_manifest(args.manifests, args.name, args.packages)
@@ -325,9 +319,9 @@ def main():
     if not args.dry_run and wanted:
         result = subprocess.run([sys.executable, "-W", "ignore", "-c", CHECK_SHADOWED, target], capture_output=True, text=True, check=False)
         for line in result.stdout.splitlines():
-            log(f"WARNING: {line}")
+            cli_log.warn(line)
         if result.returncode != 0:
-            log(f"WARNING: could not check the requirements: {result.stderr.strip()}")
+            cli_log.warn(f"could not check the requirements: {result.stderr.strip()}")
 
 
 if __name__ == "__main__":

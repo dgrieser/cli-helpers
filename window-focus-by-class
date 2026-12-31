@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "Usage: $(basename "${0}") [--wait <seconds>] <classes ...>"
     exit 1
@@ -36,7 +41,7 @@ while true; do
     fi
 done
 active=$(window-active)
-echo "Active window: ${active}"
+log_info "Active window: ${active}"
 if [ -z "${active}" ]; then
     # no active window, use the first one
     window-focus $(echo "${windows}" | head -n 1)
@@ -45,6 +50,6 @@ else
     if [ -z "${next}" ]; then
         next=$(echo "${windows}" | head -n 1)
     fi
-    echo "Next window: ${next}"
+    log_info "Next window: ${next}"
     window-focus "${next}"
 fi

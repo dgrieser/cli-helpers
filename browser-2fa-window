@@ -58,11 +58,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {

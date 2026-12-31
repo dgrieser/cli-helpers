@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "usage: "$(basename ${0})" <command-source> <command-target>" 1>&2
     exit 1
@@ -54,7 +59,7 @@ command_source="$(parse_command "${command_source}")"
 command_target="$(parse_command "${command_target}")"
 
 if [ ! -f "${command_source}" ]; then
-    echo "ERROR: File not found: ${command_source}" 1>&2
+    log_error "File not found: ${command_source}"
     exit 1
 fi
 

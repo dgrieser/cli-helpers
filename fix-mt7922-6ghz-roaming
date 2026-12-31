@@ -1,4 +1,10 @@
 #!/bin/bash
+
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 #
 # Make 6 GHz usable on the PCIe MT7922, fixing two independent blockers.
 #
@@ -60,17 +66,17 @@ while [ "${#}" -gt 0 ]; do
             REGDOM="${1}"
             ;;
         -*)
-            echo "ERROR: Unknown option: ${1}" 1>&2
+            log_error "Unknown option: ${1}"
             usage
             ;;
         *)
-            echo "ERROR: Unexpected argument: ${1}" 1>&2
+            log_error "Unexpected argument: ${1}"
             usage
             ;;
     esac
     shift
 done
-[[ "${REGDOM}" =~ ^([A-Z]{2}|00)$ ]] || { echo "ERROR: Not a country code: ${REGDOM}" 1>&2; exit 1; }
+[[ "${REGDOM}" =~ ^([A-Z]{2}|00)$ ]] || { log_error "Not a country code: ${REGDOM}"; exit 1; }
 
 set -euo pipefail
 
@@ -87,7 +93,8 @@ LOG="$LOG_DIR/${APP_NAME}.log"
 mkdir -p "$LOG_DIR"
 
 log() {
-    printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "${1}" "${2}" | tee -a "$LOG"
+    printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "${1}" "${2}" >>"$LOG"
+    "log_${1,,}" "$2"
 }
 
 info() { log INFO "$*"; }

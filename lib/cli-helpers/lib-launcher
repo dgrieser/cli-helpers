@@ -32,7 +32,7 @@ launcher_file() {
             return 0
         fi
     done
-    echo "ERROR: ${1}/${2} of the launcher not found" >&2
+    log_error "${1}/${2} of the launcher not found"
     return 1
 }
 
@@ -43,14 +43,14 @@ declare -A theme=()
 launcher_theme_read() {
     local file="${1}" line key value number=0
     if [ ! -f "${file}" ]; then
-        echo "ERROR: ${file} not found" >&2
+        log_error "${file} not found"
         return 1
     fi
     while IFS= read -r line || [ -n "${line}" ]; do
         ((number++))
         [[ "${line}" =~ ^[[:space:]]*(#|$) ]] && continue
         if ! [[ "${line}" =~ ^[[:space:]]*([a-z0-9-]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]]; then
-            echo "ERROR: ${file}:${number}: not a key = value line" >&2
+            log_error "${file}:${number}: not a key = value line"
             return 1
         fi
         key="${BASH_REMATCH[1]}"
@@ -61,25 +61,25 @@ launcher_theme_read() {
             font)
                 # it ends up in quotes in the terminals' configs
                 if [[ "${value}" =~ [\'\"\\] ]]; then
-                    echo "ERROR: ${file}:${number}: ${key} cannot hold quotes or backslashes" >&2
+                    log_error "${file}:${number}: ${key} cannot hold quotes or backslashes"
                     return 1
                 fi
                 ;;
             opacity)
                 if ! [[ "${value}" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]]; then
-                    echo "ERROR: ${file}:${number}: ${key} is a number from 0 to 1, not ${value}" >&2
+                    log_error "${file}:${number}: ${key} is a number from 0 to 1, not ${value}"
                     return 1
                 fi
                 ;;
             padding)
                 if ! [[ "${value}" =~ ^[0-9]{1,2}([[:space:]]+[0-9]{1,2}){0,3}$ ]]; then
-                    echo "ERROR: ${file}:${number}: ${key} is 1 to 4 numbers of pixels from 0 to 99 like in CSS (4 0), not ${value}" >&2
+                    log_error "${file}:${number}: ${key} is 1 to 4 numbers of pixels from 0 to 99 like in CSS (4 0), not ${value}"
                     return 1
                 fi
                 ;;
             columns | rows)
                 if ! [[ "${value}" =~ ^[1-9][0-9]{0,4}$ ]] || (( value > 65535 )); then
-                    echo "ERROR: ${file}:${number}: ${key} must be an integer from 1 to 65535" >&2
+                    log_error "${file}:${number}: ${key} must be an integer from 1 to 65535"
                     return 1
                 fi
                 ;;
@@ -88,24 +88,24 @@ launcher_theme_read() {
                 ;;
             above)
                 if ! [[ "${value}" =~ ^(yes|no)$ ]]; then
-                    echo "ERROR: ${file}:${number}: ${key} is yes or no, not ${value}" >&2
+                    log_error "${file}:${number}: ${key} is yes or no, not ${value}"
                     return 1
                 fi
                 ;;
             colors)
                 if ! [[ "${value}" =~ ^(theme|terminal)$ ]]; then
-                    echo "ERROR: ${file}:${number}: ${key} is theme or terminal, not ${value}" >&2
+                    log_error "${file}:${number}: ${key} is theme or terminal, not ${value}"
                     return 1
                 fi
                 ;;
             foreground | background | cursor | cursor-text | selection | color[0-9] | color1[0-5])
                 if ! [[ "${value}" =~ ^#[0-9a-fA-F]{6}$ ]]; then
-                    echo "ERROR: ${file}:${number}: ${key} is a color like #32383f, not ${value}" >&2
+                    log_error "${file}:${number}: ${key} is a color like #32383f, not ${value}"
                     return 1
                 fi
                 ;;
             *)
-                echo "ERROR: ${file}:${number}: unknown key ${key}" >&2
+                log_error "${file}:${number}: unknown key ${key}"
                 return 1
                 ;;
         esac
@@ -125,7 +125,7 @@ launcher_theme_load() {
     for key in font prompt above colors foreground background cursor cursor-text selection opacity padding columns rows \
         color{0..15}; do
         if [ -z "${theme[${key}]}" ]; then
-            echo "ERROR: the theme of the launcher has no ${key}" >&2
+            log_error "the theme of the launcher has no ${key}"
             return 1
         fi
     done
@@ -229,7 +229,7 @@ launcher_theme_fill() {
         content="${content//"@${key}@"/"${theme[${key}]}"}"
     done
     if [[ "${content}" =~ @[a-z0-9-]+@ ]]; then
-        echo "ERROR: ${file}: the theme of the launcher has no ${BASH_REMATCH[0]//@/}" >&2
+        log_error "${file}: the theme of the launcher has no ${BASH_REMATCH[0]//@/}"
         return 1
     fi
     printf '%s\n' "${content}"
@@ -381,7 +381,7 @@ launcher_wait_pid() {
     while [ ! -s "${1}" ]; do
         ((attempts++))
         if [ "${attempts}" -gt 50 ]; then
-            echo "ERROR: ${launcher_name} did not start in the default terminal" >&2
+            log_error "${launcher_name} did not start in the default terminal"
             return 1
         fi
         sleep 0.1

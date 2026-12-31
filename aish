@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_PATH="${0}"
 APP_NAME="$(basename "${APP_PATH}")"
 DEFAULT_CLI="claude"
@@ -28,7 +33,7 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -39,7 +44,7 @@ fail() {
 abort() {
     local message="${1}"
     [ -z "${message}" ] && message="Abort."
-    echo "${message}" 1>&2
+    log_warn "$message"
     exit 1
 }
 
@@ -115,13 +120,13 @@ real_file="${file}"
 repo_root=""
 [ -f "${real_file}" ] && repo_root="$(git -C "$(dirname "${real_file}")" rev-parse --show-toplevel 2>/dev/null)"
 
-echo "Editing ${file}"
-[ "${real_file}" != "${file}" ] && echo "Symlink resolved to ${real_file}"
+log_info "Editing ${file}"
+[ "${real_file}" != "${file}" ] && log_info "Symlink resolved to ${real_file}"
 
 if [ -n "${repo_root}" ]; then
     in_repo=1
     edit_file="${real_file}"
-    echo "File is inside git repo ${repo_root}, editing in place"
+    log_info "File is inside git repo ${repo_root}, editing in place"
     [ ! -w "${real_file}" ] && error "${real_file} is not writable, the coding agent may not be able to change it"
     cd "${repo_root}"
     head_before="$(git rev-parse HEAD 2>/dev/null)"
@@ -185,12 +190,12 @@ esac
 
 # changes inside an existing repo are already in place, nothing to copy back
 if [ "${in_repo}" -eq 1 ]; then
-    echo "Changes are already applied to ${real_file} in ${repo_root}"
+    log_info "Changes are already applied to ${real_file} in ${repo_root}"
     echo
 
     branch="$(git branch --show-current)"
-    echo "Repository: ${repo_root}"
-    [ -n "${branch}" ] && echo "Branch: ${branch}"
+    log_info "Repository: ${repo_root}"
+    [ -n "${branch}" ] && log_info "Branch: ${branch}"
     echo
     git -c color.status=always status --short --branch
     echo
@@ -214,9 +219,9 @@ case "${exit_code}" in
 esac
 
 ${sudo}cp "${edit_file}" "${file}"
-echo "Copied ${local_file} to ${file}"
+log_ok "Copied ${local_file} to ${file}"
 
 if [ ! -x "${file}" ]; then
     ${sudo}chmod +x "${file}"
-    echo "Made ${file} executable"
+    log_info "Made ${file} executable"
 fi

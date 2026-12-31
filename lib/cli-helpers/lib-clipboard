@@ -112,7 +112,7 @@ cli_helpers_clip_runtime_dir() {
         (umask 077 && mkdir -p "${dir}") || return 1
     fi
     if [ ! -O "${dir}" ]; then
-        echo "ERROR: ${dir} is not owned by $(id -un)" 1>&2
+        log_error "${dir} is not owned by $(id -un)"
         return 1
     fi
     echo "${dir}"

@@ -1,3 +1,4 @@
+SHELL := /bin/bash
 PREFIX ?= /usr/local
 DESTDIR ?=
 
@@ -38,7 +39,10 @@ EXTENSION_UUIDS := cli-helpers-window-bridge@dgrieser.de cli-helpers-overview-ti
 # the folder the extension zips are packaged into, one <uuid>.shell-extension.zip each
 EXTENSION_ZIPDIR ?= /tmp
 SHAREDDIR := lib/cli-helpers
-SHARED := lib-desktop lib-clipboard lib-curl gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config review-agents review-models.json review_comments.py review_assessment.py review_watch.py opencode-mittwald-models pip-packages chrome-profile chrome_helpers.py claude_browser.py browser-audio-record.js codex-argv0.mjs \
+# Keep a single stream per recipe. A privileged install must never execute
+# a previously downloaded binding or renderer from the checkout.
+LOAD_LOG = CLI_LOG_BOOTSTRAP=$$(( EUID == 0 )) . "$(SHAREDDIR)/lib-log";
+SHARED := lib-log cli_log.py lib-desktop lib-clipboard lib-curl gnome-clipboard-bridge gnome-display-config gnome-window-bridge gnome-window-place config-merge local-config review-agents review-models.json review_comments.py review_assessment.py review_watch.py opencode-mittwald-models pip-packages chrome-profile chrome_helpers.py claude_browser.py browser-audio-record.js codex-argv0.mjs \
 	terminal-cell-size ptyxis-window font-line-height lib-launcher clip-preview clip-plugins open_confirm.py
 NOTICE_FILES := cli-notice cli-notice.LICENSE cli_notice.py lib-notice .cli-notice-release
 # the app definitions of app-shortcut, one YAML file per app
@@ -103,20 +107,20 @@ list:
 # runs before install/install-links: as a user, fail early with a hint instead of
 # halfway through, when a folder (or the parent it would be created in) is not writable
 check-dirs:
-	@[ "$$(id -u)" -eq 0 ] && exit 0; \
+	@$(LOAD_LOG) [ "$$(id -u)" -eq 0 ] && exit 0; \
 	for dir in "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PYTHONDIR)" "$(DESTDIR)$(COMPLETIONSDIR)"; do \
 		existing="$$dir"; \
 		while [ ! -e "$$existing" ]; do existing="$$(dirname "$$existing")"; done; \
 		if [ ! -w "$$existing" ]; then \
-			echo "ERROR: $$existing is not writable for $$(id -un), cannot install into $$dir" 1>&2; \
-			echo "HINT: run once: sudo make setup-dirs$(if $(strip $(MAKEOVERRIDES)), $(MAKEOVERRIDES))  (then install without sudo), or install with sudo" 1>&2; \
+			log_error "$$existing is not writable for $$(id -un), cannot install into $$dir"; \
+			log_info "run once: sudo make setup-dirs$(if $(strip $(MAKEOVERRIDES)), $(MAKEOVERRIDES))  (then install without sudo), or install with sudo"; \
 			exit 1; \
 		fi; \
 	done
 
 setup-dirs:
-	@if [ "$$(id -u)" -ne 0 ]; then \
-		echo "ERROR: setup-dirs needs root, run: sudo make setup-dirs" 1>&2; \
+	@$(LOAD_LOG) if [ "$$(id -u)" -ne 0 ]; then \
+		log_error "setup-dirs needs root, run: sudo make setup-dirs"; \
 		exit 1; \
 	fi
 	for dir in "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PYTHONDIR)" "$(DESTDIR)$(COMPLETIONSDIR)" "$(DESTDIR)$(SYSTEM_COMPLETIONSDIR)"; do \
@@ -175,29 +179,30 @@ install: check-dirs agent-instructions
 	done
 	for module in $(MODULES); do \
 		install -m 0644 "$$module" "$(DESTDIR)$(PYTHONDIR)/$$module.py"; \
+		sed -i 's#/usr/local/lib/cli-helpers#$(LIBDIR)#g' "$(DESTDIR)$(PYTHONDIR)/$$module.py"; \
 		rm -f "$(DESTDIR)$(PYTHONDIR)/__pycache__/$$module".*.pyc; \
 	done
 	$(MAKE) --no-print-directory install-pth
 	sed -i 's#/usr/local/share/gnome-shell/extensions#$(HOME)/.local/share/gnome-shell/extensions#g' "$(DESTDIR)$(LIBDIR)/gnome-window-bridge"
-	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@echo "Skipping per-user assets.",$(MAKE) install-gnome-extension)
+	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@$(LOAD_LOG) log_info "Skipping per-user assets.",$(MAKE) install-gnome-extension)
 	$(MAKE) install-completions
-	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@echo "Skipping desktop entries.",$(MAKE) install-desktop)
+	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@$(LOAD_LOG) log_info "Skipping desktop entries.",$(MAKE) install-desktop)
 	$(MAKE) --no-print-directory install-agent-session-timer
 	for link in $(LINKS); do \
 		target="$$(readlink "$$link")"; \
 		ln -sfn "$$target" "$(DESTDIR)$(BINDIR)/$$link"; \
 	done
-	if [ "$(INSTALL_USER_ASSETS)" != "0" ] && [ -z "$(DESTDIR)" ] && [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
+	$(LOAD_LOG) if [ "$(INSTALL_USER_ASSETS)" != "0" ] && [ -z "$(DESTDIR)" ] && [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
 		if command -v gnome-extensions >/dev/null 2>&1; then \
 			for uuid in $(EXTENSION_UUIDS); do \
 				gnome-extensions enable "$$uuid" || \
-					echo "WARNING: Could not enable $$uuid. You may need to restart GNOME Shell or run: gnome-extensions enable $$uuid" 1>&2; \
+					log_warn "Could not enable $$uuid. You may need to restart GNOME Shell or run: gnome-extensions enable $$uuid"; \
 			done; \
 		else \
-			echo "WARNING: gnome-extensions not found; enable $(EXTENSION_UUIDS) manually after install." 1>&2; \
+			log_warn "gnome-extensions not found; enable $(EXTENSION_UUIDS) manually after install."; \
 		fi; \
 	else \
-		echo "Skipping GNOME extension enable step."; \
+		log_info "Skipping GNOME extension enable step."; \
 	fi
 	$(MAKE) --no-print-directory default-browser-hint
 
@@ -225,24 +230,24 @@ install-links: check-dirs agent-instructions
 		rm -f "$(DESTDIR)$(PYTHONDIR)/__pycache__/$$module".*.pyc; \
 	done
 	$(MAKE) --no-print-directory install-pth
-	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@echo "Skipping per-user assets.",$(MAKE) install-gnome-extension)
+	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@$(LOAD_LOG) log_info "Skipping per-user assets.",$(MAKE) install-gnome-extension)
 	$(MAKE) install-completions-links
-	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@echo "Skipping desktop entries.",$(MAKE) install-desktop-links)
+	$(if $(filter 0,$(INSTALL_USER_ASSETS)),@$(LOAD_LOG) log_info "Skipping desktop entries.",$(MAKE) install-desktop-links)
 	$(MAKE) --no-print-directory install-agent-session-timer
 	for link in $(LINKS); do \
 		ln -sfn "$(REPO_DIR)/$$link" "$(DESTDIR)$(BINDIR)/$$link"; \
 	done
-	if [ "$(INSTALL_USER_ASSETS)" != "0" ] && [ -z "$(DESTDIR)" ] && [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
+	$(LOAD_LOG) if [ "$(INSTALL_USER_ASSETS)" != "0" ] && [ -z "$(DESTDIR)" ] && [ "$(ENABLE_GNOME_EXTENSION)" != "0" ]; then \
 		if command -v gnome-extensions >/dev/null 2>&1; then \
 			for uuid in $(EXTENSION_UUIDS); do \
 				gnome-extensions enable "$$uuid" || \
-					echo "WARNING: Could not enable $$uuid. You may need to restart GNOME Shell or run: gnome-extensions enable $$uuid" 1>&2; \
+					log_warn "Could not enable $$uuid. You may need to restart GNOME Shell or run: gnome-extensions enable $$uuid"; \
 			done; \
 		else \
-			echo "WARNING: gnome-extensions not found; enable $(EXTENSION_UUIDS) manually after install." 1>&2; \
+			log_warn "gnome-extensions not found; enable $(EXTENSION_UUIDS) manually after install."; \
 		fi; \
 	else \
-		echo "Skipping GNOME extension enable step."; \
+		log_info "Skipping GNOME extension enable step."; \
 	fi
 	$(MAKE) --no-print-directory default-browser-hint
 
@@ -264,8 +269,8 @@ extension-zip:
 # the zip is only built when the extension is actually going to be installed,
 # so non-GNOME systems need neither gnome-extensions nor zip
 install-gnome-extension: $(if $(filter 0,$(ENABLE_GNOME_EXTENSION)),,extension-zip)
-	if [ "$(ENABLE_GNOME_EXTENSION)" = "0" ]; then \
-		echo "Skipping GNOME extension install."; \
+	$(LOAD_LOG) if [ "$(ENABLE_GNOME_EXTENSION)" = "0" ]; then \
+		log_info "Skipping GNOME extension install."; \
 	else \
 		status=0; \
 		for uuid in $(EXTENSION_UUIDS); do \
@@ -279,9 +284,9 @@ install-gnome-extension: $(if $(filter 0,$(ENABLE_GNOME_EXTENSION)),,extension-z
 install-completions:
 	[ -d "$(DESTDIR)$(COMPLETIONSDIR)" ] || mkdir -p "$(DESTDIR)$(COMPLETIONSDIR)"
 	install -m 0644 "$(COMPLETION)" "$(DESTDIR)$(COMPLETIONSDIR)/cli-helpers"
-	for name in $(SCRIPTS) $(LINKS); do \
+	$(LOAD_LOG) for name in $(SCRIPTS) $(LINKS); do \
 		if [ -e "$(SYSTEM_COMPLETIONSDIR)/$$name" ]; then \
-			echo "Skipping completion for $$name (system completion exists)"; \
+			log_info "Skipping completion for $$name (system completion exists)"; \
 			continue; \
 		fi; \
 		ln -sfn cli-helpers "$(DESTDIR)$(COMPLETIONSDIR)/$$name"; \
@@ -290,9 +295,9 @@ install-completions:
 install-completions-links:
 	[ -d "$(DESTDIR)$(COMPLETIONSDIR)" ] || mkdir -p "$(DESTDIR)$(COMPLETIONSDIR)"
 	ln -sfn "$(REPO_DIR)/$(COMPLETION)" "$(DESTDIR)$(COMPLETIONSDIR)/cli-helpers"
-	for name in $(SCRIPTS) $(LINKS); do \
+	$(LOAD_LOG) for name in $(SCRIPTS) $(LINKS); do \
 		if [ -e "$(SYSTEM_COMPLETIONSDIR)/$$name" ]; then \
-			echo "Skipping completion for $$name (system completion exists)"; \
+			log_info "Skipping completion for $$name (system completion exists)"; \
 			continue; \
 		fi; \
 		ln -sfn "$(REPO_DIR)/$(COMPLETION)" "$(DESTDIR)$(COMPLETIONSDIR)/$$name"; \
@@ -323,15 +328,15 @@ install-desktop-links:
 # Without a session bus (no login) the units are installed and enabled at the
 # next login by hand; a staged install (DESTDIR) or INSTALL_USER_ASSETS=0 skips it.
 install-agent-session-timer:
-	@if [ -n "$(DESTDIR)" ] || [ "$(INSTALL_USER_ASSETS)" = "0" ]; then \
-		echo "Skipping the agent-session index timer."; exit 0; \
+	@$(LOAD_LOG) if [ -n "$(DESTDIR)" ] || [ "$(INSTALL_USER_ASSETS)" = "0" ]; then \
+		log_info "Skipping the agent-session index timer."; exit 0; \
 	fi; \
 	if ! command -v systemctl >/dev/null 2>&1; then \
-		echo "Skipping the agent-session index timer (no systemctl)."; exit 0; \
+		log_info "Skipping the agent-session index timer (no systemctl)."; exit 0; \
 	fi; \
 	user="$${SUDO_USER:-$$(id -un)}"; uid="$$(id -u "$$user")"; \
 	if [ "$$uid" -eq 0 ]; then \
-		echo "Skipping the agent-session index timer (no user to install it for)."; exit 0; \
+		log_info "Skipping the agent-session index timer (no user to install it for)."; exit 0; \
 	fi; \
 	home="$$(getent passwd "$$user" | cut -d: -f6)"; dir="$$home/.config/systemd/user"; \
 	as_user=""; [ "$$(id -u)" -eq 0 ] && as_user="sudo -u $$user"; \
@@ -342,14 +347,14 @@ install-agent-session-timer:
 	done; \
 	bus="/run/user/$$uid/bus"; \
 	if [ ! -S "$$bus" ]; then \
-		echo "WARNING: no session of $$user to enable the timer in; run as $$user: systemctl --user enable --now $(AGENT_SESSION_TIMER)" 1>&2; \
+		log_warn "no session of $$user to enable the timer in; run as $$user: systemctl --user enable --now $(AGENT_SESSION_TIMER)"; \
 		exit 0; \
 	fi; \
 	session="env XDG_RUNTIME_DIR=/run/user/$$uid DBUS_SESSION_BUS_ADDRESS=unix:path=$$bus"; \
 	$$as_user $$session systemctl --user daemon-reload \
 		&& $$as_user $$session systemctl --user enable --now $(AGENT_SESSION_TIMER) \
-		&& echo "Enabled $(AGENT_SESSION_TIMER) for $$user" \
-		|| echo "WARNING: could not enable $(AGENT_SESSION_TIMER); run as $$user: systemctl --user enable --now $(AGENT_SESSION_TIMER)" 1>&2
+		&& log_ok "Enabled $(AGENT_SESSION_TIMER) for $$user" \
+		|| log_warn "could not enable $(AGENT_SESSION_TIMER); run as $$user: systemctl --user enable --now $(AGENT_SESSION_TIMER)"
 
 uninstall-agent-session-timer:
 	@[ -z "$(DESTDIR)" ] || exit 0; \
@@ -368,16 +373,16 @@ uninstall-agent-session-timer:
 # never changed by install, which usually runs as root
 # GNOME custom shortcuts for every app-shortcut binding (replaces only its own ones)
 bind-shortcuts:
-	@if [ "$$(id -u)" -eq 0 ]; then \
-		echo "ERROR: run make bind-shortcuts as your user, not as root" 1>&2; \
+	@$(LOAD_LOG) if [ "$$(id -u)" -eq 0 ]; then \
+		log_error "run make bind-shortcuts as your user, not as root"; \
 		exit 1; \
 	fi
 	./app-shortcut --bind
 
 # personal GNOME settings of the current user, so never as root (see set-default-browser)
 gnome-settings:
-	@if [ "$$(id -u)" -eq 0 ]; then \
-		echo "ERROR: run make gnome-settings as your user, not as root" 1>&2; \
+	@$(LOAD_LOG) if [ "$$(id -u)" -eq 0 ]; then \
+		log_error "run make gnome-settings as your user, not as root"; \
 		exit 1; \
 	fi
 	./gnome-apply-settings
@@ -386,24 +391,24 @@ set-default-browser:
 	./browser-router --set-default
 
 default-browser-hint:
-	@if [ -z "$(DESTDIR)" ] && command -v xdg-settings >/dev/null 2>&1 && \
+	@$(LOAD_LOG) if [ -z "$(DESTDIR)" ] && command -v xdg-settings >/dev/null 2>&1 && \
 		{ [ "$$(id -u)" -eq 0 ] || [ "$$(xdg-settings get default-web-browser 2>/dev/null)" != "browser-router.desktop" ]; }; then \
 		echo; \
-		echo "HINT: to route URLs through browser-router, run as your user: make set-default-browser"; \
+		log_info "to route URLs through browser-router, run as your user: make set-default-browser"; \
 	fi
 
 # the system site-packages is root's, while install-links also runs as a user with
 # a group-writable $(PREFIX): an up to date .pth is left alone, one that cannot be
 # written only warns instead of failing the whole install
 install-pth:
-	@pth="$(DESTDIR)$(PTHFILE)"; \
+	@$(LOAD_LOG) pth="$(DESTDIR)$(PTHFILE)"; \
 	if [ "$$(cat "$$pth" 2>/dev/null)" = "$(PYTHONDIR)" ]; then \
-		echo "$$pth is up to date"; \
+		log_ok "$$pth is up to date"; \
 	elif { [ -d "$$(dirname "$$pth")" ] || mkdir -p "$$(dirname "$$pth")"; } 2>/dev/null \
 		&& printf '%s\n' "$(PYTHONDIR)" 2>/dev/null > "$$pth" && chmod 0644 "$$pth"; then \
-		echo "Wrote $$pth"; \
+		log_ok "Wrote $$pth"; \
 	else \
-		echo "WARNING: cannot write $$pth, so $(PYTHONDIR) is not on sys.path; run: sudo make install-pth" 1>&2; \
+		log_warn "cannot write $$pth, so $(PYTHONDIR) is not on sys.path; run: sudo make install-pth"; \
 	fi
 
 uninstall: uninstall-agent-session-timer

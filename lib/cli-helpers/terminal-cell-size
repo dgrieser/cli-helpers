@@ -2,14 +2,15 @@
 import argparse
 import sys
 
+import cli_log
+
 try:
     import gi
     gi.require_version("Pango", "1.0")
     gi.require_version("PangoCairo", "1.0")
     from gi.repository import Pango, PangoCairo
 except (ImportError, ValueError) as exc:
-    print(f"ERROR: python3-gi with Pango is required to measure a terminal font: {exc}", file=sys.stderr)
-    sys.exit(1)
+    cli_log.fail(f"python3-gi with Pango is required to measure a terminal font: {exc}")
 
 
 # the characters VTE measures a font with (VTE_DRAW_SINGLE_WIDE_CHARACTERS): a cell

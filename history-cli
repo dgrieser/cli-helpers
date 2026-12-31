@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 usage() {
@@ -50,7 +55,7 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -161,13 +166,13 @@ fix_in_place() {
     fi
     if cmp -s "${file}" "${tmp}"; then
         rm -f "${tmp}"
-        echo "Every entry of ${file} has a timestamp" 1>&2
+        log_info "Every entry of ${file} has a timestamp"
         return 0
     fi
     cp -p "${file}" "${file}.bak" || { rm -f "${tmp}"; fail "Cannot back up ${file}"; }
     # the new file keeps the mode of the old one
     chmod --reference="${file}" "${tmp}" && mv "${tmp}" "${file}" || { rm -f "${tmp}"; fail "Cannot write ${file}"; }
-    echo "Fixed ${file}, the old one is ${file}.bak" 1>&2
+    log_ok "Fixed ${file}, the old one is ${file}.bak"
 }
 
 # the old commands, now symlinks to this one

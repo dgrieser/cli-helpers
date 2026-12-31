@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 usage() {
@@ -38,11 +43,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -51,7 +56,7 @@ fail() {
 }
 
 abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     exit 1
 }
 
@@ -63,7 +68,7 @@ cancelled() {
 
 # runs a command after printing it, so it is clear what a sudo password is for
 run() {
-    echo "+ ${*}" 1>&2
+    log_trace "${*}"
     "${@}"
 }
 
@@ -567,7 +572,7 @@ try_unmount() {
         return 0
     fi
     [[ "${output}" == *DeviceBusy* || "${output}" == *"target is busy"* ]] && return 2
-    echo "${output}" 1>&2
+    log_error "$output"
     return 1
 }
 
@@ -730,9 +735,9 @@ unmount_command() {
     load_state
     mapfile -t indices < <(records_of drive "${drive}")
     if any_in_use "${indices[@]}"; then
-        echo "Released ${target}, other volumes of ${drive} are still in use."
+        log_ok "Released ${target}, other volumes of ${drive} are still in use."
     else
-        echo "Released ${target}, ${drive} is safe to unplug."
+        log_ok "Released ${target}, ${drive} is safe to unplug."
     fi
 }
 
@@ -751,7 +756,7 @@ eject_command() {
     drive="${rec_drive[i]}"
     release_target "${index_by_path[${drive}]}"
     if udisksctl power-off -b "${drive}"; then
-        echo "Powered off ${drive}, safe to unplug."
+        log_ok "Powered off ${drive}, safe to unplug."
     else
         warning "Could not power off ${drive}, but all its volumes are released, so it is safe to unplug"
     fi
@@ -761,7 +766,7 @@ cleanup_command() {
     local mountpoint kname
     find_stale
     if ! has_stale; then
-        echo "No stale mappings or mounts found."
+        log_info "No stale mappings or mounts found."
         return 0
     fi
     print_stale
@@ -775,7 +780,7 @@ cleanup_command() {
         [ -e "/sys/block/${kname}" ] || continue
         remove_stale_dm "${kname}" || fail "Failed to remove $(cat "/sys/block/${kname}/dm/name")"
     done
-    echo "Removed the stale mappings and mounts."
+    log_ok "Removed the stale mappings and mounts."
 }
 
 list_command() {
@@ -783,7 +788,7 @@ list_command() {
     if [ "${#drives[@]}" -gt 0 ]; then
         lsblk -p -o NAME,MODEL,SIZE,FSTYPE,LABEL,MOUNTPOINTS "${drives[@]}"
     else
-        echo "No external drives found."
+        log_info "No external drives found."
     fi
     find_stale
     if has_stale; then

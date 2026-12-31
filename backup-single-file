@@ -1,5 +1,9 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
 
 usage() {
     echo "usage: $(basename "${0}") [--days <days>] file" 1>&2
@@ -13,7 +17,7 @@ while [ $# -gt 0 ]; do
         --days)
             shift
             if [ -z "${1}" ] || ! [[ "${1}" =~ ^[0-9]+$ ]] || [ "${1}" -lt 1 ]; then
-                echo "ERROR: --days requires a positive integer" 1>&2
+                log_error "--days requires a positive integer"
                 usage
             fi
             days="${1}"
@@ -22,7 +26,7 @@ while [ $# -gt 0 ]; do
             usage
             ;;
         -*)
-            echo "ERROR: Unknown option ${1}" 1>&2
+            log_error "Unknown option ${1}"
             usage
             ;;
         *)
@@ -36,20 +40,20 @@ while [ $# -gt 0 ]; do
 done
 
 [ -z "${file}" ] && usage
-[ ! -f "${file}" ] && echo "ERROR: '${file}' is not a valid file" 1>&2 && exit 1
+[ ! -f "${file}" ] && log_error "'${file}' is not a valid file" && exit 1
 
 absolute_filepath="$(cd "$(dirname "${file}")" && pwd)/$(basename "${file}")"
 timestamp="$(date +%Y%m%d%H%M%S)"
 backup_path="${absolute_filepath}_${timestamp}"
-echo "Creating backup: $backup_path"
+log_info "Creating backup: $backup_path"
 cp -p -- "${file}" "${backup_path}"
 
 relative_filename="$(basename "${absolute_filepath}")"
 backup_pattern="${relative_filepath}_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]"
 
-echo "Deleting backups older than ${days} days..."
+log_info "Deleting backups older than ${days} days..."
 directory="$(dirname "${absolute_filepath}")"
 
 find "${directory}" -maxdepth 1 -type f -name "${relative_filename}${backup_pattern}" -mtime +"$((days - 1))" -exec rm -v {} \;
 
-echo "Backup complete"
+log_ok "Backup complete"

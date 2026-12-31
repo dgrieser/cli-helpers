@@ -9,7 +9,7 @@ else
 fi
 
 if cli_helpers_is_wayland; then
-    echo "ERROR: remapkeys is X11-only. On GNOME Wayland, use GNOME Settings/Input Sources for layout changes and ydotool for one-off synthetic input." 1>&2
+    log_error "remapkeys is X11-only. On GNOME Wayland, use GNOME Settings/Input Sources for layout changes and ydotool for one-off synthetic input."
     exit 1
 fi
 
@@ -17,4 +17,4 @@ setxkbmap -layout de && \
 xkbset m && \
 xkbset exp =m && \
 xmodmap -e "keycode 135 = Pointer_Button2" && \
-echo "Successfully remapped keys"
+log_ok "Successfully remapped keys"

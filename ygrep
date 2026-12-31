@@ -7,6 +7,11 @@ import argparse
 import argcomplete
 import re
 import yaml
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 def load_items(data):
     if isinstance(data, dict):
@@ -54,29 +59,24 @@ def main():
     try:
         pattern = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
     except re.error as e:
-        print(f"ERROR: Invalid regex pattern: {e}", file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail(f"Invalid regex pattern: {e}")
 
     if args.fields_with_matches and args.fields_without_matches:
-        print("ERROR: Only one of --fields-with-matches or --fields-without-matches can be specified", file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail("Only one of --fields-with-matches or --fields-without-matches can be specified")
 
     if (args.fields_with_matches or args.fields_without_matches) and (args.context > 0 or args.before_context > 0 or args.after_context > 0 or args.max_count > 0):
-        print("ERROR: Context or --max-count arguments cannot be used with --fields-with-matches or --fields-without-matches", file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail("Context or --max-count arguments cannot be used with --fields-with-matches or --fields-without-matches")
 
     try:
         try:
             data = yaml.safe_load(sys.stdin)
         except yaml.YAMLError as e:
-            print(f"ERROR: Failed to parse YAML: {e}", file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail(f"Failed to parse YAML: {e}")
 
         try:
             items = load_items(data)
         except ValueError as e:
-            print(f"ERROR: Failed to parse YAML: {e}", file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail(f"Failed to parse YAML: {e}")
 
         fields = []
         if args.fields:
@@ -94,8 +94,7 @@ def main():
                 break
 
         if not fields:
-            print("ERROR: No fields specified", file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail("No fields specified")
 
         for item_index, item in enumerate(items):
             field_values = []

@@ -1254,31 +1254,38 @@ When offline or if GitHub is unreachable during an automatic check, the
 installer uses the newest release in the checkout or installation. With no
 local release it skips notices. A checksum mismatch stops installation.
 
-`vim-fzf` and `chrome-profile` keep their usual diagnostics if the renderer
-is missing or fails. The installer needs Python 3 and no Go toolchain.
-The first log call starts a private renderer that the script reuses for
-subsequent messages. Output goes to stderr.
+Commands use [lib-log](lib/cli-helpers/lib-log) in Bash and
+[cli_log](lib/cli-helpers/cli_log.py) in Python. The first message starts a
+private renderer. Later messages reuse it. With no working renderer the
+helpers print plain text. The installer needs Python 3 and no Go toolchain.
+
+Use `info` for progress, `ok` for success, `warn` for warnings and `error` for
+failures. Diagnostics go to stderr. Keep command results, prompts, tables and
+structured log files separate. The notice renderer handles colors, themes,
+redaction and terminal detection. Set `CLI_NOTICE_THEME` to `line`, `badge`,
+`bar` or `block` and `CLI_NOTICE_SCHEME` to `default`, `muted`, `deep`, `pastel`
+or `nexus`. Set `NO_COLOR` to disable automatic coloring.
 
 ```bash
 export CLI_NOTICE_THEME=bar CLI_NOTICE_SCHEME=pastel
-source lib/cli-helpers/lib-notice
-notice_info "Reading " path "$HOME/data.csv"
-notice_ok "Saved " detail 12 text " rows"
-notice_close
+source lib/cli-helpers/lib-log
+log_info "Reading " path "$HOME/data.csv"
+log_ok "Saved " detail 12 text " rows"
 ```
 
 ```bash
 PYTHONPATH=lib/cli-helpers python3 - <<'PYTHON'
-import cli_notice as notice
-notice.info("Reading ", notice.path("data.csv"))
-notice.warn("Retry at ", notice.time("09:30"))
+import cli_log
+
+cli_log.info("Reading data.csv")
+cli_log.warn("Retry at 09:30")
 PYTHON
 ```
 
 Use `/usr/local/lib/cli-helpers` as the library directory after installation
-with the default prefix. In Bash save background job PIDs before logging
-and call `notice_close` before a bare `wait`. The archive README describes
-all levels, value roles and settings.
+with the default prefix. In Bash save background job PIDs before logging.
+Use `log_trace` for command traces inside a verbose or dry-run check. Call
+`notice_close` before a bare `wait` if the binding is loaded.
 
 ### `color-parse`
 Converts a color/style specification into ANSI escape codes, optionally wrapping supplied text (or piped stdin) with the codes and a trailing reset; supports named colors, 256-color indices, hex (`#rrggbb` / `0xrgb`), `rgb(...)`, `fg=`/`bg=` keys, text styles, and `raw(...)` passthrough codes.

@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 presets="$(cam-settings preset list)"
 has_default="$(echo "${presets}" | grep -qFx "default" && echo 1 || echo 0)"
 other_presets="$(echo "${presets}" | grep -vFx "default" | tr $'\n' ' ')"
@@ -59,36 +64,36 @@ read_keys() {
         cam-settings set white_balance_automatic 0 &>/dev/null
         cam-settings reset white_balance_temperature
         cam-settings reset white_balance_automatic
-        echo "Applied camera defaults"
+        log_ok "Applied camera defaults"
     elif [[ $key == 'd' ]]; then
         if [ "${has_default}" -eq 1 ]; then
             cam-settings preset apply default
         else
-            echo "No default preset found"
+            log_warn "No default preset found"
         fi
     elif [[ $key == 'b' ]]; then
         if [ -n "${other_preset_1}" ]; then
             cam-settings preset apply "${other_preset_1}"
         else
-            echo "No other preset found"
+            log_warn "No other preset found"
         fi
     elif [[ $key == 'B' ]]; then
         if [ -n "${other_preset_2}" ]; then
             cam-settings preset apply "${other_preset_2}"
         else
-            echo "No other preset found"
+            log_warn "No other preset found"
         fi
     elif [[ $key == 'n' ]]; then
         if [ -n "${other_preset_3}" ]; then
             cam-settings preset apply "${other_preset_3}"
         else
-            echo "No other preset found"
+            log_warn "No other preset found"
         fi
     elif [[ $key == 'N' ]]; then
         if [ -n "${other_preset_4}" ]; then
             cam-settings preset apply "${other_preset_4}"
         else
-            echo "No other preset found"
+            log_warn "No other preset found"
         fi
     elif [[ $key == 'p' ]]; then
         echo

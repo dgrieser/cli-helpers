@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 SCRIPT_DIR="$(cd "$(dirname "${0}")" && pwd)"
 
@@ -68,11 +73,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -291,23 +296,23 @@ set_default_browser() {
     command -v xdg-settings >/dev/null 2>&1 || fail "xdg-settings not found (xdg-utils)"
 
     if [ "$(xdg-settings get default-web-browser 2>/dev/null)" = "${DESKTOP_FILE}" ]; then
-        echo "Default browser: ${DESKTOP_FILE}" 1>&2
+        log_info "Default browser: ${DESKTOP_FILE}"
     elif [ "${dry_run}" -eq 1 ]; then
-        echo "Would set the default browser to ${DESKTOP_FILE}" 1>&2
+        log_info "Would set the default browser to ${DESKTOP_FILE}"
     else
         xdg-settings set default-web-browser "${DESKTOP_FILE}" \
             || fail "Failed to set the default browser, is ${DESKTOP_FILE} installed (make install-desktop)?"
-        echo "Default browser: $(xdg-settings get default-web-browser)" 1>&2
+        log_info "Default browser: $(xdg-settings get default-web-browser)"
     fi
 
     # root only for the policy file, and only when Chrome is there and the file differs
     [ -d "${CHROME_DIR}" ] || return 0
     [ "$(cat "${CHROME_POLICY_FILE}" 2>/dev/null)" = "${CHROME_POLICY}" ] && return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would install the Chrome policy ${CHROME_POLICY_FILE}" 1>&2
+        log_info "Would install the Chrome policy ${CHROME_POLICY_FILE}"
         return 0
     fi
-    echo "Installing the Chrome policy (needs sudo): ${CHROME_POLICY_FILE}" 1>&2
+    log_info "Installing the Chrome policy (needs sudo): ${CHROME_POLICY_FILE}"
     sudo mkdir -p "$(dirname "${CHROME_POLICY_FILE}")" \
         && printf '%s\n' "${CHROME_POLICY}" | sudo tee "${CHROME_POLICY_FILE}" > /dev/null \
         && sudo chmod 0644 "${CHROME_POLICY_FILE}" \

@@ -29,11 +29,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }   
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }   
 
 fail() {
@@ -41,7 +41,7 @@ fail() {
     if [ -n "${message}" ]; then
         error "${message}"
     else
-        echo "Abort." 1>&2
+        log_warn "Abort."
     fi
     exit 1  
 }

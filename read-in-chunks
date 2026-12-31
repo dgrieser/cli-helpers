@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "usage: $(basename "${0}") <lines> <command>" 1>&2
     exit 1
@@ -15,8 +20,8 @@ while [ "$#" -gt 0 ]; do
             ;;
         *)
             if [ -z "${lines_per_chunk}" ]; then
-                [[ ! "${1}" =~ ^[0-9]+$ ]] && echo "ERROR: ${1} is not a number" 1>&2 && usage
-                [[ "${1}" -eq 0 ]] && echo "ERROR: ${1} must be greater than 0" 1>&2 && usage
+                [[ ! "${1}" =~ ^[0-9]+$ ]] && log_error "${1} is not a number" && usage
+                [[ "${1}" -eq 0 ]] && log_error "${1} must be greater than 0" && usage
                 lines_per_chunk="${1}"
             elif [ -z "${cmd}" ]; then
                 cmd="${1}"
@@ -44,7 +49,7 @@ while IFS= read -r line; do
     if ((count == lines_per_chunk)); then
         printf "%s\n" "${chunk[@]}" | eval "${cmd}"
         read -u 3 -p "Piped lines $((total_count - lines_per_chunk + 1)) to ${total_count} into ${cmd}. Continue? [Y/n]: " -r
-        [[ ${REPLY} =~ ^[Nn]$ ]] && echo "Abort." 1>&2 && exit 1
+        [[ ${REPLY} =~ ^[Nn]$ ]] && log_warn "Abort." && exit 1
         chunk=()
         count=0
     fi
@@ -53,7 +58,7 @@ done
 if ((count > 0)); then
     remainer_count=$(echo "${chunk[@]}" | wc -l)
     printf "%s\n" "${chunk[@]}" | eval "${cmd}"
-    echo -n "Piped lines $((total_count - remainer_count)) to ${total_count} into ${cmd}. "
+    log_info "Piped lines $((total_count - remainer_count)) to ${total_count} into $cmd."
 fi
 
-echo "Done"
+log_ok "Done"

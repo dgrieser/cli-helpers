@@ -7,6 +7,8 @@ import sys
 
 from gi.repository import Gio, GLib
 
+import cli_log
+
 
 def init_display(name):
     import gi
@@ -18,7 +20,7 @@ def init_display(name):
     Adw.init()
     display = Gdk.Display.get_default()
     if display is None:
-        sys.exit(f"ERROR: {name} needs a graphical desktop")
+        cli_log.fail(f"{name} needs a graphical desktop")
     return display
 
 

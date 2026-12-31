@@ -57,6 +57,9 @@ import shlex
 import subprocess
 import sys
 
+import cli_log
+from cli_log import fail
+
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
 FOLDERS = [os.path.join(CONFIG, 'cli-helpers', 'clip-history', 'plugins'),
@@ -77,11 +80,6 @@ RESERVED = {
     'ctrl-l', 'ctrl-m', 'ctrl-n', 'ctrl-q', 'ctrl-u', 'ctrl-w', 'ctrl-y',
     'alt-b', 'alt-d', 'alt-f',
 }
-
-
-def fail(message):
-    print(f'ERROR: {message}', file=sys.stderr)
-    sys.exit(1)
 
 
 def prompt_module():
@@ -157,7 +155,7 @@ def describe(path):
                     problem = 'a question needs an id, a prompt, and optionally a default and choices'
                     break
     if problem:
-        print(f'WARNING: plugin {path}: {problem}', file=sys.stderr)
+        cli_log.warn(f'plugin {path}: {problem}')
         return None
     info.setdefault('questions', [])
     return info
@@ -189,7 +187,7 @@ def shortcuts():
     try:
         used = RESERVED | default_keys()
     except (OSError, ValueError) as error:
-        print(f'WARNING: cannot check fzf defaults: {error}', file=sys.stderr)
+        cli_log.warn(f'cannot check fzf defaults: {error}')
         return
     # Keep shipped shortcuts unless the user replaced that plugin by name.
     # Allocate globally, before filtering by the selected entry.
@@ -199,9 +197,9 @@ def shortcuts():
             continue
         key = info['shortcut']
         if not isinstance(key, str) or not SHORTCUT.fullmatch(key):
-            print(f'WARNING: plugin {executable}: invalid shortcut {key!r}', file=sys.stderr)
+            cli_log.warn(f'plugin {executable}: invalid shortcut {key!r}')
         elif key in used:
-            print(f'WARNING: plugin {executable}: shortcut {key} already in use', file=sys.stderr)
+            cli_log.warn(f'plugin {executable}: shortcut {key} already in use')
         else:
             used.add(key)
             # Only the key and hex ID enter the fzf command. Neither a change
@@ -305,7 +303,7 @@ def main():
     shortcut = arguments[4] if len(arguments) == 6 else None
     plugins = fitting(kind, path, *arguments[4:])
     if not plugins:
-        print(f'{shortcut} does not fit this entry' if shortcut else 'No plugin fits this entry', file=sys.stderr)
+        cli_log.error(f'{shortcut} does not fit this entry' if shortcut else 'No plugin fits this entry')
         return 3
     prompt = prompt_module()
     try:

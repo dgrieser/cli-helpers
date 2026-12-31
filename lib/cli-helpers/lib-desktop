@@ -1,5 +1,8 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+. "${_log_script%/*}/lib-log"
+
 cli_helpers_session_type() {
     if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
         echo "wayland"
@@ -17,7 +20,7 @@ cli_helpers_require_command() {
     local package_name="${2:-${command_name}}"
 
     if ! command -v "${command_name}" >/dev/null 2>&1; then
-        echo "ERROR: '${command_name}' is required. Install '${package_name}' and retry." 1>&2
+        log_error "'${command_name}' is required. Install '${package_name}' and retry."
         return 1
     fi
 }

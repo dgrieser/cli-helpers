@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "Usage: $(basename "${0}") [--tts <11labs|openai>] [-r|--repeat] [-v|--voice <voice name>] [--bash-completion <command>]"
     exit 1
@@ -32,7 +37,7 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         -r|--repeat)
-            echo "Playing..."
+            log_info "Playing..."
             play-track "${output}"
             exit 0
             ;;
@@ -66,7 +71,7 @@ if [ -z "${tts_voice}" ]; then
 fi
 
 function abort() {
-    echo "Aborting."
+    log_warn "Aborting."
     exit 1
 }
 
@@ -83,7 +88,7 @@ function run_tts()
 {
     text="$(post_process "${1}")"
     rm -rf "${output}"
-    echo "Converting..." 
+    log_info "Converting..."
     case "${tts_engine}" in
         11labs)
             tts-11 -v "${tts_voice}" -f "${output}" "${text}" >/dev/null
@@ -94,11 +99,11 @@ function run_tts()
     esac
 
     if [ $? -ne 0 ]; then
-        echo "Conversion failed"
+        log_error "Conversion failed"
         exit 1
     fi
 
-    echo "Playing..."
+    log_info "Playing..."
     play-track "${output}"
 }
 

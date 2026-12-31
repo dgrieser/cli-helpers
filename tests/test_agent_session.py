@@ -632,6 +632,9 @@ def test_copy_messages_in_fzf(tmp_path):
     settings = codex_sessions(tmp_path, {'one': (records, 1)})
     root = Path(__file__).resolve().parents[1]
     script = shutil.copy(root / 'agent-session', tmp_path)
+    lib = tmp_path / "lib/cli-helpers"
+    lib.mkdir(parents=True)
+    shutil.copy(root / "lib/cli-helpers/cli_log.py", lib)
     clip = tmp_path / 'clip'
     clip.write_text('#!/bin/sh\ncat > "$HOME/copied"\n')
     clip.chmod(0o755)

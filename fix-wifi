@@ -9,6 +9,10 @@ import subprocess
 import sys
 import time
 
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
+
 PCI = Path("/sys/bus/pci")
 NET = Path("/sys/class/net")
 RFKILL = Path("/sys/class/rfkill")
@@ -113,7 +117,7 @@ def verify(since):
     if wait_for(connected, 15):
         time.sleep(2)
         if connected() and not faults(since):
-            print(f"Wi-Fi connected on {interface()}. No new firmware or scan errors.")
+            cli_log.ok(f"Wi-Fi connected on {interface()}. No new firmware or scan errors.")
             return True
     return False
 
@@ -123,7 +127,7 @@ def check_scan():
     if not name or state(name) != "disconnected":
         return False
     before = time.time()
-    print("Checking for visible access points.")
+    cli_log.info("Checking for visible access points.")
     aps = run("nmcli", "--wait", "10", "-g", "BSSID", "device", "wifi", "list",
               "ifname", name, "--rescan", "yes", check=False)
     if not aps or faults(before):
@@ -142,7 +146,7 @@ def rediscover(device, ident, reset_bridge):
         raise RuntimeError(f"Cannot identify a unique parent for PCI bus {bus}.")
     port = ports[0]
     bridge = port.parent.parent
-    print(f"Rescanning PCI bus {bus} below {bridge.name}.")
+    cli_log.info(f"Rescanning PCI bus {bus} below {bridge.name}.")
     write(port / "rescan")
     if not wait_for(device.exists, 3):
         if not reset_bridge:
@@ -156,7 +160,7 @@ def rediscover(device, ident, reset_bridge):
                 or read(bridge / "subordinate_bus_number") != read(bridge / "secondary_bus_number")
                 or any((PCI / "devices").glob(f"{bus}:*"))):
             raise RuntimeError("Cannot prove the bridge is dedicated and empty. Refusing reset.")
-        print(f"Resetting the empty downstream bus of {bridge.name}.")
+        cli_log.info(f"Resetting the empty downstream bus of {bridge.name}.")
         write(bridge / "reset_subordinate")
         write(port / "rescan")
         if not wait_for(device.exists, 5):
@@ -169,7 +173,7 @@ def rediscover(device, ident, reset_bridge):
 def reset_device(device, ident):
     if card_id(device) != ident or not (device / "reset").exists():
         raise RuntimeError("No verified PCI function reset available.")
-    print(f"Resetting {CARDS[ident]} at {device.name}.")
+    cli_log.info(f"Resetting {CARDS[ident]} at {device.name}.")
     try:
         if (device / "driver").exists():
             write(device / "driver/unbind", device.name)
@@ -203,7 +207,7 @@ def recover(args):
     if not name and not device:
         raise RuntimeError("No Wi-Fi interface or recognized PCI card in this boot.")
     if run("nmcli", "radio", "wifi") == "disabled":
-        print("Enabling Wi-Fi.")
+        cli_log.info("Enabling Wi-Fi.")
         before = time.time()
         run("nmcli", "radio", "wifi", "on")
         if not errors and not args.force and verify(before):
@@ -211,7 +215,7 @@ def recover(args):
     if not errors and not args.force and check_scan():
         return 0
 
-    print("Restarting wpa_supplicant to restore native nl80211 scanning.")
+    cli_log.info("Restarting wpa_supplicant to restore native nl80211 scanning.")
     before = time.time()
     root("systemctl", "restart", "wpa_supplicant.service")
     if device and not device.exists():
@@ -219,7 +223,7 @@ def recover(args):
     if interface() and (verify(before) or (not args.force and not faults(before) and check_scan())):
         return 0
 
-    print("Reloading the Wi-Fi driver with wifi -k.")
+    cli_log.info("Reloading the Wi-Fi driver with wifi -k.")
     before = time.time()
     run(str(WIFI), "-k", timeout=120)
     if verify(before) or (not args.force and not faults(before) and check_scan()):
@@ -243,7 +247,7 @@ def main():
     try:
         return recover(parser.parse_args())
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-        print(f"fix-wifi: {error}", file=sys.stderr)
+        cli_log.info(f"fix-wifi: {error}")
         return 1
 
 

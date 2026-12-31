@@ -5,6 +5,11 @@ import shutil
 import sys
 import argparse
 import argcomplete
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 # This script converts a color/style specification into ANSI escape codes for Bash.
 #
@@ -284,8 +289,7 @@ def main():
 
         if color_spec is None:
             # No environment variable set for this symlink
-            print(f"Environment variable {env_var} not set.", file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail(f"Environment variable {env_var} not set.")
 
         # The rest of the arguments are treated as text, except newline flags.
         text_args = []

@@ -1,5 +1,9 @@
 #!/bin/bash
 
+helpers="$(dirname "$(readlink -f "$0")")/lib/cli-helpers"
+[ -x "${helpers}/review-agents" ] || helpers=/usr/local/lib/cli-helpers
+. "$helpers/lib-log"
+
 FULL_REVIEW_PROMPT="Review the whole repository"
 unset CDPATH
 
@@ -83,18 +87,16 @@ EOF
     exit 1
 }
 
-# Decide before the interactive worker's stderr is piped through the picker.
-export CODE_REVIEW_PROGRESS_COLOR=""
-if [[ -t 2 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
-    CODE_REVIEW_PROGRESS_COLOR=245
+# Review workers send progress through a pipe to the foreground picker.
+# Tell the worker about the original terminal before redirecting stderr.
+if [[ -t 2 && ! -v NO_COLOR && ${TERM:-} != dumb && ${CLI_NOTICE_COLOR:-auto} = auto ]]; then
+    export CODE_REVIEW_PROGRESS_TTY=1
+else
+    unset CODE_REVIEW_PROGRESS_TTY
 fi
 
 progress() {
-    if [ -n "${CODE_REVIEW_PROGRESS_COLOR}" ]; then
-        printf '\033[38;5;%sm%s\033[0m\n' "${CODE_REVIEW_PROGRESS_COLOR}" "${1}" >&2
-    else
-        printf '%s\n' "${1}" >&2
-    fi
+    log_info "$1"
 }
 
 # Keep titles out of captured menu answers and redirected progress. Save the
@@ -131,7 +133,7 @@ restore_review_title() {
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -140,7 +142,7 @@ fail() {
 }
 
 abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     exit 1
 }
 
@@ -329,7 +331,7 @@ run_worker() {
         if [ "${interrupt_status}" -ne 130 ]; then
             exit "${interrupt_status}"
         fi
-        printf '\nCancelled.\n' >&2
+        log_warn "Cancelled."
         status=130
     fi
     trap - INT
@@ -924,7 +926,7 @@ approve_github() {
         # gh appends its own "gh: ..." diagnostic to the JSON error body.
         if jq -e '(.status | tostring) == "422" and .errors == ["Review Can not approve your own pull request"]' \
                 <<< "${id%gh:*}" >/dev/null 2>&1; then
-            echo "Approval skipped for ${pr_ref}. You can't approve your own pull request." >&2
+            log_warn "Approval skipped for ${pr_ref}. You can't approve your own pull request."
         else
             printf '%s\n' "${id}" >&2
             error "Could not approve ${pr_ref}"
@@ -972,7 +974,7 @@ approve_pull_request() {
         error "Could not approve ${pr_ref}"
         return 1
     fi
-    echo "Approved ${pr_ref}." >&2
+    log_ok "Approved ${pr_ref}."
     pr_approved=1
 }
 
@@ -1370,7 +1372,7 @@ update_request_checkout() {
     elif [ "${before}" != "${head}" ]; then
         if ! git merge-base --is-ancestor "${before}" "${head}"; then
             error "Cannot fast-forward ${pr_branch} to ${pr_ref}. Branch left unchanged."
-            printf 'To watch in an isolated checkout, run: code-review --watch %q\n' "${pr_url}" >&2
+            log_info "To watch in an isolated checkout, run: code-review --watch $(printf '%q' "$pr_url")"
             return 1
         fi
         git merge --ff-only "${head}" >&2 || { error "Fast-forward failed. Review skipped."; return 1; }
@@ -1566,7 +1568,7 @@ interactive_loop() {
             auto:*) start_selected_auto "${action}" ;;
             copy)
                 review_title "Copying response"
-                clip "${answer_file}" && echo "Copied to clipboard." 1>&2
+                clip "${answer_file}" && log_ok "Copied to clipboard."
                 ;;
             followup)
                 text="$(ask_followup)" || continue
@@ -1773,8 +1775,6 @@ while [ "${#}" -gt 0 ]; do
     shift
 done
 
-helpers="$(dirname "$(readlink -f "$0")")/lib/cli-helpers"
-[ -x "${helpers}/review-agents" ] || helpers=/usr/local/lib/cli-helpers
 [ -x "${helpers}/review-agents" ] || fail "review-agents not installed"
 command -v python3 >/dev/null 2>&1 || fail "python3 not found"
 command -v jq >/dev/null 2>&1 || fail "jq not found"
@@ -1832,8 +1832,8 @@ cleanup() {
     rm -rf -- "${work_dir}"
     if [ -n "${isolated_checkout}" ] && [ -d "${isolated_checkout}" ]; then
         if [[ "${print}" = 0 && "${auto_mode}" = 0 && "${disconnected}" = 0 && -t 1 ]]; then
-            printf 'Isolated worktree: %s\n' "${isolated_checkout}" >&2
-            isolated_checkout_clean || echo "Warning: worktree may contain uncommitted changes." >&2
+            log_info "Isolated worktree: " path "$isolated_checkout"
+            isolated_checkout_clean || log_warn "worktree may contain uncommitted changes."
             review_title "Confirm worktree cleanup"
             prompt-yes-no "Delete isolated worktree?" </dev/tty
             answer=$?
@@ -1845,7 +1845,7 @@ cleanup() {
             answer=$?
         fi
         if [ "${answer}" != 0 ]; then
-            echo "Kept isolated worktree at ${isolated_checkout}" >&2
+            log_info "Kept isolated worktree at " path "$isolated_checkout"
             return
         fi
     fi

@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 # Function to display usage information
 usage() {
     echo "Usage: $(basename "${0}") <source_directory> <destination_directory>"
@@ -24,7 +29,7 @@ fi
 
 # Check if source directory exists
 if [ ! -d "${SOURCE_DIR}" ]; then
-    echo "ERROR: Source directory does not exist"
+    log_error "Source directory does not exist"
     exit 1
 fi
 
@@ -68,17 +73,17 @@ while read -r -u 7 src_file; do
                 case ${link_choice} in
                     u)
                         ln -sf "$(readlink "${src_file}")" "${dest_file}"
-                        echo "Updated symbolic link: ${dest_file}"
+                        log_ok "Updated symbolic link: ${dest_file}"
                         ;;
                     *)
-                        echo "Skipped: ${src_file}"
+                        log_info "Skipped: ${src_file}"
                         ;;
                 esac
             fi
         else
             mkdir -p "$(dirname "${dest_file}")"
             ln -sf "$(readlink "${src_file}")" "${dest_file}"
-            echo "Created symbolic link: ${dest_file}"
+            log_ok "Created symbolic link: ${dest_file}"
         fi
     elif [ -f "${dest_file}" ]; then
         if ! diff "${src_file}" "${dest_file}" > /dev/null; then
@@ -102,23 +107,23 @@ while read -r -u 7 src_file; do
                     e)
                         tmp_file=$(create_editable_diff "${src_file}" "${dest_file}")
                         if [ ! -s "${tmp_file}" ]; then
-                            echo "Edit was aborted."
+                            log_warn "Edit was aborted."
                         elif diff "${tmp_file}" "${dest_file}" > /dev/null; then
-                            echo "Files identical after editing. Skipped: ${src_file}"
+                            log_info "Files identical after editing. Skipped: ${src_file}"
                             break
                         else
                             if prompt-yes-no "Apply changes"; then
                                 cat "{tmp_file}" > "${dest_file}"
-                                echo "Edited and saved: ${dest_file}"
+                                log_ok "Edited and saved: ${dest_file}"
                                 break
                             else
-                                echo "Edit was aborted."
+                                log_warn "Edit was aborted."
                             fi
                         fi
                         rm "${tmp_file}"
                         ;;
                     *)
-                        echo "Skipped: ${src_file}"
+                        log_info "Skipped: ${src_file}"
                         break
                         ;;
                 esac
@@ -130,7 +135,7 @@ while read -r -u 7 src_file; do
 
     if [ ${prompt_for_continue} -eq 1 ]; then
         if ! prompt-continue-yes; then
-            echo "Aborted."
+            log_warn "Aborted."
             exit 1
         fi
     fi

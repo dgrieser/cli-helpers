@@ -22,6 +22,7 @@ LIB = ROOT / "lib" / "cli-helpers"
 if not LIB.is_dir():
     LIB = Path("/usr/local/lib/cli-helpers")
 sys.path.insert(0, str(LIB))
+import cli_log  # noqa: E402
 import chrome_helpers  # noqa: E402
 from claude_browser import NeedsInteraction, Viewer  # noqa: E402
 
@@ -37,7 +38,7 @@ QUIET_SECONDS = 3
 
 
 def log(message):
-    print(f"{APP_NAME}: {message}", file=sys.stderr)
+    cli_log.info(f"{APP_NAME}: {message}")
 
 
 def artifact_url(value, *, navigation=False):
@@ -634,7 +635,7 @@ def export(viewer, url, fmt, strict):
     def warn(message):
         if message not in warnings:
             warnings.append(message)
-            log(f"warning: {message}")
+            cli_log.warn(f"{APP_NAME}: {message}")
 
     def add(name, data, method):
         files[name] = data
@@ -780,13 +781,13 @@ def main():
         parser.error(str(error))
     chrome = chrome_helpers.find_chrome()
     if chrome is None:
-        log("Google Chrome is not installed.")
+        cli_log.error(f"{APP_NAME}: Google Chrome is not installed.")
         return 1
 
     try:
         source = None if args.clean else chrome_helpers.chrome_profile(args.profile)
     except RuntimeError as error:
-        log(str(error))
+        cli_log.error(f"{APP_NAME}: {error}")
         return 1
     log(f"opening {url} off screen …")
     try:
@@ -801,9 +802,9 @@ def main():
         with open(path, mode + "b") as file:
             file.write(content)
     except (RuntimeError, EOFError, OSError) as error:
-        log(str(error))
+        cli_log.error(f"{APP_NAME}: {error}")
         return 1
-    log(f"wrote {path} ({result.kind}, {result.title or result.slug})")
+    cli_log.ok(f"{APP_NAME}: wrote {path} ({result.kind}, {result.title or result.slug})")
     print(path)
     return 0
 

@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 DRIVER_DIR="/sys/bus/i2c/drivers/i2c_hid_acpi"
@@ -19,7 +24,7 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -61,8 +66,8 @@ while [ "${#}" -gt 0 ]; do
 done
 
 device="$(find_touchpad)" || fail "No touchpad found under ${DRIVER_DIR}"
-echo "Rebinding ${device}"
+log_info "Rebinding ${device}"
 echo "${device}" | sudo tee "${DRIVER_DIR}/unbind" > /dev/null || fail "Cannot unbind ${device}"
 sleep 1
 echo "${device}" | sudo tee "${DRIVER_DIR}/bind" > /dev/null || fail "Cannot bind ${device} again"
-echo "Done"
+log_ok "Done"

@@ -20,6 +20,7 @@ LIB = ROOT / "lib" / "cli-helpers"
 if not LIB.is_dir():
     LIB = Path("/usr/local/lib/cli-helpers")
 sys.path.insert(0, str(LIB))
+import cli_log  # noqa: E402
 import chrome_helpers  # noqa: E402
 
 OVERLAY = "browser-audio-record.js"
@@ -155,7 +156,7 @@ def run_page(devtools, recording, sink_process):
                 notice = f"Saved {recording.finish().name}"
             except (OSError, RuntimeError) as error:
                 notice = str(error)
-                print(notice, file=sys.stderr)
+                cli_log.error(notice)
             if context is not None:
                 devtools.status(context, False, notice)
         event = devtools.events.popleft() if devtools.events else devtools.receive(0.2)
@@ -179,7 +180,7 @@ def run_page(devtools, recording, sink_process):
                     notice = f"Saved {recording.finish().name}"
             except (OSError, RuntimeError) as error:
                 notice = str(error)
-                print(notice, file=sys.stderr)
+                cli_log.error(notice)
         devtools.status(context, recording.process is not None, notice)
     raise RuntimeError("The PipeWire audio sink stopped.")
 
@@ -263,5 +264,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, RuntimeError, EOFError, subprocess.TimeoutExpired) as error:
-        print(f"browser-audio-record: {error}", file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail(f"browser-audio-record: {error}")

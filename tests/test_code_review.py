@@ -242,7 +242,7 @@ def fast_watch(repo, monkeypatch):
     shutil.copy(ROOT / "code-review", root)
     (root / "prompt-select").symlink_to(ROOT / "prompt-select")
     (root / "prompt").symlink_to(ROOT / "prompt")
-    for name in ("review-agents", "review_assessment.py", "review-models.json"):
+    for name in ("lib-log", "cli_log.py", "review-agents", "review_assessment.py", "review-models.json"):
         shutil.copy(LIB / name, lib)
     (lib / "review_comments.py").write_text((LIB / "review_comments.py").read_text() + "\nRETRY_SECONDS = 0\n")
     (lib / "review_watch.py").write_text((LIB / "review_watch.py").read_text()
@@ -258,7 +258,7 @@ def optional_opencode(repo, monkeypatch):
     lib.mkdir(parents=True)
     shutil.copy(ROOT / "code-review", root)
     (root / "codex-review").symlink_to("code-review")
-    for name in ("review-agents", "review_comments.py", "review_watch.py", "review_assessment.py"):
+    for name in ("lib-log", "cli_log.py", "review-agents", "review_comments.py", "review_watch.py", "review_assessment.py"):
         shutil.copy(LIB / name, lib)
     models = json.loads((LIB / "review-models.json").read_text())
     models["opencode"]["enabled"] = True
@@ -524,12 +524,25 @@ def test_parallel_review_and_verification(repo, monkeypatch, flags, slow):
     assert "DeepSeek" not in prompt and not (repo / "followup.args").exists()
 
 
-@pytest.mark.parametrize("term,no_color,muted", [
-    ("xterm-256color", "", True), ("xterm-256color", "1", False), ("dumb", "", False),
+def rendered_notice(level, message, color):
+    if not (LIB / "cli-notice").is_file():
+        return ("ERROR: " if level == "error" else "") + message
+    env = dict(os.environ, CLI_NOTICE_COLOR="always" if color else "never")
+    return subprocess.run([LIB / "cli-notice", level, "--", message], check=True,
+                          capture_output=True, text=True, env=env).stderr.rstrip("\n")
+
+
+@pytest.mark.parametrize("term,no_color,color", [
+    ("xterm-256color", None, True), ("xterm-256color", "", False),
+    ("xterm-256color", "1", False), ("dumb", None, False),
 ])
-def test_terminal_progress(repo, monkeypatch, term, no_color, muted):
+def test_terminal_progress(repo, monkeypatch, term, no_color, color):
     monkeypatch.setenv("TERM", term)
-    monkeypatch.setenv("NO_COLOR", no_color)
+    monkeypatch.setenv("CLI_NOTICE_COLOR", "auto")
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
     monkeypatch.setenv("FAIL", "claude")
     command = shlex.quote(str(ROOT / "code-review")) + " --print full"
     result = subprocess.run(["script", "-qec", command, "/dev/null"],
@@ -538,8 +551,8 @@ def test_terminal_progress(repo, monkeypatch, term, no_color, muted):
     assert "\033]2;" not in result.stdout and "\033[22;2t" not in result.stdout
     lines = result.stdout.splitlines()
     for line in ("Reviewing whole repository (--full)", "[Codex] reviewing", "[Claude] reviewing"):
-        assert (f"\033[38;5;245m{line}\033[0m" if muted else line) in lines
-    assert "[Codex] Incomplete review — failed: Claude" in lines
+        assert rendered_notice("info", line, color) in lines
+    assert rendered_notice("error", "[Codex] Incomplete review — failed: Claude", color) in lines
     assert "Codex finding" in lines
 
 
@@ -616,6 +629,9 @@ def test_progress_tracks_terminal_width_while_idle(repo, mode):
                PROGRESS_DURING="watch" if mode == "watch" else "codex")
     env.pop("NO_COLOR", None)
     args = {"watch": ["--watch"], "review": ["full"], "print": ["--print", "full"]}[mode]
+    env["CLI_NOTICE_COLOR"] = "auto"
+    rendered = rendered_notice("info", line, True)
+    clip_progress = runpy.run_path(str(ROOT / "prompt"))["progress_line"]
     activity = "Watching" if mode == "watch" else "Reviewing"
     prefix = f"\033]2;{repo.name} @ main • MR !1 • "
     suffix = " — code-review" + (" --watch" if mode == "watch" else "") + "\a"
@@ -625,19 +641,19 @@ def test_progress_tracks_terminal_width_while_idle(repo, mode):
             child.expect_exact("\033[22;2t")
             prompt = "After watch and review" if mode == "watch" else "After review"
             child.expect_exact(prefix + prompt + suffix)
-        child.expect_exact("\033[38;5;245m" + line[:74] + "…\033[0m")
+        child.expect_exact(clip_progress(rendered, 75))
         if mode != "print":
             # The last redraw has the picker first and the live log below.
             frame = child.before.rsplit("\033[J", 1)[-1]
             assert "Draft MR !1 comments" in frame and "Nothing" in frame
         child.setwinsize(16, 220)
-        child.expect_exact("\033[38;5;245m" + line + "\033[0m")
+        child.expect_exact(rendered)
         if mode != "print":
             child.send("\r")
             child.expect_exact("Nothing")
             child.expect_exact(prefix + activity + suffix)
         child.setwinsize(16, 49)
-        child.expect_exact("\033[38;5;245m" + line[:48] + "…\033[0m")
+        child.expect_exact(clip_progress(rendered, 49))
         (repo / "finish").touch()
         child.expect_exact("MR closed" if mode == "watch" else "Verified report")
         if mode == "review":

@@ -779,7 +779,7 @@ class ServiceTest(unittest.TestCase):
         for argv in ((), ("connect",)):
             code, output = self.cli(*argv)
             self.assertEqual(code, 0)
-            self.assertTrue(output.lstrip().startswith("Running  Checking internal HTTPS…\n"))
+            self.assertEqual(output.splitlines()[0].removeprefix("INFO: ").lstrip(), "Running  Checking internal HTTPS…")
         self.assertEqual(before_probe, [progress, progress])
 
     def test_reconnect_reports_delayed_https_success_to_caller(self):

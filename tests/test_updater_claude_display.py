@@ -8,6 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 SCRIPT = r"""
+. "${ROOT}/lib/cli-helpers/lib-log"
 APP_NAME=updater CURRENT_USER_HOME="${HOME}" CURRENT_USER_ID=1000 SUDO_USER=""
 verbose() { :; }
 needs() { :; }

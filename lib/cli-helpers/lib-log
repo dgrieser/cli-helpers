@@ -1,0 +1,31 @@
+#!/bin/bash
+# Source once per shell. The optional cli-kit binding starts a single streaming
+# renderer on the first message. Keep diagnostics usable during bootstrap.
+declare -F _cli_helpers_log >/dev/null && return 0
+_cli_log_dir=${BASH_SOURCE[0]%/*}
+if [[ ${CLI_LOG_BOOTSTRAP:-0} != 1 && -r $_cli_log_dir/lib-notice ]]; then
+    . "$_cli_log_dir/lib-notice"
+fi
+
+_cli_helpers_log() {
+    local level=$1 prefix=$2 message=$3
+    shift 3
+    # Trace callers already check their own --verbose / dry-run setting.
+    local -x CLI_NOTICE_DEBUG=1
+    if declare -F notice_available >/dev/null && notice_available &&
+       declare -F "notice_$level" >/dev/null && "notice_$level" "$message" "$@"; then
+        return 0
+    fi
+    # Role/value pairs become ordinary text without the renderer.
+    while (( $# >= 2 )); do
+        message+=$2
+        shift 2
+    done
+    printf '%s%s\n' "$prefix" "$message" >&2
+}
+
+log_error() { _cli_helpers_log error 'ERROR: ' "$@"; }
+log_warn()  { _cli_helpers_log warn 'WARN: ' "$@"; }
+log_info()  { _cli_helpers_log info '' "$@"; }
+log_ok()    { _cli_helpers_log ok 'OK: ' "$@"; }
+log_trace() { _cli_helpers_log debug '+ ' "$@"; }

@@ -33,12 +33,12 @@ while [ "${#}" -gt 0 ]; do
         cli_helpers_require_command ydotool ydotool || exit 1
         if [ "${type_mode}" -eq 1 ]; then
             ydotool type "${1}" || {
-                echo "ERROR: ydotool failed. Ensure the ydotool daemon/service is running and accessible." 1>&2
+                log_error "ydotool failed. Ensure the ydotool daemon/service is running and accessible."
                 exit 1
             }
         else
             ydotool key "${1}" || {
-                echo "ERROR: ydotool failed. Ensure the ydotool daemon/service is running and accessible." 1>&2
+                log_error "ydotool failed. Ensure the ydotool daemon/service is running and accessible."
                 exit 1
             }
         fi

@@ -16,14 +16,16 @@ fi
 if cli_helpers_is_wayland; then
     cli_helpers_require_command gdbus gdbus || exit 1
     windows_json="$(cli_helpers_gnome_window_bridge list)" || exit 1
-    python3 -c '
+    CLI_LOG_DIR="$_cli_log_dir" python3 -c '
+import os, sys
+sys.path.insert(0, os.environ["CLI_LOG_DIR"])
+import cli_log
 import json
-import sys
 
 classes = set(sys.argv[1:])
 windows = json.load(sys.stdin)
 if not isinstance(windows, list):
-    sys.exit("ERROR: window bridge returned invalid window list")
+    cli_log.fail("window bridge returned invalid window list")
 for window in windows:
     if not isinstance(window, dict):
         continue

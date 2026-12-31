@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP="$(basename "${0}")"
 
 usage() {
@@ -30,7 +35,7 @@ while [ "${#}" -gt 0 ]; do
         -d|--days)
             days="${2:-}"
             if ! [[ "${days}" =~ ^0*[1-9][0-9]*$ ]]; then
-                printf '%s\n' 'ERROR: --days requires a positive integer.' >&2
+                log_error '--days requires a positive integer.'
                 usage
             fi
             shift

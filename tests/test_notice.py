@@ -294,3 +294,125 @@ def test_offline_upgrade_and_mode_changes_keep_newest_release(checkout, monkeypa
     monkeypatch.setenv("NOTICE_VERSION", "v1.2.3")
     run("--install", dest)
     assert b"1.2.3" in (dest / "cli-notice").read_bytes()
+
+
+@pytest.mark.parametrize("language", ["bash", "python"])
+def test_plain_diagnostics_before_install(checkout, language):
+    helpers = checkout / LIB
+    if language == "bash":
+        command = ["bash", "-euc", """
+            . ./lib-log
+            log_info 'Reading ' path 'file name'
+            log_ok '100%'
+            log_warn '-n'
+            log_error 'missing'
+            echo result
+        """]
+    else:
+        command = [sys.executable, "-c", """
+import cli_log
+cli_log.info('Reading file name')
+cli_log.ok('100%')
+cli_log.warn('-n')
+cli_log.error('missing')
+print('result')
+"""]
+    result = subprocess.run(command, cwd=helpers, capture_output=True, check=True)
+    assert result.stdout == b"result\n"
+    assert result.stderr == b"Reading file name\nOK: 100%\nWARN: -n\nERROR: missing\n"
+
+
+def test_notice_commands_load_from_another_directory(checkout, tmp_path):
+    """The command's own library wins even with a symlink and a different cwd."""
+    (checkout / LIB / "lib-notice").write_text("""
+notice_available() { return 0; }
+notice_error() { printf 'bash <%s>\\n' "$1" >&2; }
+""")
+    (checkout / LIB / "cli_notice.py").write_text("""
+import sys
+def available(): return True
+def error(message): print(f"python <{message}>", file=sys.stderr)
+""")
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    for name, args, expected in [
+        ("backup-single-file", ["--invalid"], b"bash <Unknown option --invalid>\nusage: backup-single-file [--days <days>] file\n"),
+        ("prompt", ["--checked", "bad"], b"python <--multi and --checked can only be used in select mode.>\n"),
+    ]:
+        shutil.copy(ROOT / name, checkout)
+        (other / name).symlink_to(checkout / name)
+        result = subprocess.run([other / name, *args], cwd=other, capture_output=True)
+        assert result.returncode == 1
+        assert result.stdout == b""
+        assert result.stderr == expected
+
+
+@pytest.mark.parametrize("language", ["bash", "python"])
+@pytest.mark.parametrize("theme", ["line", "bar"])
+def test_notice_stream_matches_cli_and_starts_once(checkout, language, theme):
+    renderer = ROOT / LIB / "cli-notice"
+    if not renderer.is_file():
+        pytest.skip("make notice to exercise the real renderer")
+    helpers = checkout / LIB
+    for name in ("lib-notice", "cli_notice.py"):
+        shutil.copy(ROOT / LIB / name, helpers)
+    wrapper = helpers / "cli-notice"
+    wrapper.write_text('#!/bin/sh\necho "$@" >> starts\nexec "$RENDERER" "$@"\n')
+    wrapper.chmod(0o755)
+    env = dict(os.environ, RENDERER=str(renderer), CLI_NOTICE_THEME=theme, CLI_NOTICE_SCHEME="pastel",
+               CLI_NOTICE_COLOR="always", CLI_NOTICE_DEBUG="1")
+    env.pop("NO_COLOR", None)
+    if language == "bash":
+        command = ["bash", "-euc", """
+            . ./lib-log
+            log_info 'Reading'
+            log_trace 'step'
+            log_warn 'password=abc123'
+            log_ok '100%'
+            log_error 'missing'
+        """]
+    else:
+        command = [sys.executable, "-c", """
+import cli_log
+cli_log.info("Reading")
+cli_log.debug("step")
+cli_log.warn("password=abc123")
+cli_log.ok("100%")
+cli_log.error("missing")
+"""]
+    result = subprocess.run(command, cwd=helpers, capture_output=True, env=env, timeout=10, check=True)
+    assert result.stdout == b""
+    assert (helpers / "starts").read_text().splitlines() == ["--stream"]
+    expected = b"".join(
+        subprocess.run([renderer, level, "--", message], capture_output=True, check=True, env=env).stderr
+        for level, message in [("info", "Reading"), ("debug", "step"), ("warn", "password=abc123"),
+                               ("ok", "100%"), ("error", "missing")]
+    )
+    assert b"\033[" in expected and b"abc123" not in expected
+    assert result.stderr == expected
+
+
+def test_process_list_passes_pids_to_ps_and_only_displays_the_table():
+    script = r"""
+. lib/cli-helpers/lib-log
+eval "$(sed -n '/^print_processes() {$/,/^}$/p' disk-mount)"
+tput() { echo 120; }
+ps() { printf '%s\n' "$*"; }
+print_processes 123 456
+"""
+    result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, check=True)
+    assert result.stdout == b""
+    assert result.stderr == b"  -o pid,user,args -p 123,456\n"
+
+
+def test_archive_listing_is_data_and_binary_selection_is_on_stdout():
+    script = r"""
+. lib/cli-helpers/lib-log
+eval "$(sed -nE '/^function (retrieve_binary_from_archive|list_files|find_readme|choose_binary_from_files)\(\) \{$/,/^}$/p' install-git-release)"
+archive_ls() { echo bin/tool; }
+filter_excluded_artifacts() { printf '%s\n' "$1"; }
+retrieve_binary_from_archive tools.tar tar
+"""
+    result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, check=True, text=True)
+    assert result.stdout == "bin/tool\n"
+    assert result.stderr.splitlines()[-2:] == [" │", " └─ bin/tool"]

@@ -1,12 +1,17 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "usage: $(basename "${0}"): [-h|--help] [-v|--verbose] [-s|--segment-seconds <seconds, defaults to 600>] <input file> [<output file basename, defaults to <input file>_seg_<index>.<ext>]" 1>&2
     exit 1
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -15,7 +20,7 @@ fail() {
 }
 
 verbose() {
-    [ "${verbose}" -eq 1 ] && echo "+ ${1}" 1>&2
+    [ "${verbose}" -eq 1 ] && log_trace "${1}"
 }
 
 input_file=""

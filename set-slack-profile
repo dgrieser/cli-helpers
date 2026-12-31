@@ -11,6 +11,11 @@ import NetworkManager
 import dbus.mainloop.glib
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 SlackStatus = collections.namedtuple('SlackStatus', ['status', 'persist'])
 SLACK_STATUS = {}
@@ -34,8 +39,7 @@ def load_config():
         for network, status in config["networks"].items():
             NETWORK_STATUS_MAPPING[network] = SLACK_STATUS[status]
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
-        print(f"ERROR: Missing or invalid Slack status settings in {path}", file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail(f"Missing or invalid Slack status settings in {path}")
 
 
 def run_as_desktop_user():
@@ -45,7 +49,7 @@ def run_as_desktop_user():
     result = subprocess.run(["/usr/local/bin/loggedin", "--id-name"], capture_output=True, text=True)
     uid, _, user = result.stdout.strip().partition(":")
     if result.returncode or not uid.isdecimal() or int(uid) == 0 or not user:
-        sys.exit("ERROR: no desktop user for Slack status")
+        cli_log.fail("no desktop user for Slack status")
     runtime = f"/run/user/{uid}"
     os.execv("/usr/sbin/runuser", ["runuser", "-u", user, "--", "env",
                                    f"XDG_RUNTIME_DIR={runtime}",
@@ -137,10 +141,9 @@ def main():
     if args.reset:
         if os.path.exists(status_file):
             os.remove(status_file)
-            print("Reset persisted status")
+            cli_log.ok("Reset persisted status")
         else:
-            print("ERROR: No persisted status to reset", file=sys.stderr)
-            exit(1)
+            cli_log.fail("No persisted status to reset")
         exit(0)
 
     # Check for an existing persisted (possibly expiring) override
@@ -148,9 +151,9 @@ def main():
     if persisted_status:
         if persisted_expires_at:
             until = persisted_expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            print(f"Slack status already persistently set to '{persisted_status}' until {until}.")
+            cli_log.info(f"Slack status already persistently set to '{persisted_status}' until {until}.")
         else:
-            print(f"Slack status already persistently set to '{persisted_status}'.")
+            cli_log.info(f"Slack status already persistently set to '{persisted_status}'.")
         exit(0)
 
     slack_status = None
@@ -159,8 +162,7 @@ def main():
 
     if args.status:
         if len(args.status) not in (1, 2):
-            print("ERROR: --status accepts 1 or 2 arguments: STATUS [DAYS]", file=sys.stderr)
-            exit(1)
+            cli_log.fail("--status accepts 1 or 2 arguments: STATUS [DAYS]")
 
         status_arg = args.status[0]
         days_arg = args.status[1] if len(args.status) == 2 else None
@@ -172,26 +174,22 @@ def main():
                 manually = True
                 break
         else:
-            print("ERROR: Unknown status:", status_arg, file=sys.stderr)
-            exit(1)
+            cli_log.fail(f"Unknown status: {status_arg}")
 
         # Validate/parse days if provided
         if days_arg is not None:
             # NEW: reject timed overrides for non-persistable statuses
             if not slack_status.persist:
-                print(
-                    f"ERROR: '{slack_status.status}' is not persistable; timed overrides are not allowed. "
-                    f"Use without DAYS for a one-off change, or choose a persistable status.",
-                    file=sys.stderr
+                cli_log.fail(
+                    f"'{slack_status.status}' is not persistable; timed overrides are not allowed. "
+                    "Use without DAYS for a one-off change, or choose a persistable status."
                 )
-                exit(1)
             try:
                 manual_days = int(days_arg)
                 if manual_days <= 0:
                     raise ValueError
             except ValueError:
-                print("ERROR: DAYS must be a positive integer.", file=sys.stderr)
-                exit(1)
+                cli_log.fail("DAYS must be a positive integer.")
 
     if slack_status is None:
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
@@ -224,14 +222,14 @@ def main():
     )
     url = secret.stdout.strip()
     if secret.returncode or not url.startswith("https://"):
-        sys.exit(f"ERROR: no HTTPS webhook in the keyring for {slack_status.status}")
+        cli_log.fail(f"no HTTPS webhook in the keyring for {slack_status.status}")
     try:
         response = requests.post(url, timeout=10, allow_redirects=False)
         if response.status_code != 200:
-            sys.exit(f"Failed to update Slack status (HTTP {response.status_code}).")
+            cli_log.fail(f"Failed to update Slack status (HTTP {response.status_code}).")
     except requests.RequestException:
-        sys.exit("Failed to reach the Slack status webhook.")
-    print(f"Slack status set to '{slack_status.status}'.")
+        cli_log.fail("Failed to reach the Slack status webhook.")
+    cli_log.ok(f"Slack status set to '{slack_status.status}'.")
 
     # Decide whether/how to persist
     # - Manual with DAYS: persist with expiry (already verified status is persistable)

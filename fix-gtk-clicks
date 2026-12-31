@@ -19,12 +19,16 @@ import sys
 import time
 import warnings
 
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
+
 try:
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, Gio, GLib
 except (ImportError, ValueError):
-    sys.exit("ERROR: fix-gtk-clicks needs python3-gi and gir1.2-atspi-2.0")
+    cli_log.fail("fix-gtk-clicks needs python3-gi and gir1.2-atspi-2.0")
 
 BRIDGE = "de.david.grieser.CliHelpers.WindowBridge"
 REMOTE = "org.gnome.Mutter.RemoteDesktop"
@@ -190,7 +194,7 @@ def fix(name):
         if active and target != active:
             with contextlib.suppress(RuntimeError):
                 bridge("FocusWindow", active)
-    print(f"Done, {app.get_name()} should react to clicks again")
+    cli_log.ok(f"Done, {app.get_name()} should react to clicks again")
 
 
 def main():
@@ -206,7 +210,7 @@ def main():
     try:
         fix(args.app)
     except (GLib.Error, RuntimeError) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+        cli_log.error(error)
         return 1
     return 0
 

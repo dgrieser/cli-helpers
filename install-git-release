@@ -1,10 +1,14 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
-curl_library="$(dirname "$(readlink -f "${0}")")/lib/cli-helpers/lib-curl"
-[ -r "${curl_library}" ] || curl_library="/usr/local/lib/cli-helpers/lib-curl"
+curl_library="$_cli_log_dir/lib-curl"
 # shellcheck source=lib/cli-helpers/lib-curl
-. "${curl_library}" || { echo "ERROR: Failed to load ${curl_library}" 1>&2; exit 1; }
+. "${curl_library}" || { log_error "Failed to load ${curl_library}"; exit 1; }
 
 
 function usage() {
@@ -134,7 +138,7 @@ function completion() {
 }
 
 function error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 function fail() {
@@ -152,13 +156,13 @@ function fail_no_build() {
 }
 
 function abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     cleanup
     exit 1
 }
 
 function success() {
-    echo "Done" 1>&2
+    log_ok "Done"
     cleanup
     exit 0
 }
@@ -259,7 +263,7 @@ function download_with_api() {
         for pattern in "${PATTERNS[@]}"; do
             # shellcheck disable=SC2053
             [[ "${name}" == ${pattern} ]] || continue
-            echo "Downloading ${name}..." 1>&2
+            log_info "Downloading ${name}..."
             api_curl "${project}" -o "${tmpfolder}/${name}" "${url}" || { error "Failed to download ${url}"; return 1; }
             downloaded=1
             break
@@ -285,22 +289,22 @@ function download_artifacts() {
             args+=( "-p" "${pattern}" )
         done
         if ! command -v gh &> /dev/null; then
-            echo "gh not found, using the GitHub API..." 1>&2
+            log_info "gh not found, using the GitHub API..."
         elif gh "${args[@]}" 1>&2; then
             return 0
         else
-            echo "gh failed, trying the GitHub API..." 1>&2
+            log_warn "gh failed, trying the GitHub API..."
         fi
     else
         for pattern in "${PATTERNS[@]}"; do
             args+=( "-n" "${pattern}" )
         done
         if ! command -v glab &> /dev/null; then
-            echo "glab not found, using the GitLab API..." 1>&2
+            log_info "glab not found, using the GitLab API..."
         elif glab "${args[@]}" 1>&2; then
             return 0
         else
-            echo "glab failed, trying the GitLab API..." 1>&2
+            log_warn "glab failed, trying the GitLab API..."
         fi
     fi
     download_with_api "${project}"
@@ -395,7 +399,7 @@ function store_cached_pattern() {
         pattern=""
     done
     if [ -z "${pattern}" ] && ! pattern="$(generalize_artifact_name "${name}")"; then
-        echo "No version-free pattern for '${name}', not caching it" 1>&2
+        log_info "No version-free pattern for '${name}', not caching it"
         return 0
     fi
     [ "$(read_cached_pattern "${key}")" = "${pattern}" ] && return 0
@@ -405,7 +409,7 @@ function store_cached_pattern() {
         [ -f "${PATTERN_CACHE}" ] && K="${key}" awk -F'\t' '$1 != ENVIRON["K"]' "${PATTERN_CACHE}"
         printf '%s\t%s\n' "${key}" "${pattern}"
     } > "${tmp}" && mv -f "${tmp}" "${PATTERN_CACHE}"; then
-        echo "Cached artifact pattern '${pattern}'" 1>&2
+        log_info "Cached artifact pattern '${pattern}'"
     else
         rm -f "${tmp}"
     fi
@@ -472,7 +476,7 @@ function print_version_table() {
 	local current="${1}"; shift
 	local update="${1}"; shift
 	if [ "${current}" == "${update}" ]; then
-		echo "${name} is up to date" 1>&2
+		log_ok "${name} is up to date"
 	else
 		echo -e "NAME\tCURRENT\tUPDATE\n${name}\t${current}\t${update}" | column -t -s $'\t'
 	fi
@@ -1013,7 +1017,7 @@ function choose_binary_from_files() {
         error "No file in '${artifact}' matches --binary '${BINARY_PATTERN}' (it selects the file, --name sets the installed name)"
         return 1
     else
-        echo "No files found in '${artifact}'" 1>&2
+        log_warn "No files found in '${artifact}'"
         return 1
     fi
     echo "${binary_path}"
@@ -1023,16 +1027,15 @@ function choose_binary_from_files() {
 function retrieve_binary_from_archive() {
     local artifact="${1}"
     local archive_type="${2}"
-    echo "Unpacking archive '${artifact}'..." 1>&2
+    log_info "Unpacking archive '${artifact}'..."
     files="$(archive_ls "${artifact}" "${archive_type}")"
-    output="$(list_files "${files}")"
-    echo "${output}" 1>&2
+    list_files "${files}" >&2
     count=$(echo "${files}" | wc -l)
     readme_file="$(find_readme "${files}")"
     if [ -n "${readme_file}" ]; then
         if prompt_readme "${readme_file}"; then
             echo 1>&2
-            echo "Content of '${readme_file}':" 1>&2
+            log_info "Content of '${readme_file}':"
             readme_content="$(print_archive_file "${artifact}" "${archive_type}" "${readme_file}")"
 			if command -v glow &>/dev/null; then
 	            glow <(echo "${readme_content}") 1>&2
@@ -1211,8 +1214,8 @@ function install_bundle_from_archive() {
             current_version="(not installed)"
         fi
         print_version_table "${package}" "${current_version}" "${new_version}"
-        echo "Bundle path: ${bundle_path}/${package}" 1>&2
-        echo "Binary link: ${install_path}/${package} -> ${bundle_path}/${package}/${staged_binary_path}" 1>&2
+        log_info "Bundle path: ${bundle_path}/${package}"
+        log_info "Binary link: ${install_path}/${package} -> ${bundle_path}/${package}/${staged_binary_path}"
         rm -rf "${stage_parent}"
         return 0
     fi
@@ -1317,7 +1320,7 @@ function install_binary() {
         fi
     fi
 
-    echo "Detected binary '${binary_path}'..." 1>&2
+    log_info "Detected binary '${binary_path}'..."
     if [ "${DRY_RUN}" -eq 1 ]; then
         local new_version
         local current_version
@@ -1351,7 +1354,7 @@ function install_deb() {
         remove_stale_installs "${artifact}"
         return 0
     else
-        echo "Installing '${artifact}' using apt..." 1>&2
+        log_info "Installing '${artifact}' using apt..."
         sudo apt install "${artifact}" 1>&2 || return 1
         # only after the install, so a failed one leaves the old commands
         remove_stale_installs "${artifact}"
@@ -1432,20 +1435,20 @@ function remove_stale_installs() {
     done < <(deb_executables "${artifact}")
 
     if [ -n "${BINARY_NAME}" ] && ! deb_executables "${artifact}" | sed 's#.*/##' | grep -qxF "${BINARY_NAME}"; then
-        echo "The package installs no command named '${BINARY_NAME}', check '${INSTALL_PATH}/${BINARY_NAME}' by hand" 1>&2
+        log_warn "The package installs no command named '${BINARY_NAME}', check '${INSTALL_PATH}/${BINARY_NAME}' by hand"
     fi
 
     [ ${#stale_paths[@]} -eq 0 ] && return 0
 
     echo 1>&2
-    echo "Found earlier installs outside the package, they would hide its commands:" 1>&2
+    log_warn "Found earlier installs outside the package, they would hide its commands:"
     printf ' └─ %s\n' "${stale_paths[@]}" "${bundle_dirs[@]}" 1>&2
     if [ "${DRY_RUN}" -eq 1 ]; then
-        echo "[dry-run] would remove them" 1>&2
+        log_info "[dry-run] would remove them"
         return 0
     fi
     if [ ${YES} -eq 0 ] && ! prompt-yes-no "Remove them"; then
-        echo "Keeping them, the package's commands may be hidden" 1>&2
+        log_info "Keeping them, the package's commands may be hidden"
         return 0
     fi
     for stale in "${stale_paths[@]}"; do
@@ -1455,7 +1458,7 @@ function remove_stale_installs() {
     for bundle_dir in "${bundle_dirs[@]}"; do
         sudo="$(sudo_for_path "$(dirname "${bundle_dir}")")"
         if ${sudo} rm -rf "${bundle_dir}"; then
-            echo "removed '${bundle_dir}'" 1>&2
+            log_info "removed '${bundle_dir}'"
         else
             error "Failed to remove '${bundle_dir}'"
         fi
@@ -1476,7 +1479,7 @@ function check_deb_commands() {
         name="$(basename "${deb_path}")"
         resolved="$(type -P "${name}")" || continue
         [ "$(realpath -m "${resolved}")" = "$(realpath -m "/${deb_path}")" ] && continue
-        echo "WARNING: '${name}' resolves to '${resolved}', not to the package's '/${deb_path}'" 1>&2
+        log_warn "'${name}' resolves to '${resolved}', not to the package's '/${deb_path}'"
     done < <(deb_executables "${artifact}")
 }
 
@@ -1525,13 +1528,13 @@ function run_post_install() {
     for cmd in "${POST_INSTALL_CMDS[@]}"; do
         if [ "${DRY_RUN}" -eq 1 ]; then
             echo 1>&2
-            echo "[dry-run] would run post-install command in '${work_dir}':" 1>&2
-            echo "  ${cmd}" 1>&2
+            log_info "[dry-run] would run post-install command in '${work_dir}':"
+            log_info "  ${cmd}"
             continue
         fi
         echo 1>&2
-        echo "Running post-install command in '${work_dir}':" 1>&2
-        echo "  ${cmd}" 1>&2
+        log_info "Running post-install command in '${work_dir}':"
+        log_info "  ${cmd}"
         if ! (
             cd "${work_dir}" || exit 1
             export -f sudo_for_path
@@ -1666,7 +1669,7 @@ mapfile -t PATTERNS < <(arch_patterns "${ARCH}" "${PATTERN_TEMPLATES[@]}")
 REGULAR_PATTERNS=( "${PATTERNS[@]}" )
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "Running in dry-run mode..." 1>&2
+    log_info "Running in dry-run mode..."
     TMP_DIR="$(mktemp -d)"
 fi
 target_path="${INSTALL_PATH}"
@@ -1689,11 +1692,11 @@ release_description=""
 [ -n "${RELEASE}" ] && release_description=" (release '${RELEASE}')"
 exclude_description=""
 [ ${#EXCLUDES[@]} -gt 0 ] && exclude_description=", excluding ${EXCLUDES[*]}"
-echo "Retrieving ${ARCH} artifact from '${project}'${release_description} with patterns ${PATTERNS[*]}${exclude_description}..." 1>&2
+log_info "Retrieving ${ARCH} artifact from '${project}'${release_description} with patterns ${PATTERNS[*]}${exclude_description}..."
 
 if [[ ! "${project}" =~ ^(https?)://.* ]]; then
     echo 1>&2
-    echo "Looking for repository: ${project}" 1>&2
+    log_info "Looking for repository: ${project}"
     git_search_args=()
     git_search_args+=("${project}")
     [ ${GITLAB} -eq 1 ] && git_search_args+=("--gitlab")
@@ -1710,7 +1713,7 @@ if [[ ! "${project}" =~ ^(https?)://.* ]]; then
     fi
     if [ -n "${repo}" ]; then
         project="${repo}"
-        echo "${project}" 1>&2
+        log_info "${project}"
         echo 1>&2
     fi
 fi
@@ -1727,14 +1730,14 @@ artifact=""
 cached_pattern=""
 [ ${NO_CACHE} -eq 0 ] && cached_pattern="$(read_cached_pattern "${CACHE_KEY}")"
 if [ -n "${cached_pattern}" ]; then
-    echo "Trying cached pattern ${cached_pattern}..." 1>&2
+    log_info "Trying cached pattern ${cached_pattern}..."
     PATTERNS=( "${cached_pattern}" )
     CACHED_ATTEMPT=1
     download_artifacts && artifact="$(collect_artifacts)"
     CACHED_ATTEMPT=0
     [ -n "${artifact}" ] && FROM_CACHE=1
     if [ -z "${artifact}" ]; then
-        echo "Nothing retrieved with the cached pattern, retrying with ${REGULAR_PATTERNS[*]}..." 1>&2
+        log_info "Nothing retrieved with the cached pattern, retrying with ${REGULAR_PATTERNS[*]}..."
         find "${tmpfolder}" -mindepth 1 -delete
         PATTERNS=( "${REGULAR_PATTERNS[@]}" )
     fi
@@ -1775,7 +1778,7 @@ if [ "$(echo "${artifact}" | wc -l)" -gt 1 ]; then
     artifact_list="$(prefer_linux "${artifact_list}")"
     best=""
     echo 1>&2
-    echo "Found multiple artifacts matching ${PATTERNS[*]}:" 1>&2
+    log_info "Found multiple artifacts matching ${PATTERNS[*]}:"
     while IFS= read -r item; do
         basename "${item}" 1>&2
     done <<< "${artifact_list}"
@@ -1792,7 +1795,7 @@ if [ "$(echo "${artifact}" | wc -l)" -gt 1 ]; then
     elif [ "${count}" -gt 1 ]; then
         # continue with filtered list
         echo 1>&2
-        echo "Filtered artifacts:" 1>&2
+        log_info "Filtered artifacts:"
         while IFS= read -r item; do
             basename "${item}" 1>&2
         done <<< "${filtered}"
@@ -1819,7 +1822,7 @@ if [ "$(echo "${artifact}" | wc -l)" -gt 1 ]; then
         # run, also one with --yes, does not ask again
         store_cached_pattern "${CACHE_KEY}" "$(basename "${best}")"
     fi
-    echo "Chose '$(basename "${best}")' as best candidate" 1>&2
+    log_info "Chose '$(basename "${best}")' as best candidate"
     artifact="${best}"
 fi
 
@@ -1827,7 +1830,7 @@ BINARY=""
 artifact_tmp_path="/tmp/$(basename "${artifact}" | tr '.' '_')"
 manual_install=0
 
-echo 1>&2; echo "Installing from '${artifact}'..." 1>&2
+echo 1>&2; log_info "Installing from '${artifact}'..."
 if [[ "${artifact}" == *.deb ]]; then
     ARTIFACT_KIND="deb"
     install_deb "${artifact}" || manual_install=1
@@ -1848,20 +1851,20 @@ fi
 if [ ${manual_install} -eq 1 ]; then
     LC_ALL=C mv -vf "${artifact}" "${artifact_tmp_path}"
     echo 1>&2
-    echo "Please install manually from:" 1>&2
+    log_info "Please install manually from:"
     echo 1>&2
-    echo "${artifact_tmp_path}" 1>&2
+    log_info "${artifact_tmp_path}"
     ls -al "${artifact_tmp_path}" 1>&2
     if [ "${FROM_CACHE}" -eq 1 ]; then
         echo 1>&2
-        echo "The artifact came from the cached pattern '${cached_pattern}', pass --no-cache to choose another" 1>&2
+        log_info "The artifact came from the cached pattern '${cached_pattern}', pass --no-cache to choose another"
     fi
     abort
 fi
 
 if [ "${DRY_RUN}" -eq 0 ] && [ -n "${BINARY}" ]; then
     echo 1>&2
-    echo "Printing version of '${target_path}/${BINARY}':" 1>&2
+    log_info "Printing version of '${target_path}/${BINARY}':"
     binary_version "${target_path}/${BINARY}" 1>&2
 fi
 

@@ -18,6 +18,7 @@ from urllib.parse import urljoin
 from review_comments import PullRequest, read_output, retry_read
 import review_assessment
 import review_watch
+import cli_log
 
 MODELS = json.loads(Path(__file__).resolve().with_name("review-models.json").read_text())
 USE_OPENCODE = MODELS["opencode"]["enabled"]
@@ -49,11 +50,10 @@ another review."""
 
 def progress(name, text, *, error=False):
     line = f"[{name}] {text}"
-    color = os.getenv("CODE_REVIEW_PROGRESS_COLOR")
-    if color and not error:
-        # Each line may be clipped or scrolled out independently.
-        line = "\n".join(f"\033[38;5;{color}m{part}\033[0m" for part in line.splitlines())
-    print(line, file=sys.stderr, flush=True)
+    if error:
+        cli_log.error(line)
+    else:
+        cli_log.info(line)
 
 
 def events(command, prompt, env=None):
@@ -603,6 +603,8 @@ def show_progress(fd, until=None):
 
 
 def main():
+    if os.environ.pop("CODE_REVIEW_PROGRESS_TTY", None):
+        os.environ["CLI_NOTICE_COLOR"] = "always"
     work = Path(sys.argv[1]).resolve()
     role = sys.argv[2]
     if role == "api-read":
@@ -698,4 +700,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (*AGENT_ERRORS, subprocess.CalledProcessError) as exc:
-        sys.exit(f"Review failed: {exc}")
+        cli_log.fail(f"Review failed: {exc}")

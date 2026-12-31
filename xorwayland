@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 if [ "${XDG_SESSION_TYPE}" == "x11" ] || [[ "${DESKTOP_SESSION}" == *"xorg" ]] || [ -z "${WAYLAND_DISPLAY}" ]; then
     echo "x"
     exit 0
@@ -8,5 +13,5 @@ elif [ "${XDG_SESSION_TYPE}" == "wayland" ] || [ "${DESKTOP_SESSION}" == *"wayla
     exit 0
 fi
 
-echo "ERROR: Unknown"
+log_error "Unknown"
 exit 1

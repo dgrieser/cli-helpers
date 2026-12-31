@@ -3,6 +3,11 @@ from datetime import datetime
 import locale
 import argparse
 import sys
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 def parse_german_excel_date(date_str):
     locale.setlocale(locale.LC_TIME, 'de_DE.UTF-8')
@@ -23,8 +28,7 @@ def main():
     input_date = ' '.join(args.date)
     parsed_date = parse_german_excel_date(input_date)
     if parsed_date is None:
-        print(f"Invalid date: '{input_date}'", file=sys.stderr)
-        exit(1)
+        cli_log.fail(f"Invalid date: '{input_date}'")
     print(f"{parsed_date.strftime('%Y-%m-%d')}")
 
 if __name__ == "__main__":

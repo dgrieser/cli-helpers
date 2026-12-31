@@ -11,6 +11,11 @@ import argparse
 import datetime
 import re
 import sys
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 __all__ = [
     'DEFAULT_DROP_SECONDS',
@@ -259,7 +264,7 @@ def main(argv=None):
             try:
                 print(toage(value, now=now, **options))
             except ValueError as error:
-                sys.stderr.write(f'{parser.prog}: {error}\n')
+                cli_log.error(f'{parser.prog}: {error}')
                 return 1
         return 0
 

@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 DEBIAN_HOST="deb.debian.org"
@@ -45,11 +50,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -277,17 +282,17 @@ fix_sources() {
     else
         if [ -e "${SOURCES_LIST}" ]; then
             cp -p "${SOURCES_LIST}" "${SOURCES_LIST}.bak" || fail "cannot back up ${SOURCES_LIST}"
-            echo "Kept the old ${SOURCES_LIST} as ${SOURCES_LIST}.bak"
+            log_info "Kept the old ${SOURCES_LIST} as ${SOURCES_LIST}.bak"
         fi
         printf '%s\n' "${content}" > "${SOURCES_LIST}" || fail "cannot write ${SOURCES_LIST}"
-        echo "Wrote ${SOURCES_LIST}:"
+        log_ok "Wrote ${SOURCES_LIST}:"
         printf '%s\n' "${content}" | sed 's/^/  /'
     fi
     for file in "${SOURCES_DIR}"/*.list "${SOURCES_DIR}"/*.sources; do
         [ -f "${file}" ] || continue
         grep -qE '(deb|security|archive)\.debian\.org' "${file}" || continue
         mv "${file}" "${file}.bak" || fail "cannot move ${file} aside"
-        echo "Moved ${file} to ${file}.bak"
+        log_info "Moved ${file} to ${file}.bak"
     done
 }
 

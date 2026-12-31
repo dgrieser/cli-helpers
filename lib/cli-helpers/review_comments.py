@@ -7,6 +7,8 @@ import sys
 import time
 from urllib.parse import quote
 
+import cli_log
+
 
 RETRY_SECONDS = 30
 # gh and glab use the same exit status for network and permanent API errors.
@@ -36,7 +38,7 @@ def read_output(command):
 
 
 def read_progress(message):
-    print(message, file=sys.stderr, flush=True)
+    cli_log.warn(message)
 
 
 def retry_read(read, progress=read_progress, clock=time, *, other_retries=0):

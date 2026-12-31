@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 APP_ID="${SCREENSHOT_APP_ID:-be.alexandervanhee.gradia}"
@@ -27,7 +32,7 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -97,14 +102,14 @@ flatpak info "${APP_ID}" >/dev/null 2>&1 || fail "Flatpak app '${APP_ID}' is not
 if [ "${force}" -eq 0 ]; then
     activate_portal
     if app_mount_ok; then
-        echo "Document mount of ${APP_ID} is healthy, nothing to do (use --force to restart anyway)"
+        log_info "Document mount of ${APP_ID} is healthy, nothing to do (use --force to restart anyway)"
         exit 0
     fi
 fi
 
 # a running sandbox keeps the old mount, so Gradia has to start again
 if app_running; then
-    echo "Closing ${APP_ID}"
+    log_info "Closing ${APP_ID}"
     if command -v screenshot >/dev/null 2>&1; then
         SCREENSHOT_APP_ID="${APP_ID}" screenshot --close
     else
@@ -113,7 +118,7 @@ if app_running; then
 fi
 systemctl --user stop screenshot-autoclose.service >/dev/null 2>&1
 
-echo "Restarting ${UNIT}"
+log_info "Restarting ${UNIT}"
 systemctl --user stop "${UNIT}" || fail "Cannot stop ${UNIT}"
 # a portal that died leaves its FUSE mount behind ("Transport endpoint is not
 # connected"), and the new one cannot mount over it
@@ -132,4 +137,4 @@ until app_mount_ok; do
     waited=$((waited + 1))
 done
 
-echo "Done, Print Screen works again"
+log_ok "Done, Print Screen works again"

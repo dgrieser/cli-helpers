@@ -24,6 +24,11 @@ import termios
 import time
 import tty
 import unicodedata
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 RESET = '\033[0m'
 HIDE_CURSOR = '\033[?25l'
@@ -716,8 +721,7 @@ def compile_pattern(pattern, option):
     try:
         return re.compile(pattern)
     except re.error as error:
-        print('ERROR: ' + option + ' is not a valid regular expression: ' + str(error), file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail(option + ' is not a valid regular expression: ' + str(error))
 
 
 def unique(values):
@@ -1400,15 +1404,12 @@ def cycle_rows(items, specs):
                 continue
             position = default_index(items, name)
             if position is None:
-                print('ERROR: --cycle "' + spec + '" names no item: ' + name, file=sys.stderr)
-                sys.exit(1)
+                cli_log.fail('--cycle "' + spec + '" names no item: ' + name)
             if position in grouped or position in members:
-                print('ERROR: --cycle "' + spec + '" uses the item "' + name + '" twice.', file=sys.stderr)
-                sys.exit(1)
+                cli_log.fail('--cycle "' + spec + '" uses the item "' + name + '" twice.')
             members.append(position)
         if len(members) < 2:
-            print('ERROR: --cycle "' + spec + '" needs at least two items.', file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail('--cycle "' + spec + '" needs at least two items.')
         for position in members:
             grouped[position] = members
     rows = []
@@ -1536,8 +1537,7 @@ def select_result(returns, items, chosen):
 def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, entries):
     term = Terminal()
     if not term.open():
-        print('ERROR: No terminal available for interactive input.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('No terminal available for interactive input.')
     theme = Theme(term.supports_color() and not args.no_color)
     height = args.height if args.height else 0
 
@@ -1547,8 +1547,7 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
         key_pattern = compile_pattern(args.key_regex, '--key-regex')
         header_lines = args.header_lines
         if header_lines and len(entries) <= header_lines:
-            print('ERROR: --header-lines ' + str(header_lines) + ' leaves no items to select from.', file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail('--header-lines ' + str(header_lines) + ' leaves no items to select from.')
         # the header goes through the same parsing, so its columns keep lining
         # up with the titles below it
         header = [title for _, title in parse_items(entries[:header_lines], delimiter, split_pattern, key_pattern)]
@@ -1556,8 +1555,7 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
             header = [line.upper() for line in header]
         items = parse_items(entries[header_lines:], delimiter, split_pattern, key_pattern)
         if not items:
-            print('ERROR: No items to select from.', file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail('No items to select from.')
         rows = cycle_rows(items, args.cycle)
         selection = [0] * len(rows)
         index = 0
@@ -1567,14 +1565,12 @@ def run_interactive_mode(args, prompt, prompt_base, prompt_char, select_mode, en
             for name in args.checked:
                 position = default_index(items, name)
                 if position is None:
-                    print('ERROR: --checked "' + name + '" matches no item.', file=sys.stderr)
-                    sys.exit(1)
+                    cli_log.fail('--checked "' + name + '" matches no item.')
                 checked.add(position)
         if args.default:
             position = default_index(items, args.default)
             if position is None:
-                print('ERROR: --default "' + args.default + '" matches no item.', file=sys.stderr)
-                sys.exit(1)
+                cli_log.fail('--default "' + args.default + '" matches no item.')
             # the row of the default starts on it, a cycling one included
             index = next(row for row, members in enumerate(rows) if position in members)
             selection[index] = rows[index].index(position)
@@ -1829,8 +1825,7 @@ def main():
             prompt = 'Enter directory:'
 
     if prompt_select and prompt_complete:
-        print('ERROR: --select and --complete are mutually exclusive.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--select and --complete are mutually exclusive.')
     if args.until_readable is not None and not prompt_select:
         parser.error('--until-readable requires select mode')
     if args.progress_fd is not None and args.until_readable is None:
@@ -1847,57 +1842,42 @@ def main():
     if args.follow_title and not args.follow_progress:
         parser.error('--follow-title requires --follow-progress')
     if (prompt_select or prompt_complete) and (prompt_protected or args.single_line):
-        print('ERROR: --select and --complete cannot be combined with --protected or --single-line.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--select and --complete cannot be combined with --protected or --single-line.')
     if not prompt_select and (args.delimiter is not None or args.delimiter_regex is not None or args.key_regex is not None or args.show_keys or args.returns != 'key' or args.header_lines or args.no_header_uppercase or args.cycle):
-        print('ERROR: --delimiter, --delimiter-regex, --key-regex, --show-keys, --return, --header-lines, --no-header-uppercase and --cycle can only be used in select mode.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--delimiter, --delimiter-regex, --key-regex, --show-keys, --return, --header-lines, --no-header-uppercase and --cycle can only be used in select mode.')
     if (args.multi or args.checked) and not prompt_select:
-        print('ERROR: --multi and --checked can only be used in select mode.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--multi and --checked can only be used in select mode.')
     if args.checked and not args.multi:
-        print('ERROR: --checked needs --multi.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--checked needs --multi.')
     if args.multi and (args.filter or args.cycle):
-        print('ERROR: --multi cannot be combined with --filter or --cycle.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--multi cannot be combined with --filter or --cycle.')
     if len([option for option in (args.delimiter, args.delimiter_regex, args.key_regex) if option is not None]) > 1:
-        print('ERROR: --delimiter, --delimiter-regex and --key-regex are mutually exclusive.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--delimiter, --delimiter-regex and --key-regex are mutually exclusive.')
     if args.timeout is not None:
         if args.timeout < 1:
-            print('ERROR: --timeout must be a positive number.', file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail('--timeout must be a positive number.')
         if not prompt_single_line or prompt_protected or prompt_select or prompt_complete:
-            print('ERROR: --timeout can only be used in single-line mode, not with --protected.', file=sys.stderr)
-            sys.exit(1)
+            cli_log.fail('--timeout can only be used in single-line mode, not with --protected.')
     if args.header_lines < 0:
-        print('ERROR: --header-lines must not be negative.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--header-lines must not be negative.')
     multiline_mode = not (prompt_single_line or prompt_select or prompt_complete or prompt_protected)
     if not prompt_complete and (args.ignore_case or args.substring or args.files or args.dirs):
-        print('ERROR: --ignore-case, --substring, --files and --dirs can only be used in completion mode.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--ignore-case, --substring, --files and --dirs can only be used in completion mode.')
     if args.prefill and prompt_protected:
-        print('ERROR: --prefill cannot be used with --protected.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--prefill cannot be used with --protected.')
     if args.prefill and prompt_select:
-        print('ERROR: --prefill cannot be used in select mode.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--prefill cannot be used in select mode.')
     if args.files and args.dirs:
-        print('ERROR: --files and --dirs are mutually exclusive.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--files and --dirs are mutually exclusive.')
     if (args.files or args.dirs) and not args.prefill:
         # a default path doubles as the starting point, so Enter accepts it and
         # editing it stays possible; without one, start in the current directory
         # so completion has somewhere to descend from
         args.prefill = args.default if args.default else os.getcwd().rstrip('/') + '/'
     if args.height is not None and args.height < 1:
-        print('ERROR: --height must be a positive number.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--height must be a positive number.')
     if prompt_default and prompt_protected:
-        print('ERROR: --default cannot be used with --protected.', file=sys.stderr)
-        sys.exit(1)
+        cli_log.fail('--default cannot be used with --protected.')
     if (multiline_mode or prompt_single_line) and prompt_default and not args.prefill and not prompt_protected:
         # the default text is edited in place, so Enter (or Ctrl-D) accepts it
         args.prefill = prompt_default

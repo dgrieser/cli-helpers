@@ -23,6 +23,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
+from cli_log import fail  # noqa: E402
 
 APP_NAME = os.path.basename(sys.argv[0])
 SCRIPT_PATH = os.path.realpath(__file__)
@@ -97,17 +103,8 @@ class OpsgenieError(Exception):
         self.status = status
 
 
-def log(message):
-    print(message, file=sys.stderr)
-
-
 def warning(message):
-    log(f"WARNING: {message}")
-
-
-def fail(message):
-    log(f"ERROR: {message}")
-    sys.exit(1)
+    cli_log.warn(message)
 
 
 def load_module(name):
@@ -557,7 +554,7 @@ def report_changes(results, as_json):
     for result in results:
         name = f"#{result['tinyId']} {one_line(result['message'])}" if "tinyId" in result else result["alert"]
         if not result["success"]:
-            log(f"ERROR: {name}: {result['error']}")
+            cli_log.error(f"{name}: {result['error']}")
         elif not as_json:
             print(f"{name}: {one_line(result['result'])}")
     if not all(result["success"] for result in results):
@@ -604,7 +601,7 @@ def command_list(args):
     elif alerts:
         print_table(alerts)
     else:
-        log("No alerts.")
+        cli_log.info("No alerts.")
     remark = limit_remark(client, query, alerts, args.limit)
     if remark:
         warning(remark)
@@ -617,7 +614,7 @@ def choose_alerts(client, args, status, multiple=False):
     query = " AND ".join([schedule_query(client.schedule(schedule_name(args))), STATUS_QUERIES[status]])
     alerts = client.alerts(query, DEFAULT_LIMIT)
     if not alerts:
-        log("No alerts.")
+        cli_log.info("No alerts.")
         sys.exit(0)
     prompt = load_module("prompt")
     header, *lines = table_lines(alerts, False)
@@ -804,7 +801,7 @@ def picker_key(payload):
     # fzf-with-header shows stderr above the list
     for result in results:
         if not result["success"]:
-            log(f"#{result.get('tinyId', result['alert'])}: {result['error']}")
+            cli_log.info(f"#{result.get('tinyId', result['alert'])}: {result['error']}")
 
 
 def picker_action(action, *arguments):
@@ -983,7 +980,7 @@ if __name__ == "__main__":
     except OpsgenieError as error:
         fail(str(error))
     except KeyboardInterrupt:
-        log("Abort.")
+        cli_log.info("Abort.")
         sys.exit(130)
     except BrokenPipeError:
         # the reader is gone, e.g. head; nothing is left to flush at exit

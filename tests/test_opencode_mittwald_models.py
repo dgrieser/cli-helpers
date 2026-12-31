@@ -12,7 +12,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "lib/cli-helpers/opencode-mittwal
 loader = importlib.machinery.SourceFileLoader("opencode_mittwald_models", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
+with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    loader.exec_module(mod)
 
 DEEPSEEK = """---
 title: DeepSeek-V4.1-Flash-1214

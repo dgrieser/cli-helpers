@@ -114,11 +114,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -127,7 +127,7 @@ fail() {
 }
 
 abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     exit 1
 }
 
@@ -626,7 +626,7 @@ clear_entries() {
     dir="$(history_dir)" || exit 1
     count="$(cli_helpers_clip_history_list | wc -l)"
     if [ "${count}" -eq 0 ]; then
-        echo "The clipboard history is empty" 1>&2
+        log_info "The clipboard history is empty"
         return 0
     fi
     if [ "${yes}" -eq 0 ]; then

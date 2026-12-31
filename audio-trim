@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage() {
     echo "usage: $(basename "${0}") <audio-file> <start-time> [<end-time>]"
     exit 1
@@ -20,10 +25,10 @@ fi
 
 # validate times
 if ! [[ "${start_time}" =~ ^[0-9]+:[0-9]+:[0-9]+(\.[0-9]+)?$ ]]; then
-    echo "Error: Invalid start time format: ${start_time}"
+    log_error "Invalid start time format: ${start_time}"
     exit 1
 elif ! [[ "${end_time}" =~ ^[0-9]+:[0-9]+:[0-9]+(\.[0-9]+)?$ ]]; then
-    echo "Error: Invalid end time format: ${end_time}"
+    log_error "Invalid end time format: ${end_time}"
     exit 1
 fi
 

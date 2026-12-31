@@ -55,6 +55,9 @@ import stat
 import sys
 import tempfile
 
+import cli_log
+from cli_log import fail
+
 # only needed to merge TOML, so a JSON-only config works without it
 try:
     import tomlkit
@@ -69,11 +72,6 @@ except ImportError as exc:
 # the keys that identify an entry of an array of tables, e.g. a keymap entry by
 # its key, a previewer by its url or mime, a fetcher by its group and url
 ENTRY_ID_KEYS = ("on", "for", "name", "group", "id", "url", "mime", "use")
-
-
-def fail(message):
-    print(f"ERROR: {message}", file=sys.stderr)
-    sys.exit(1)
 
 
 def plain(value):
@@ -446,7 +444,7 @@ def merge_yazi_theme(dst, src_text):
         with open(init, encoding="utf-8") as handle:
             _, styles = yazi_git_settings(handle.read())
         if styles is None:
-            print(f"Skipping theme.toml: custom Git code in {init}", file=sys.stderr)
+            cli_log.warn(f"Skipping theme.toml: custom Git code in {init}")
             return None, []
         for key, value in styles.items():
             if plain(theme["git"].get(key)) != plain(value):
@@ -949,13 +947,13 @@ def archive_legacy_codex_rules(target, dry_run):
 
     backup = legacy + ".before-default"
     if dry_run:
-        print(f"Would archive {legacy}", file=sys.stderr)
+        cli_log.info(f"Would archive {legacy}")
         return True
     if os.path.lexists(backup):
         fd, backup = tempfile.mkstemp(prefix=os.path.basename(backup) + "-", dir=os.path.dirname(legacy))
         os.close(fd)
     os.replace(legacy, backup)
-    print(f"Archived {legacy} to {backup}", file=sys.stderr)
+    cli_log.ok(f"Archived {legacy} to {backup}")
     return True
 
 
@@ -1033,9 +1031,9 @@ def main():
                 continue
             changed = True
             verb = "Would update" if args.dry_run else "Updating"
-            print(f"{verb} {dst}:", file=sys.stderr)
+            cli_log.info(f"{verb} {dst}:")
             for change in changes:
-                print(f"  {change}", file=sys.stderr)
+                cli_log.info(f"  {change}")
             if args.dry_run:
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1049,7 +1047,7 @@ def main():
         changed = True
 
     if not changed:
-        print(f"{args.target} is up to date", file=sys.stderr)
+        cli_log.ok(f"{args.target} is up to date")
 
 
 if __name__ == "__main__":

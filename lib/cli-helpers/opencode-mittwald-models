@@ -34,6 +34,8 @@ import tempfile
 import urllib.error
 import urllib.request
 
+import cli_log
+
 # mittwald AI Hosting, and the LiteLLM proxies mittwald runs in front of its models
 # for internal use (e.g. litellm-infra.llm-1.m3.services of the Infra department)
 API_HOSTS = r"llm\.aihosting\.mittwald\.de|litellm-[a-z0-9-]+\.llm-1\.m3\.services"
@@ -48,7 +50,7 @@ TIMEOUT = 30
 
 
 def warn(message):
-    print(f"opencode-mittwald-models: {message}", file=sys.stderr)
+    cli_log.warn(f"opencode-mittwald-models: {message}")
 
 
 def fetch(url, headers=None):
@@ -176,7 +178,7 @@ class Asker:
             return input().strip()
         except EOFError:
             print(file=sys.stderr)
-            raise SystemExit("opencode-mittwald-models: no answer, stopped")
+            cli_log.fail("opencode-mittwald-models: no answer, stopped")
 
     def yes_no(self, question):
         while True:
@@ -440,14 +442,14 @@ def main():
 
     if args.dry_run:
         for change in changes:
-            print(f"Would {change} in {args.config}", file=sys.stderr)
+            cli_log.info(f"Would {change} in {args.config}")
         return 0
     if changes:
         write_json(args.config, config)
         for change in changes:
-            print(f"opencode-mittwald-models: {change}", file=sys.stderr)
+            cli_log.info(f"opencode-mittwald-models: {change}")
     else:
-        print(f"opencode-mittwald-models: the mittwald models in {args.config} are up to date", file=sys.stderr)
+        cli_log.info(f"opencode-mittwald-models: the mittwald models in {args.config} are up to date")
     if answers != saved:
         write_json(args.answers, answers)
     return 0

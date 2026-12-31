@@ -26,6 +26,11 @@ Example:
 ```bash
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 ```
 
@@ -39,7 +44,10 @@ Define small helpers for consistent messaging:
 - `fail()`: print an error message and exit non-zero
 - `abort()`: print a user-facing abort message and exit non-zero
 
-Keep these helpers simple and reusable.
+Use the shared notice functions for diagnostics. Keep command results on stdout
+and write prompts and help separately. Use `log_info` for progress, `log_ok` for
+success and `log_trace` inside a verbose or dry-run check. Save `$!` before
+logging because the first message starts the renderer.
 
 Example:
 
@@ -65,11 +73,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "$1"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "$1"
 }
 
 fail() {
@@ -78,7 +86,7 @@ fail() {
 }
 
 abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     exit 1
 }
 ```

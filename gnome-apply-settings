@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage()
 {
     echo "Usage: gnome-apply-settings [-h|--help]"
@@ -24,7 +29,7 @@ done
 # gsettings writes the settings of the user running it, so under sudo it would
 # change root's settings instead of yours
 if [ "$(id -u)" -eq 0 ]; then
-    echo "ERROR: run gnome-apply-settings as your user, not as root" 1>&2
+    log_error "run gnome-apply-settings as your user, not as root"
     exit 1
 fi
 
@@ -108,7 +113,7 @@ pin_app_shortcut()
     if entry="$("${app_shortcut}" --entry "${1}")" && [ -n "${entry}" ]; then
         favorites+=("${entry}")
     else
-        echo "WARNING: no desktop entry found for ${1}, not pinning it" 1>&2
+        log_warn "no desktop entry found for ${1}, not pinning it"
     fi
 }
 pin_app_shortcut terminal
@@ -214,14 +219,14 @@ nautilus_extensions="${HOME}/.local/share/nautilus-python/extensions"
 if [ ! -L "${nautilus_extensions}/${nautilus_extension}" ]; then
     mkdir -p "${nautilus_extensions}"
     ln -sfn "/usr/local/lib/cli-helpers/nautilus-python/${nautilus_extension}" "${nautilus_extensions}/${nautilus_extension}"
-    echo "Files loads ${nautilus_extension} when it starts again (nautilus -q quits it)" 1>&2
+    log_info "Files loads ${nautilus_extension} when it starts again (nautilus -q quits it)"
 fi
 if ! dpkg -s python3-nautilus > /dev/null 2>&1; then
-    echo "WARNING: python3-nautilus is not installed, so Files does not load ${nautilus_extension}; run: updater base" 1>&2
+    log_warn "python3-nautilus is not installed, so Files does not load ${nautilus_extension}; run: updater base"
 fi
 
 # Eye of GNOME: Next and Previous follow the sort order saved by Files.
-/usr/bin/python3 /usr/local/lib/cli-helpers/eog/enable.py || echo "WARNING: Could not set up Eye of GNOME sorting" 1>&2
+/usr/bin/python3 /usr/local/lib/cli-helpers/eog/enable.py || log_warn "Could not set up Eye of GNOME sorting"
 
 # tiling assistant: no popup, no example layouts
 gsettings set org.gnome.shell.extensions.tiling-assistant enable-tiling-popup false

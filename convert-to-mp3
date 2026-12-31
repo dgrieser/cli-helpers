@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 usage()
 {
     echo "Usage: $(basename "${0}"): <video|audio> <target-mp3> [--bitrate <bitrate, default: 160>] [--sample-rate <sample-rate, default: 48000>] [--channels <channels, default: 2>] [--strip-metadata] [--title <title>] [--artist <artist>] [--album <album>]" 1>&2
@@ -69,7 +74,7 @@ if [ -z "${src}" ]; then
 fi
 
 if [ ! -r "${src}" ]; then
-    echo "ERROR: File not found or not readable ${src}" 1>&2
+    log_error "File not found or not readable ${src}"
     usage
 fi
 
@@ -84,7 +89,7 @@ if [ -z "${dst}" ]; then
 fi
 
 if ! touch "${dst}"; then
-    echo "ERROR: Can't write to ${dst}" 1>&2
+    log_error "Can't write to ${dst}"
     usage
 fi
 

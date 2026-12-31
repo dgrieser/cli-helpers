@@ -8,6 +8,11 @@ import uuid
 from tzlocal import get_localzone
 import sys
 from zoneinfo import ZoneInfo
+from pathlib import Path
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 def parse_duration(duration_str):
     total_seconds = 0
@@ -44,13 +49,13 @@ def main():
         start_date = datetime.strptime(args.start_date, '%Y-%m-%d').date()
         end_date = datetime.strptime(args.end_date, '%Y-%m-%d').date()
     except ValueError as e:
-        sys.stderr.write(f"Error parsing date: {e}\n")
+        cli_log.error(f"Error parsing date: {e}")
         return
 
     try:
         duration_seconds = parse_duration(args.duration)
     except ValueError as e:
-        sys.stderr.write(f"Error parsing duration: {e}\n")
+        cli_log.error(f"Error parsing duration: {e}")
         return
 
     start_datetime = datetime.combine(start_date, datetime_time.min)
@@ -60,7 +65,7 @@ def main():
     try:
         cron = croniter(args.cron, adjusted_start)
     except Exception as e:
-        sys.stderr.write(f"Invalid cron expression: {e}\n")
+        cli_log.error(f"Invalid cron expression: {e}")
         return
 
     local_tz = get_localzone()
@@ -73,7 +78,7 @@ def main():
         except StopIteration:
             break
         except Exception as e:
-            sys.stderr.write(f"Error generating cron occurrences: {e}\n")
+            cli_log.error(f"Error generating cron occurrences: {e}")
             break
 
         if next_dt > end_datetime:
@@ -95,10 +100,10 @@ def main():
                 # Handle ambiguous times by choosing the first occurrence (fold=0)
                 dt_local = dt_naive.replace(tzinfo=local_tz, fold=0)
             elif 'does not exist' in str(e):
-                sys.stderr.write(f"Skipping non-existent time: {dt_naive}\n")
+                cli_log.warn(f"Skipping non-existent time: {dt_naive}")
                 continue
             else:
-                sys.stderr.write(f"Unexpected error: {e}\n")
+                cli_log.error(f"Unexpected error: {e}")
                 continue
 
         dt_utc = dt_local.astimezone(utc_tz)

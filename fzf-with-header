@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 function usage() {
     echo "usage: $(basename "${0}") [--command <command>] [--key-command <command>] [--key-descriptions <key>:<description>,...] [--key-commands <key>:<name>,...] [--reload-keys <key>,...] [--exec-reload-keys <key>,...] [--silent-keys <key>,...] [--exec-keys <key>,...] [--ask <key>:<question>] [--confirm <key>:<question>] [--pick <key>:<question>] [--pick-command <key>:<command>] [--question-command <key>:<command>] [--ask-prefill <key>:<command>] [--ask-keep-keys <key>,...] [--prompt-command <command>] [--footer-prefix <command>] [--preview-toggle-key <key>] [--preview-action <action>] [--preview-key-command <command>] [--watch <seconds>] [--watch-delay <seconds>] [--watch-while <command>] [--watch-interval-command <command>] [--watch-command <command>] [--columns <comma separated columns>] [--filter-columns <comma separated columns>] [--delimiter <delimiter>] [--hscroll] [<query ...>] -- [fzf args]" 1>&2
     exit 1
@@ -719,41 +724,41 @@ if [ ${print_query} -eq 1 ]; then
     args="${args}--print-query"
 fi
 
-[ ${watch_seconds} -gt 0 ] && [ -z "${cmd}" ] && echo "ERROR: --watch requires --command" 1>&2 && usage
-[ -n "${watch_while_cmd}" ] && [ ${watch_seconds} -eq 0 ] && echo "ERROR: --watch-while requires --watch" 1>&2 && usage
-[ -n "${watch_interval_cmd}" ] && [ ${watch_seconds} -eq 0 ] && echo "ERROR: --watch-interval-command requires --watch" 1>&2 && usage
-[ -n "${watch_cmd}" ] && [ ${watch_seconds} -eq 0 ] && echo "ERROR: --watch-command requires --watch" 1>&2 && usage
+[ ${watch_seconds} -gt 0 ] && [ -z "${cmd}" ] && log_error "--watch requires --command" && usage
+[ -n "${watch_while_cmd}" ] && [ ${watch_seconds} -eq 0 ] && log_error "--watch-while requires --watch" && usage
+[ -n "${watch_interval_cmd}" ] && [ ${watch_seconds} -eq 0 ] && log_error "--watch-interval-command requires --watch" && usage
+[ -n "${watch_cmd}" ] && [ ${watch_seconds} -eq 0 ] && log_error "--watch-command requires --watch" && usage
 # no delay was named, so the first reload waits what every one after it waits
 [ -z "${watch_delay}" ] && watch_delay="${watch_seconds}"
 inline_keys="${reload_keys}${exec_reload_keys}${silent_keys}${exec_keys}"
-[ -n "${inline_keys}" ] && [ -z "${key_cmd}" ] && echo "ERROR: keys handled inside fzf require --key-command" 1>&2 && usage
-[ -n "${reload_keys}${exec_reload_keys}" ] && [ -z "${cmd}" ] && echo "ERROR: reloading keys require --command" 1>&2 && usage
+[ -n "${inline_keys}" ] && [ -z "${key_cmd}" ] && log_error "keys handled inside fzf require --key-command" && usage
+[ -n "${reload_keys}${exec_reload_keys}" ] && [ -z "${cmd}" ] && log_error "reloading keys require --command" && usage
 for ask_key in "${ask_keys[@]}"; do
     case "${ask_key}" in
         enter|return|esc|escape)
-            echo "ERROR: '${ask_key}' answers a question and cannot ask one itself" 1>&2
+            log_error "'${ask_key}' answers a question and cannot ask one itself"
             usage
             ;;
     esac
 done
 for ask_key in "${!ask_prefill[@]}"; do
     [ -z "${ask_question[${ask_key}]+x}" ] &&
-        echo "ERROR: --ask-prefill for key '${ask_key}' requires a question for it" 1>&2 && usage
+        log_error "--ask-prefill for key '${ask_key}' requires a question for it" && usage
 done
 for ask_key in "${!ask_question_cmd[@]}"; do
     [ -z "${ask_question[${ask_key}]+x}" ] &&
-        echo "ERROR: --question-command for key '${ask_key}' requires a question for it" 1>&2 && usage
+        log_error "--question-command for key '${ask_key}' requires a question for it" && usage
 done
 for ask_key in "${!ask_pick_cmd[@]}"; do
     [ "${ask_kind[${ask_key}]}" == "pick" ] ||
-        { echo "ERROR: --pick-command for key '${ask_key}' requires --pick for it" 1>&2; usage; }
+        { log_error "--pick-command for key '${ask_key}' requires --pick for it"; usage; }
 done
 for ask_key in "${ask_keys[@]}"; do
     [ "${ask_kind[${ask_key}]}" == "pick" ] || continue
     [ -z "${ask_pick_cmd[${ask_key}]+x}" ] &&
-        echo "ERROR: --pick for key '${ask_key}' requires --pick-command for it" 1>&2 && usage
+        log_error "--pick for key '${ask_key}' requires --pick-command for it" && usage
     # the candidates take the place of the list, so it has to be listable again
-    [ -z "${cmd}" ] && echo "ERROR: --pick requires --command" 1>&2 && usage
+    [ -z "${cmd}" ] && log_error "--pick requires --command" && usage
 done
 
 # A picker started from within another one, e.g. in a session that was opened with
@@ -1173,7 +1178,7 @@ for arg in "$@"; do
 done
 
 if [ -n "$preview_key_cmd" ]; then
-    [ -n "$caller_preview_cmd" ] || { echo "ERROR: --preview-key-command requires --preview" >&2; exit 1; }
+    [ -n "$caller_preview_cmd" ] || { log_error "--preview-key-command requires --preview"; exit 1; }
     export FZF_WITH_HEADER_PREVIEW_QUESTION="$ask_state_file"
     # Between submitting a pick and loading the original list, focus may
     # still name a candidate. It must never reach the caller's preview.
@@ -1223,7 +1228,7 @@ collect_inline_keys() {
             continue
         fi
         if printf '%s\n' "${used_keys}" | grep -qxF -- "${key}"; then
-            echo "ERROR: key '${key}' is handled inside fzf and bound as well (--bind/--expect)" 1>&2
+            log_error "key '${key}' is handled inside fzf and bound as well (--bind/--expect)"
             exit 1
         fi
         used_keys="${used_keys}"$'\n'"${key}"
@@ -1245,7 +1250,7 @@ for ask_key in "${ask_keys[@]}"; do
         if [ "${legacy_fzf}" -eq 1 ] && ! fzf_supports --bind "${ask_key}:ignore"; then
             continue
         fi
-        echo "ERROR: key '${ask_key}' asks for input and must be handled inside fzf (--reload-keys, --exec-reload-keys, --silent-keys or --exec-keys)" 1>&2
+        log_error "key '${ask_key}' asks for input and must be handled inside fzf (--reload-keys, --exec-reload-keys, --silent-keys or --exec-keys)"
         exit 1
     fi
 done

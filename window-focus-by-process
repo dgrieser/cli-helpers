@@ -51,7 +51,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 [ -n "${pid}" ] || usage
-[ -d "/proc/${pid}" ] || { echo "ERROR: No such process: ${pid}" 1>&2; exit 1; }
+[ -d "/proc/${pid}" ] || { log_error "No such process: ${pid}"; exit 1; }
 
 parent_of() {
     local stat_line
@@ -152,7 +152,7 @@ for position in "${!chain[@]}"; do
         for index in "${!window_ids[@]}"; do
             [ "${window_ids[index]}" = "${id}" ] && chosen="${index}"
         done
-        [ -n "${chosen}" ] || { echo "ERROR: Ptyxis window disappeared" >&2; exit 1; }
+        [ -n "${chosen}" ] || { log_error "Ptyxis window disappeared"; exit 1; }
         break
     fi
     owned=()
@@ -167,7 +167,7 @@ if [ -z "${chosen}" ] && [ "${#titles[@]}" -gt 0 ]; then
     pick_first=0
     chosen="$(pick "${!window_ids[@]}")"
 fi
-[ -n "${chosen}" ] || { echo "ERROR: No window found for process ${pid}" 1>&2; exit 1; }
+[ -n "${chosen}" ] || { log_error "No window found for process ${pid}"; exit 1; }
 
 if [ "${print_only}" -eq 1 ]; then
     printf '%s\t%s\n' "${window_ids[chosen]}" "${window_titles[chosen]}"

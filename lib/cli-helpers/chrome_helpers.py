@@ -23,6 +23,8 @@ import time
 from collections import deque
 import socket
 
+import cli_log
+
 # Caches and open tabs are left out of the profile copy.
 SKIPPED = {
     "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
@@ -114,7 +116,7 @@ def copy_profile(root, name, destination, app_name="chrome"):
                         ignore=lambda _directory, names: SKIPPED.intersection(names),
                         copy_function=copy)
     except shutil.Error as error:
-        print(f"{app_name}: some profile files were not copied: {error}", file=sys.stderr)
+        cli_log.warn(f"{app_name}: some profile files were not copied: {error}")
     # A copied journal would roll back or replay changes the snapshot already holds.
     for database in snapshots:
         for suffix in ("-journal", "-wal", "-shm"):

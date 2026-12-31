@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 case "${1}" in
     --bash-completion)
         # The <file|command> positional is any command in PATH.
@@ -38,28 +43,28 @@ if [ -f "${new_file}" ]; then
     # prompt whether to overwrite the new file with y/N
     echo
     if ! prompt-no-yes "Overwrite existing executable ${new_file}?"; then
-        echo "Aborting"
+        log_warn "Aborting"
         exit 0
     fi
 fi
 
 if [ "${file}" != "${new_file}" ]; then
     ${sudo}cp "${file}" "${new_file}"
-    echo "Copied ${file} to ${new_file}"
+    log_ok "Copied ${file} to ${new_file}"
 fi
 if [ ! -x "${new_file}" ]; then
     ${sudo}chmod +x "${new_file}"
-    echo "Made ${new_file} executable"
+    log_info "Made ${new_file} executable"
 fi
 if [ "$(stat -c %U "${new_file}")" != "root" ]; then
     ${sudo}chown root:root "${new_file}"
-    echo "Changed owner of ${new_file} to root"
+    log_info "Changed owner of ${new_file} to root"
 fi
 
 if [ "${file}" != "${new_file}" ]; then
     # prompt whether to delete the old file with y/N
     if prompt-no-yes "Delete old file ${file}?"; then
         ${sudo}rm "${file}"
-        echo "Deleted ${file}"
+        log_info "Deleted ${file}"
     fi 
 fi 

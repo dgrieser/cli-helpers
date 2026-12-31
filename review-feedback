@@ -21,6 +21,7 @@ LIB = ROOT / "lib" / "cli-helpers"
 if not LIB.is_dir():
     LIB = Path("/usr/local/lib/cli-helpers")
 sys.path.insert(0, str(LIB))
+import cli_log  # noqa: E402
 from review_comments import PullRequest, RequestClosed, read_output, retry_read, validate_prose  # noqa: E402
 from review_watch import POLL_SECONDS, save  # noqa: E402
 
@@ -34,7 +35,7 @@ REQUEST_URL = re.compile(r"/(?P<path>.+?)(?:/pull|/-/merge_requests)/(?P<number>
 
 
 def log(message):
-    print(f"{APP_NAME}: {message}", file=sys.stderr, flush=True)
+    cli_log.info(f"{APP_NAME}: {message}")
 
 
 # --------------------------------------------------------------------- request
@@ -205,7 +206,7 @@ def read(function, clock=time):
         except (subprocess.CalledProcessError, ValueError, KeyError) as exc:
             if failures == MAX_FAILURES:
                 raise
-            log(f"Read failed ({failures + 1}/{MAX_FAILURES}), retrying: {exc!r}")
+            cli_log.warn(f"{APP_NAME}: Read failed ({failures + 1}/{MAX_FAILURES}), retrying: {exc!r}")
             clock.sleep(IDLE_POLL_SECONDS)
 
 
@@ -339,5 +340,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
-        log(f"ERROR: {exc}")
-        sys.exit(1)
+        cli_log.fail(f"{APP_NAME}: {exc}")

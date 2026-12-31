@@ -1,8 +1,13 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 function cleanup() {
     [ -n "${pid}" ] && kill "${pid}"
-    [ -n "${1}" ] && rm -f "${tmpfile}" && echo 1>&2 && echo "Aborted recording" 1>&2 && exit 1
+    [ -n "${1}" ] && rm -f "${tmpfile}" && echo 1>&2 && log_warn "Aborted recording" && exit 1
 }
 
 function setup_traps() {
@@ -20,5 +25,5 @@ echo -n "Press enter to stop recording..." 1>&2
 read -p "" key
 echo "${tmpfile}"
 cleanup
-echo "Stopped recording" 1>&2
+log_ok "Stopped recording"
 exit 0

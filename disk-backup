@@ -1,4 +1,10 @@
 #!/bin/bash
+
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 # Backs up a mounted filesystem (an old system disk, a home partition, ...) into a
 # read-only, mountable squashfs image, skipping caches, trash and other data that
 # can be regenerated. Asks for what is not given when run without SOURCE. Runs
@@ -52,11 +58,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -65,7 +71,7 @@ fail() {
 }
 
 abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     exit 1
 }
 
@@ -136,7 +142,7 @@ ask_excludes() {
 }
 
 step() {
-    printf '\n\033[1m[%s] [%d/%d] %s\033[0m\n' "$(date +%T)" "${1}" "${steps}" "${2}"
+    log_info "[" time "$(date +%T)" text "] [$1/$steps] $2"
 }
 
 # add_existing PATH...: append the paths (globs already expanded) that exist to the
@@ -236,7 +242,7 @@ if [ -z "${src}" ]; then
 fi
 command -v mksquashfs >/dev/null || fail "mksquashfs not found (apt install squashfs-tools)"
 if [ "${dry_run}" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
-    echo "+ sudo ${APP_NAME} ${args[*]}" 1>&2
+    log_trace "sudo ${APP_NAME} ${args[*]}"
     exec sudo -- "${BIN_DIR}/${APP_NAME}" "${args[@]}"
 fi
 if [ "${interactive}" -eq 1 ]; then
@@ -342,8 +348,8 @@ if [ "${default_excludes}" -eq 1 ]; then
             "${h}".local/share/JetBrains/*/caches
     done
 fi
-echo "  homes: ${homes[*]:-none}"
-echo "  $(wc -l < "${excl_tmp}") fixed paths"
+log_info "  homes: ${homes[*]:-none}"
+log_info "  $(wc -l < "${excl_tmp}") fixed paths"
 
 if [ "${default_excludes}" -eq 1 ] && [ "${#homes[@]}" -gt 0 ]; then
     step 2 "Finding browser/electron app caches in ~/.config, ~/.var, ~/snap"
@@ -373,13 +379,13 @@ fi
 if [ "${dry_run}" -eq 1 ]; then
     echo
     sort -u "${excl_tmp}"
-    echo "  total: $(sort -u "${excl_tmp}" | wc -l) excluded paths" 1>&2
+    log_info "  total: $(sort -u "${excl_tmp}" | wc -l) excluded paths"
     exit 0
 fi
 
 mkdir -p "$(dirname "${out}")" || fail "cannot create $(dirname "${out}")"
 sort -u "${excl_tmp}" > "${excl}"
-echo "  total: $(wc -l < "${excl}") excluded paths (list: ${excl})"
+log_info "  total: $(wc -l < "${excl}") excluded paths (list: ${excl})"
 
 if [ "${interactive}" -eq 1 ]; then
     echo
@@ -395,9 +401,8 @@ if [ "${interactive}" -eq 1 ]; then
 fi
 
 step 4 "Building squashfs image ${out}"
-echo "  free space: $(df -h --output=avail "$(dirname "${out}")" | tail -1 | tr -d ' ')"
-echo "  mksquashfs first scans the whole source tree (may take minutes without output),"
-echo "  then shows a progress bar. Log: ${log}"
+log_info "  free space: $(df -h --output=avail "$(dirname "${out}")" | tail -1 | tr -d ' ')"
+log_info "  mksquashfs first scans the whole source tree (may take minutes without output), then shows a progress bar. Log: ${log}"
 if [ -n "${compress}" ] && [ "${compress}" != "none" ]; then
     comp_args=(-comp "${compress}")
 else
@@ -413,4 +418,4 @@ mksquashfs "${src}" "${out}" "${comp_args[@]}" -b 1M \
 step 5 "Done"
 ls -lh "${out}"
 el=$((SECONDS - start))
-printf '  elapsed: %dh %02dm %02ds\n' $((el / 3600)) $((el % 3600 / 60)) $((el % 60))
+log_ok "$(printf 'Elapsed: %dh %02dm %02ds' $((el / 3600)) $((el % 3600 / 60)) $((el % 60)))"

@@ -3,7 +3,7 @@
 
 import argparse
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import dataclass, field
 import fcntl
 from getpass import getpass
@@ -28,6 +28,10 @@ import gi
 
 gi.require_version("NM", "1.0")
 from gi.repository import Gio, GLib, NM
+
+_helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
+sys.path.insert(0, str(_helpers if _helpers.is_dir() else "/usr/local/lib/cli-helpers"))
+import cli_log  # noqa: E402
 
 NAME = "work-link"
 VPN_LIMIT = 5
@@ -192,16 +196,15 @@ class Reporter:
     def __init__(self, quiet=False):
         self.quiet = quiet
         self.last = None
-        self.color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
     def __call__(self, label, message):
         if not self.quiet and (label, message) != self.last:
-            colors = {"Wi-Fi": "36", "VPN": "35", "Ready": "32", "Waiting": "33", "Blocked": "31",
-                      "Queued": "33", "Running": "36"}
-            field = f"{label:>7}"
-            if self.color:
-                field = f"\033[1;{colors.get(label, '37')}m{field}\033[0m"
-            print(f"{field}  {message}", flush=True)
+            emit = {"Ready": cli_log.ok, "Blocked": cli_log.error, "Waiting": cli_log.warn,
+                    "Queued": cli_log.warn}.get(label, cli_log.info)
+            # These lines are also the result of "status". Preserve stdout for
+            # callers following the connection and the menu's terminal checks.
+            with redirect_stderr(sys.stdout):
+                emit(f"{label:>7}  {message}")
             self.last = label, message
 
 

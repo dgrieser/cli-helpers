@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 SECRETS_SERVICE="org.freedesktop.secrets"
@@ -96,11 +101,11 @@ EOF
 }
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -175,7 +180,7 @@ unlock_collection() {
         [ -n "${schema}" ] && break
     done < <(get_property "${1}" Collection Items | jq -r '.[]')
     [ -z "${schema}" ] && return 1
-    echo "Unlocking keyring $(collection_name "${1}") ..." 1>&2
+    log_info "Unlocking keyring $(collection_name "${1}") ..."
     secret-tool search --unlock xdg:schema "${schema}" > /dev/null 2>&1
     [ "$(get_property "${1}" Collection Locked)" = "false" ]
 }
@@ -247,8 +252,10 @@ find_target_item() {
 #   copy ITEM COLLECTION copy ITEM with its label and attributes, replacing an
 #                        item with the same attributes
 binary_secret() {
-    python3 -I -c '
-import sys
+    CLI_LOG_DIR="$_cli_log_dir" python3 -I -c '
+import os, sys
+sys.path.insert(0, os.environ["CLI_LOG_DIR"])
+import cli_log
 import gi
 gi.require_version("Secret", "1")
 from gi.repository import Secret
@@ -292,7 +299,7 @@ try:
 except SystemExit:
     raise
 except Exception as e:
-    print(f"ERROR: {e}", file=sys.stderr)
+    cli_log.error(f"{e}")
     sys.exit(2)
 sys.exit(2)
 ' "${@}"
@@ -399,15 +406,18 @@ merge_item() {
 # are stored with CreateItem over a plain session, since libsecret (PyGObject)
 # cannot store binary secrets; same-user processes can read the keyring anyway.
 import_keyring() {
-    python3 -I -c '
-import getpass, hashlib, json, struct, sys
+    CLI_LOG_DIR="$_cli_log_dir" python3 -I -c '
+import os, sys
+sys.path.insert(0, os.environ["CLI_LOG_DIR"])
+import cli_log
+import getpass, hashlib, json, struct
 import gi
 gi.require_version("Secret", "1")
 from gi.repository import Gio, GLib, Secret
 try:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 except ImportError:
-    print("ERROR: python3-cryptography is not installed", file=sys.stderr)
+    cli_log.error("python3-cryptography is not installed")
     sys.exit(1)
 
 MAGIC = b"GnomeKeyring\n\r\0\n"
@@ -426,7 +436,7 @@ path, target, dry_run, overwrite = sys.argv[1], sys.argv[2], sys.argv[3] == "1",
 match = json.loads(sys.argv[5])
 
 def fail(message):
-    print(f"ERROR: {message}", file=sys.stderr)
+    cli_log.error(f"{message}")
     sys.exit(1)
 
 class Reader:
@@ -500,7 +510,7 @@ def read_keyring():
         password = getpass.getpass(f"Password of keyring {name} ({path}): ").encode()
         data = decrypt(salt, iterations, encrypted, password)
         if data is None:
-            print("Wrong password", file=sys.stderr)
+            cli_log.warn("Wrong password")
     if data is None:
         fail(f"cannot decrypt {path}")
 
@@ -533,7 +543,7 @@ def key(attributes):
 
 name, items = read_keyring()
 items = [item for item in items if all(item[1].get(k) == v for k, v in match.items())]
-print(f"Importing {len(items)} items of keyring {name} ({path})", file=sys.stderr)
+cli_log.info(f"Importing {len(items)} items of keyring {name} ({path})")
 
 service = Secret.Service.get_sync(Secret.ServiceFlags.OPEN_SESSION | Secret.ServiceFlags.LOAD_COLLECTIONS, None)
 collection = next((c for c in service.get_collections() if c.get_object_path() == target), None)
@@ -592,13 +602,13 @@ for label, attributes, secret in items:
             if prompt != "/":
                 raise RuntimeError("keyring is locked")
         except Exception as e:
-            print(f"ERROR: cannot store {shown}: {e}", file=sys.stderr)
+            cli_log.error(f"cannot store {shown}: {e}")
             failed += 1
             continue
     copied += 1
 
 copied_text = "to copy" if dry_run else "copied"
-print(f"{copied} {copied_text}, {exists} already present, {differs} differing, {failed} failed", file=sys.stderr)
+cli_log.info(f"{copied} {copied_text}, {exists} already present, {differs} differing, {failed} failed")
 sys.exit(1 if failed else 0)
 ' "${@}"
 }
@@ -642,7 +652,7 @@ nm_store_connection() {
     secret-tool clear type nm-connection name "${name}" part file 2>/dev/null
     nm_store "${name}" keyfile "NetworkManager connection ${name}" <(printf '%s\n' "${keyfile}") home "${HOME}" \
         || fail "cannot store network connection: ${name}"
-    echo "Stored network connection ${name} (${keyfile_path})"
+    log_ok "Stored network connection ${name} (${keyfile_path})"
     while read -r file; do
         [ -n "${file}" ] || continue
         if [ ! -f "${file}" ]; then
@@ -651,7 +661,7 @@ nm_store_connection() {
         fi
         nm_store "${name}" file "NetworkManager connection ${name}: ${file}" "${file}" path "${file}" \
             || fail "cannot store ${file}"
-        echo "Stored ${file}"
+        log_ok "Stored ${file}"
     done < <(nm_files <<< "${keyfile}")
 }
 
@@ -689,7 +699,7 @@ nm_restore_connection() {
         fi
         (umask 077 && mkdir -p "$(dirname "${file}")") || fail "cannot create directory for ${file}"
         (umask 077 && nm_lookup "${name}" file path "${path}" > "${file}") || fail "cannot restore ${file}"
-        echo "Restored ${file}"
+        log_ok "Restored ${file}"
     done < <(secret-tool search --all type nm-connection name "${name}" part file 2>&1 > /dev/null \
         | sed -n 's/^attribute\.path = //p' | sort -u)
 
@@ -701,22 +711,24 @@ nm_restore_connection() {
     printf '%s\n' "${keyfile}" | sudo install -m 600 -o root -g root /dev/stdin "${target}" \
         || fail "cannot write ${target}"
     sudo nmcli connection load "${target}" || fail "cannot load ${target}"
-    echo "Restored network connection ${id:-${name}} (${target})"
+    log_ok "Restored network connection ${id:-${name}} (${target})"
 }
 
 # create_collection NAME: secret-tool cannot create a keyring, and the password
 # prompt of CreateCollection only answers the D-Bus connection that asked for
 # it, so libsecret (PyGObject) creates it in one process
 create_collection() {
-    python3 -I -c '
-import sys
+    CLI_LOG_DIR="$_cli_log_dir" python3 -I -c '
+import os, sys
+sys.path.insert(0, os.environ["CLI_LOG_DIR"])
+import cli_log
 import gi
 gi.require_version("Secret", "1")
 from gi.repository import Secret
 try:
     collection = Secret.Collection.create_sync(None, sys.argv[1], None, Secret.CollectionCreateFlags.NONE, None)
 except Exception as e:
-    print(f"ERROR: {e}", file=sys.stderr)
+    cli_log.error(f"{e}")
     sys.exit(1)
 if collection is None:
     sys.exit(1)
@@ -749,10 +761,10 @@ ssh_store_key() {
         fail "SSH key exists: ${name} (use --overwrite to replace)"
     fi
     ssh_store private "${file}" || fail "cannot store private key: ${file}"
-    echo "Stored private key ${name}"
+    log_ok "Stored private key ${name}"
     if [ -f "${file}.pub" ]; then
         ssh_store public "${file}.pub" || fail "cannot store public key: ${file}.pub"
-        echo "Stored public key ${name}"
+        log_ok "Stored public key ${name}"
     else
         # do not keep the public key of a replaced private key
         secret-tool clear type ssh-key name "${name}" part public 2>/dev/null
@@ -779,7 +791,7 @@ ssh_config_store() {
     # readlink: a symlinked config is stored with what it points to
     secret-tool store "${keyring_option[@]}" --label="SSH config" type ssh-config name config \
         < "$(readlink -f "${file}")" || fail "cannot store SSH config: ${file}"
-    echo "Stored SSH config ${file}"
+    log_ok "Stored SSH config ${file}"
 }
 
 ssh_config_restore() {
@@ -794,7 +806,7 @@ ssh_config_restore() {
     rm -f "${file}" || fail "cannot replace ${file}"
     # ssh refuses a config that others can write
     (umask 077 && printf '%s' "${config}" > "${file}") || fail "cannot write ${file}"
-    echo "Restored ${file}"
+    log_ok "Restored ${file}"
 }
 
 # codeium_lookup: print the stored API key of Codeium
@@ -828,7 +840,7 @@ codeium_store() {
         keyring_option=( --collection="${keyring_path}" )
     fi
     if [ "$(codeium_lookup)" = "${key}" ]; then
-        echo "The API key of Codeium of ${file} is stored already"
+        log_info "The API key of Codeium of ${file} is stored already"
         return 0
     fi
     if codeium_lookup > /dev/null && [ "${overwrite}" -eq 0 ]; then
@@ -836,7 +848,7 @@ codeium_store() {
     fi
     printf '%s' "${key}" | secret-tool store "${keyring_option[@]}" --label="Codeium API key" \
         type codeium name api-key || fail "cannot store the API key of Codeium of ${file}"
-    echo "Stored the API key of Codeium of ${file}"
+    log_ok "Stored the API key of Codeium of ${file}"
 }
 
 # codeium_restore_config FILE: the API key of codeium_restore into the config
@@ -848,7 +860,7 @@ codeium_restore_config() {
         config="$(jq -ce 'objects' "${file}" 2>/dev/null)" || { error "no JSON object: ${file}"; return 1; }
         current="$(jq -r '.apiKey // empty' <<< "${config}")"
         if [ "${current}" = "${key}" ]; then
-            echo "${file} has the stored API key of Codeium already"
+            log_info "${file} has the stored API key of Codeium already"
             return 0
         fi
         if [ -n "${current}" ] && [ "${overwrite}" -eq 0 ]; then
@@ -859,7 +871,7 @@ codeium_restore_config() {
     config="$(jq -c --arg key "${key}" '.apiKey = $key' <<< "${config}")" || { error "cannot write ${file}"; return 1; }
     mkdir -p "$(dirname "${file}")" || { error "cannot create directory: $(dirname "${file}")"; return 1; }
     (umask 077 && printf '%s\n' "${config}" > "${file}") || { error "cannot write ${file}"; return 1; }
-    echo "Restored the API key of Codeium to ${file}"
+    log_ok "Restored the API key of Codeium to ${file}"
 }
 
 # codeium_restore_key_file FILE: the API key of codeium_restore as the key file
@@ -870,7 +882,7 @@ codeium_restore_key_file() {
     if [ -s "${file}" ]; then
         current="$(cat "${file}")"
         if [ "${current}" = "${key}" ]; then
-            echo "${file} has the stored API key of Codeium already"
+            log_info "${file} has the stored API key of Codeium already"
             return 0
         fi
         if [ "${overwrite}" -eq 0 ]; then
@@ -880,7 +892,7 @@ codeium_restore_key_file() {
     fi
     mkdir -p "$(dirname "${file}")" || { error "cannot create directory: $(dirname "${file}")"; return 1; }
     (umask 077 && printf '%s' "${key}" > "${file}") || { error "cannot write ${file}"; return 1; }
-    echo "Restored the API key of Codeium to ${file}"
+    log_ok "Restored the API key of Codeium to ${file}"
 }
 
 # codeium_restore [FILE]: the stored API key into FILE, the config of the Vim
@@ -930,11 +942,11 @@ ssh_restore_key() {
     [ -d "${dir}" ] || mkdir -m 700 "${dir}" || fail "cannot create directory: ${dir}"
     (umask 077 && printf '%s' "${private}" > "${dir}/${name}") || fail "cannot write ${dir}/${name}"
     chmod 600 "${dir}/${name}"
-    echo "Restored ${dir}/${name}"
+    log_ok "Restored ${dir}/${name}"
     if [ -n "${public}" ]; then
         printf '%s' "${public}" > "${dir}/${name}.pub" || fail "cannot write ${dir}/${name}.pub"
         chmod 644 "${dir}/${name}.pub"
-        echo "Restored ${dir}/${name}.pub"
+        log_ok "Restored ${dir}/${name}.pub"
     fi
 }
 
@@ -1082,7 +1094,7 @@ if [ "${command}" = "create" ]; then
     [ -z "${arguments[0]}" ] && fail "keyring name is empty"
     resolve_collection "${arguments[0]}" > /dev/null && fail "keyring exists: ${arguments[0]}"
     path="$(create_collection "${arguments[0]}")" || fail "cannot create keyring: ${arguments[0]}"
-    echo "Created keyring $(collection_name "${path}") (${path})"
+    log_ok "Created keyring $(collection_name "${path}") (${path})"
     exit 0
 fi
 
@@ -1106,6 +1118,6 @@ while read -r item; do
 done < <(get_property "${source}" Collection Items | jq -r '.[]')
 
 [ "${dry_run}" -eq 1 ] && copied_text="to copy" || copied_text="copied"
-echo "${copied} ${copied_text}, ${exists} already present, ${differs} differing, ${failed} failed" 1>&2
+log_info "${copied} ${copied_text}, ${exists} already present, ${differs} differing, ${failed} failed"
 
 [ "${failed}" -eq 0 ]

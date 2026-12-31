@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 
 usage()
@@ -47,7 +52,7 @@ EOF
 
 error()
 {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail()
@@ -258,7 +263,7 @@ first=1
     codex_args=()
     #codex_args+=("--profile" "mini")
     codex_args+=("--full-auto" "exec")
-    [ -n "${CLI_TOOL_SESSION}" ] && first=0 && codex_args+=("resume" "${CLI_TOOL_SESSION}") && print-text-muted "Resuming session ${CLI_TOOL_SESSION}" 1>&2
+    [ -n "${CLI_TOOL_SESSION}" ] && first=0 && codex_args+=("resume" "${CLI_TOOL_SESSION}") && log_info "Resuming session ${CLI_TOOL_SESSION}"
     [ ${first} -eq 1 ] && prompt="${prompt}${GENERAL_INSTRUCTION_PROMPT}${SEARCH_INSTRUCTION_PROMPT}" || prompt="${prompt}${SEARCH_INSTRUCTION_REMINDER_PROMPT}"
     echo "${prompt}" | codex "${codex_args[@]}" 1>"${stdout_file}" 2>"${stderr_file}" &
     codex_pid=$!

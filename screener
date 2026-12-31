@@ -1,7 +1,12 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 fail() {
@@ -37,7 +42,7 @@ while true; do
                            "${MENU_OPTIONS[@]}")
 
     if [ $? -ne 0 ]; then
-        echo "Cancelled."
+        log_warn "Cancelled."
         exit 0
     fi
 
@@ -45,7 +50,7 @@ while true; do
         NEW_NAME=$(prompt-input "Enter name for the new session:")
         if [ $? -eq 0 ] && [ -n "$NEW_NAME" ]; then
             clear
-            echo "Starting new session: $NEW_NAME"
+            log_info "Starting new session: $NEW_NAME"
             screen -S "$NEW_NAME"
             exit 0
         else
@@ -55,10 +60,10 @@ while true; do
         SESSION_ID="$CHOICE"
         IS_ATTACHED=$(screen -ls | grep "$SESSION_ID" | grep -i "(Attached)")
         if [ -n "$IS_ATTACHED" ]; then
-            echo "Session '$SESSION_ID' is currently attached elsewhere."
+            log_info "Session '$SESSION_ID' is currently attached elsewhere."
             if prompt-no-yes "Force detach it and resume here?"; then
                 clear
-                echo "Force resuming session: $SESSION_ID"
+                log_info "Force resuming session: $SESSION_ID"
                 screen -rd "$SESSION_ID"
                 exit 0
             else
@@ -66,7 +71,7 @@ while true; do
             fi
         else
             clear
-            echo "Resuming session: $SESSION_ID"
+            log_info "Resuming session: $SESSION_ID"
             screen -r "$SESSION_ID"
             exit 0
         fi

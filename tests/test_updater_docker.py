@@ -10,6 +10,7 @@ UPDATER = Path(__file__).resolve().parents[1] / "updater"
 # the functions under test on top of stand-ins for both daemons and systemctl,
 # which log every call that changes something
 SCRIPT = r"""
+. "${UPDATER%/*}/lib/cli-helpers/lib-log"
 APP_NAME=updater SUDO="" SUDO_USER="" dry_run="${DRY_RUN:-0}" CURRENT_USER_HOME="${HOME}"
 CURRENT_USER_NAME=desktop CURRENT_USER_ID="$(id -u)"
 DOCKER_MIGRATION_IMAGE=image updater_config_home=""

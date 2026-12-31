@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 function usage() {
     echo "usage: $(basename "${0}") <file>"
     exit 1
@@ -12,7 +17,7 @@ fi
 file="${1}"
 
 if [ ! -f "${file}" ]; then
-    echo "ERROR: ${file} not found"
+    log_error "${file} not found"
     usage
 fi
 

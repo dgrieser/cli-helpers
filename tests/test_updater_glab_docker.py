@@ -8,6 +8,7 @@ import unittest
 UPDATER = Path(__file__).resolve().parents[1] / "updater"
 
 GLAB_SCRIPT = r"""
+. "${UPDATER%/*}/lib/cli-helpers/lib-log"
 APP_NAME=updater dry_run=0 no_config=0 CURRENT_USER_HOME="${HOME}" CURRENT_USER_ID=1000 CURRENT_USER_NAME=user
 SUDO_USER="${AS_USER:-}"
 # sudo -i: escapes all but letters, digits, _, - and $ for the login shell

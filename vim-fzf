@@ -3,10 +3,7 @@
 APP_NAME="$(basename "${0}")"
 helpers="$(dirname "$(readlink -f "$0")")/lib/cli-helpers"
 [[ -d $helpers ]] || helpers=/usr/local/lib/cli-helpers
-notice_available() { return 1; }
-if [[ -r $helpers/lib-notice ]]; then
-    . "$helpers/lib-notice"
-fi
+. "$helpers/lib-log"
 
 usage() {
     cat <<EOF 1>&2
@@ -24,9 +21,7 @@ EOF
 }
 
 error() {
-    if ! notice_available || ! notice_error "$1"; then
-        print-text-error "ERROR: $1" >&2
-    fi
+    log_error "$1"
 }
 
 fail() {
@@ -59,16 +54,11 @@ if [ -n "${query}" ]; then
     fzf_args+=("--query=${query}")
 fi
 
-#echo "+ fzf ${fzf_args[*]}"
 file_path=$(fzf "${fzf_args[@]}")
 exit_code=$?
 
 if [ -n "${file_path}" ] && [ -f "${file_path}" ]; then
-    if notice_available && notice_info "Editing " path "$file_path" text "..."; then
-        notice_close
-    else
-        print-text-info "Editing ${file_path}..." >&2
-    fi
+    log_info "Editing " path "$file_path" text "..."
     vi "${file_path}"
     echo "vi \"${file_path}\"" | history_append
 fi

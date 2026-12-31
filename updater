@@ -1,5 +1,10 @@
 #!/bin/bash
 
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
 APP_NAME="$(basename "${0}")"
 # set by is_interactive on its first call
 INTERACTIVE=""
@@ -58,11 +63,11 @@ user_units_stopped=()
 selected=""
 
 error() {
-    echo "ERROR: ${1}" 1>&2
+    log_error "${1}"
 }
 
 warning() {
-    echo "WARNING: ${1}" 1>&2
+    log_warn "${1}"
 }
 
 fail() {
@@ -71,12 +76,12 @@ fail() {
 }
 
 abort() {
-    echo "Abort." 1>&2
+    log_warn "Abort."
     exit 1
 }
 
 verbose() {
-    [ "${verbose}" -eq 1 ] && echo "+ ${1}" 1>&2
+    [ "${verbose}" -eq 1 ] && log_trace "${1}"
 }
 
 require_cmd() {
@@ -298,7 +303,7 @@ needs() {
     software_needed["${software}"]=1
 
     local message="${UPDATE_MESSAGE//%PKGNAME%/${software}}"
-    echo "${APP_NAME}: ${outer} needs ${check}, ${message,} first" 1>&2
+    log_info "${APP_NAME}: ${outer} needs ${check}, ${message,} first"
     selected="${software}"
     release_no_build=0
     "${software_handlers[${software}]}"; status=$?
@@ -312,7 +317,7 @@ needs() {
         return 1
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: ${outer} is checked once ${software} is installed" 1>&2
+        log_info "${APP_NAME}: ${outer} is checked once ${software} is installed"
         return 3
     fi
     hash -r
@@ -380,7 +385,7 @@ run_selected_software() {
             continue
         fi
         if [ -n "${software_needed[${item}]+ran}" ]; then
-            echo "${APP_NAME}: ${item} was already updated for another software" 1>&2
+            log_info "${APP_NAME}: ${item} was already updated for another software"
             continue
         fi
         reason="$(software_unavailable_reason "${item}")"
@@ -391,19 +396,19 @@ run_selected_software() {
             reason="${unavailable[${group}]}"
         done
         if [ -n "${reason}" ]; then
-            echo "${APP_NAME}: Skipping ${item}: ${reason}" 1>&2
+            log_info "${APP_NAME}: Skipping ${item}: ${reason}"
             continue
         fi
 
         echo 1>&2
-        echo "${APP_NAME}: ${UPDATE_MESSAGE//%PKGNAME%/${item}}" 1>&2
+        log_info "${APP_NAME}: ${UPDATE_MESSAGE//%PKGNAME%/${item}}"
         selected="${item}"
         export selected
         handler="${software_handlers[${item}]}"
         release_no_build=0
         "${handler}"; status=$?
         if [ "${status}" -eq "${NO_BUILD}" ] && [ "${release_no_build}" -eq 1 ]; then
-            echo "${APP_NAME}: Skipping ${item}: its release has no build for ${PLATFORM}" 1>&2
+            log_info "${APP_NAME}: Skipping ${item}: its release has no build for ${PLATFORM}"
         elif [ "${status}" -ne 0 ]; then
             error "Failed to update ${item}"
             update_failed=1
@@ -460,10 +465,10 @@ apt_remove_own_repo() {
     local list="${1}" key="${2}"
     [ -e "${list}" ] || [ -e "${key}" ] || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would remove ${list} and ${key}" 1>&2
+        log_info "Would remove ${list} and ${key}"
         return 0
     fi
-    echo "${APP_NAME}: removing ${list}, the repo is configured elsewhere" 1>&2
+    log_info "${APP_NAME}: removing ${list}, the repo is configured elsewhere"
     verbose "${SUDO} rm -f ${list} ${key}"
     ${SUDO} rm -f "${list}" "${key}"
 }
@@ -495,7 +500,7 @@ apt_add_with_repo() {
 
     local other_list_path
     if other_list_path="$(apt_repo_configured_elsewhere "${repo_url}" "${repo_list_path}")"; then
-        echo "${APP_NAME}: ${repo_url} is configured in ${other_list_path} already, using that" 1>&2
+        log_info "${APP_NAME}: ${repo_url} is configured in ${other_list_path} already, using that"
         apt_remove_own_repo "${repo_list_path}" "${repo_gpg_path}" || return 1
         apt_upgrade "${name}"
         return
@@ -505,7 +510,7 @@ apt_add_with_repo() {
         ${SUDO} mkdir -p /etc/apt/keyrings
         local tmp_key_file
         tmp_key_file="$(mktemp --suffix "${repo_key_ext}")"
-        [ "${verbose}" -eq 1 ] && echo "+ curl -fsSL ${repo_key_url} > ${tmp_key_file}" 1>&2
+        [ "${verbose}" -eq 1 ] && log_trace "curl -fsSL ${repo_key_url} > ${tmp_key_file}"
         if ! curl_retry -fsSL "${repo_key_url}" > "${tmp_key_file}"; then
             rm -f "${tmp_key_file}"
             return 1
@@ -525,38 +530,38 @@ apt_add_with_repo() {
             return 1
         fi
 
-        [ "${verbose}" -eq 1 ] && echo "+ gpg --with-colons --import-options show-only --import ${tmp_key_file} | awk -F: '\$1 == \"pub\" { print \$7; exit }" 1>&2
+        [ "${verbose}" -eq 1 ] && log_trace "gpg --with-colons --import-options show-only --import ${tmp_key_file} | awk -F: '\$1 == \"pub\" { print \$7; exit }"
         expiry_timestamp="$(repo_key_expiry "${tmp_key_file}")"
         [ -z "${expiry_timestamp}" ] && expiry_timestamp="0"
         expiry_date="$([ "${expiry_timestamp}" -gt "0" ] && date --date=@"${expiry_timestamp}" +%Y-%m-%d || echo "No expiry date" )"
         now_timestamp="$(date +%s)"
         if (( expiry_timestamp > 0 )) && (( expiry_timestamp < now_timestamp )); then
-            echo "ERROR: ${repo_key_url} has expired at ${expiry_date}" 1>&2
+            log_error "${repo_key_url} has expired at ${expiry_date}"
             return 1
         elif [ "${verbose}" -eq 1 ]; then
-            echo "+ expiry_date=${expiry_date}" 1>&2
+            log_trace "expiry_date=${expiry_date}"
         fi
-        [ "${verbose}" -eq 1 ] && echo "+ ${SUDO} gpg --dearmor --yes -o ${repo_gpg_path} < ${tmp_key_file}" 1>&2
+        [ "${verbose}" -eq 1 ] && log_trace "${SUDO} gpg --dearmor --yes -o ${repo_gpg_path} < ${tmp_key_file}"
         LC_ALL=C ${SUDO} gpg --dearmor --yes -o "${repo_gpg_path}" < "${tmp_key_file}" || return 1
-        [ "${verbose}" -eq 1 ] && echo "+ ${SUDO} chmod 644 ${repo_gpg_path}" 1>&2
+        [ "${verbose}" -eq 1 ] && log_trace "${SUDO} chmod 644 ${repo_gpg_path}"
         LC_ALL=C ${SUDO} chmod 644 "${repo_gpg_path}" || return 1
 
         if [ "${verbose}" -eq 1 ]; then
-            echo "+ gpg --no-options --show-keys --with-fingerprint ${repo_gpg_path}"
+            log_trace "gpg --no-options --show-keys --with-fingerprint ${repo_gpg_path}"
             LC_ALL=C ${SUDO_USER} gpg --no-options --show-keys --with-fingerprint "${repo_gpg_path}" 2>&1 | grep -v "^$" | sed 's/^/+ /' 1>&2
         fi
 
         rm_args=( "${tmp_key_file}" )
-        [ "${verbose}" -eq 1 ] && rm_args+=( "-v" ) && echo "+ rm ${rm_args[*]}" 1>&2
+        [ "${verbose}" -eq 1 ] && rm_args+=( "-v" ) && log_trace "rm ${rm_args[*]}"
         LC_ALL=C rm "${rm_args[@]}" 2>&1 | sed 's/^/+ /' 1>&2
-        [ "${verbose}" -eq 1 ] && echo "+ echo ${repo_line} | ${SUDO} tee ${repo_list_path} > /dev/null" 1>&2
+        [ "${verbose}" -eq 1 ] && log_trace "echo ${repo_line} | ${SUDO} tee ${repo_list_path} > /dev/null"
         echo "${repo_line}" | ${SUDO} tee "${repo_list_path}" > /dev/null
     else
         current_repo_line="$(cat "${repo_list_path}" 2>/dev/null)"
         if [ -z "${current_repo_line}" ]; then
-            echo "Would write ${repo_line} to ${repo_list_path}" 1>&2
+            log_info "Would write ${repo_line} to ${repo_list_path}"
         elif [ "${current_repo_line}" != "${repo_line}" ]; then
-            echo "Would update to ${repo_line} from ${current_repo_line}" 1>&2
+            log_info "Would update to ${repo_line} from ${current_repo_line}"
         fi
     fi
     local status=0
@@ -645,7 +650,7 @@ apt_update() {
         else
             output="$(LC_ALL=C ${SUDO} apt-get update 2>&1)"
             status=$?
-            [ "${status}" -ne 0 ] && echo "${output}" 1>&2
+            [ "${status}" -ne 0 ] && log_error "$output"
         fi
         [ "${status}" -eq 0 ] && return 0
 
@@ -656,7 +661,7 @@ apt_update() {
         fi
         if [ "${dry_run}" -eq 1 ]; then
             for file in ${files}; do
-                echo "Would disable ${file}, it breaks apt-get update" 1>&2
+                log_info "Would disable ${file}, it breaks apt-get update"
             done
             return 1
         fi
@@ -665,7 +670,7 @@ apt_update() {
             verbose "${SUDO} mv -f ${file} ${file}.disabled"
             ${SUDO} mv -f "${file}" "${file}.disabled" || return 1
         done
-        echo "${APP_NAME}: Updating sources again..." 1>&2
+        log_info "${APP_NAME}: Updating sources again..."
     done
 }
 
@@ -673,7 +678,7 @@ apt_upgrade() {
     require_cmd apt-get || return 1
     # no packages: upgrade everything installed; otherwise install/upgrade just these
     local -a pkgs=("${@}")
-    echo "${APP_NAME}: Updating sources..." 1>&2
+    log_info "${APP_NAME}: Updating sources..."
     apt_update || return 1
 
     if [ "${dry_run}" -eq 0 ]; then
@@ -704,7 +709,7 @@ apt_upgrade() {
         if [ -n "${apt_list_output}" ]; then
             echo -e "NAME\tCURRENT\tUPDATE\n${apt_list_output}" | column -t -s $'\t'
         else
-            echo "${pkgs[*]:-apt} is up to date" 1>&2
+            log_ok "${pkgs[*]:-apt} is up to date"
         fi
     fi
 }
@@ -716,9 +721,9 @@ helm_plugin_update() {
 
     if [ "${dry_run}" -eq 1 ]; then
         if ${SUDO_USER} helm plugin list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qFx "${name}"; then
-            echo "Would update Helm plugin ${name}" 1>&2
+            log_info "Would update Helm plugin ${name}"
         else
-            echo "Would install Helm plugin ${name} from ${url}" 1>&2
+            log_info "Would install Helm plugin ${name} from ${url}"
         fi
         return 0
     fi
@@ -781,7 +786,7 @@ go_install_update() {
     if [ -n "${updates}" ]; then
         echo -e "NAME\tCURRENT\tUPDATE\n${updates%\\n}" | column -t -s $'\t'
     else
-        echo "${APP_NAME}: go tools are up to date" 1>&2
+        log_ok "${APP_NAME}: go tools are up to date"
     fi
 }
 
@@ -792,9 +797,9 @@ cargo_install_update() {
     for crate in "${@}"; do
         if [ "${dry_run}" -eq 1 ]; then
             if ${SUDO_USER} "${cargo_cmd}" install --list | grep -q "^${crate} "; then
-                echo "Would update ${crate} if outdated" 1>&2
+                log_info "Would update ${crate} if outdated"
             else
-                echo "Would install ${crate}" 1>&2
+                log_info "Would install ${crate}"
             fi
             continue
         fi
@@ -854,7 +859,7 @@ gnome_extension_update() {
             ${SUDO_USER} gnome-extensions install --force "${tmp_zip}" || return 1
         fi
     else
-        echo "${APP_NAME}: ${uuid} ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${uuid} ${installed_version} is up to date"
     fi
 
     gnome_extension_enable "${uuid}"
@@ -872,7 +877,7 @@ gnome_extension_enable() {
     enabled="$(${SUDO_USER} "${session_env[@]}" gsettings get org.gnome.shell enabled-extensions)"
     [[ "${enabled}" == *"'${uuid}'"* ]] && return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would enable ${uuid}" 1>&2
+        log_info "Would enable ${uuid}"
         return 0
     fi
     if [ "${enabled}" = "@as []" ] || [ "${enabled}" = "[]" ]; then
@@ -908,7 +913,7 @@ gnome_extension_from_git() {
     [ -z "${installed_commit}" ] && installed_commit="<unknown>"
 
     if [ "${commit}" = "${installed_commit}" ]; then
-        echo "${APP_NAME}: ${uuid} ${installed_commit:0:7} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${uuid} ${installed_commit:0:7} is up to date"
     elif [ "${dry_run}" -eq 1 ]; then
         echo -e "NAME\tCURRENT\tUPDATE\n${uuid}\t${installed_commit:0:9}\t${commit:0:7}" | column -t -s $'\t'
     else
@@ -938,7 +943,7 @@ git_repo_update() {
             *) needs gh || return $(( $? == 3 ? 0 : 1 )) ;;
         esac
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would clone ${repo} into ${dir}" 1>&2
+            log_info "Would clone ${repo} into ${dir}"
             return 0
         fi
         ${SUDO_USER} mkdir -p "$(dirname "${dir}")" || return 1
@@ -956,17 +961,17 @@ git_repo_update() {
     fi
     # untracked files, e.g. of an editor or agent, do not stop the pull
     if [ -n "$(${SUDO_USER} git -C "${dir}" status --porcelain --untracked-files=no)" ]; then
-        echo "${APP_NAME}: ${dir} has local changes, not pulling" 1>&2
+        log_warn "${APP_NAME}: ${dir} has local changes, not pulling"
         return 0
     fi
     ${SUDO_USER} git -C "${dir}" fetch --quiet || return 1
     behind="$(${SUDO_USER} git -C "${dir}" rev-list --count HEAD..@{upstream} 2>/dev/null)"
     if [ -z "${behind}" ] || [ "${behind}" -eq 0 ]; then
-        echo "${APP_NAME}: ${dir} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${dir} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would pull ${behind} commit(s) into ${dir}" 1>&2
+        log_info "Would pull ${behind} commit(s) into ${dir}"
         return 0
     fi
     verbose "${SUDO_USER} git -C ${dir} pull --ff-only"
@@ -989,7 +994,7 @@ user_service_disable() {
         ${SUDO_USER} "${session_env[@]}" systemctl --user is-active --quiet "${unit}" 2>/dev/null && active=1
         [ "${enabled}" -eq 0 ] && [ "${active}" -eq 0 ] && continue
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would stop and disable the user service ${unit}" 1>&2
+            log_info "Would stop and disable the user service ${unit}"
             continue
         fi
         verbose "${SUDO_USER} systemctl --user disable --now ${unit}"
@@ -1010,7 +1015,7 @@ user_service_restore() {
     local failed=0
     for (( index = ${#user_units_stopped[@]} - 1; index >= 0; index-- )); do
         read -r enabled active unit <<< "${user_units_stopped[${index}]}"
-        echo "${APP_NAME}: Starting the user service ${unit} again" 1>&2
+        log_info "${APP_NAME}: Starting the user service ${unit} again"
         if [ "${enabled}" -eq 1 ]; then
             verbose "${SUDO_USER} systemctl --user enable ${unit}"
             ${SUDO_USER} "${session_env[@]}" systemctl --user enable "${unit}" || failed=1
@@ -1037,7 +1042,7 @@ user_service_enable() {
 
     if [ -n "${src}" ] && ! cmp -s "${src}" "${unit_dir}/${unit}"; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would install ${unit_dir}/${unit}" 1>&2
+            log_info "Would install ${unit_dir}/${unit}"
         else
             verbose "${SUDO_USER} install -D -m 0644 ${src} ${unit_dir}/${unit}"
             ${SUDO_USER} install -D -m 0644 "${src}" "${unit_dir}/${unit}" || return 1
@@ -1053,7 +1058,7 @@ user_service_enable() {
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would enable and start the user service ${unit}" 1>&2
+        log_info "Would enable and start the user service ${unit}"
         return 0
     fi
     verbose "${SUDO_USER} systemctl --user enable --now ${unit}"
@@ -1107,7 +1112,7 @@ claude_plugins_update() {
         [ -z "${name}" ] && continue
         grep -qFx "${name}" <<< "${marketplaces}" && continue
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would add the Claude Code marketplace ${name} (${repo})" 1>&2
+            log_info "Would add the Claude Code marketplace ${name} (${repo})"
             continue
         fi
         verbose "${SUDO_USER} ${claude_cmd} plugin marketplace add ${repo}"
@@ -1119,7 +1124,7 @@ claude_plugins_update() {
         [ -z "${plugin}" ] && continue
         grep -qFx "${plugin}" <<< "${installed}" && continue
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would install the Claude Code plugin ${plugin}" 1>&2
+            log_info "Would install the Claude Code plugin ${plugin}"
             continue
         fi
         verbose "${SUDO_USER} ${claude_cmd} plugin install ${plugin}"
@@ -1140,7 +1145,7 @@ tool_ready() {
         command -v "${check}" >/dev/null 2>&1 && return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: the config of ${selected} is checked once it is installed" 1>&2
+        log_info "${APP_NAME}: the config of ${selected} is checked once it is installed"
         return 1
     fi
     error "${check} is missing after installing ${selected}"
@@ -1171,7 +1176,7 @@ helper_repo_update() {
     needs packages make || return $(( $? == 3 ? 0 : 1 ))
     git_repo_update "${repo}" "${dir}" || return 1
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would install ${dir} (make ${target})" 1>&2
+        log_info "Would install ${dir} (make ${target})"
         return 0
     fi
     repo_setup_dirs "${dir}" || return 1
@@ -1194,8 +1199,8 @@ yazi_plugin_update() {
     done
 
     if [ "${dry_run}" -eq 1 ]; then
-        [ "${#missing[@]}" -gt 0 ] && echo "Would install yazi plugins ${missing[*]}" 1>&2
-        echo "Would upgrade installed yazi plugins" 1>&2
+        [ "${#missing[@]}" -gt 0 ] && log_info "Would install yazi plugins ${missing[*]}"
+        log_info "Would upgrade installed yazi plugins"
         return 0
     fi
 
@@ -1215,7 +1220,7 @@ config_update() {
     local lib_dir="/usr/local/lib/cli-helpers"
     local merge_args=()
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not applying the config ${name} (--no-config)" 1>&2
+        log_info "${APP_NAME}: not applying the config ${name} (--no-config)"
         return 0
     fi
     [ "${dry_run}" -eq 1 ] && merge_args+=("--dry-run")
@@ -1253,7 +1258,7 @@ config_link() {
     local -a targets=()
     local i
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not applying the config ${name} (--no-config)" 1>&2
+        log_info "${APP_NAME}: not applying the config ${name} (--no-config)"
         return 0
     fi
     while IFS= read -r -d '' src; do
@@ -1283,7 +1288,7 @@ config_link() {
         dst="${dst_dir}/${unit}"
         [ "$(readlink "${dst}")" = "${target}" ] && continue
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would link ${dst} to ${target}" 1>&2
+            log_info "Would link ${dst} to ${target}"
             continue
         fi
         verbose "${SUDO_USER:+${SUDO_USER} }mkdir -p ${dst%/*}"
@@ -1344,7 +1349,7 @@ dconf_update() {
     local changed=0
 
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not applying the dconf settings of ${name} (--no-config)" 1>&2
+        log_info "${APP_NAME}: not applying the dconf settings of ${name} (--no-config)"
         return 0
     fi
     require_cmd dconf || return 1
@@ -1367,13 +1372,13 @@ dconf_update() {
         [ "$(${SUDO_USER} "${session_env[@]}" dconf read "${dir}${key}")" = "${value}" ] && continue
         changed=1
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would set ${dir}${key} to ${value}" 1>&2
+            log_info "Would set ${dir}${key} to ${value}"
             continue
         fi
         verbose "${SUDO_USER} dconf write ${dir}${key} ${value}"
         ${SUDO_USER} "${session_env[@]}" dconf write "${dir}${key}" "${value}" || return 1
     done 3< "${file}"
-    [ "${changed}" -eq 0 ] && echo "${APP_NAME}: the dconf settings of ${name} are up to date" 1>&2
+    [ "${changed}" -eq 0 ] && log_ok "${APP_NAME}: the dconf settings of ${name} are up to date"
     return 0
 }
 
@@ -1393,7 +1398,7 @@ module_blacklist() {
     content="$(printf '%s\n' "# ${reason} (written by ${APP_NAME})" "blacklist ${module}")"
     aliases="$(modinfo -F alias "${module}" 2>/dev/null)"
     if [ -z "${aliases}" ]; then
-        echo "${APP_NAME}: no kernel module ${module}, nothing to blacklist" 1>&2
+        log_info "${APP_NAME}: no kernel module ${module}, nothing to blacklist"
         return 0
     fi
     for modalias in /sys/bus/pci/devices/*/modalias /sys/bus/usb/devices/*/modalias; do
@@ -1408,15 +1413,15 @@ module_blacklist() {
         done <<< "${aliases}"
     done
     if [ -z "${device}" ]; then
-        echo "${APP_NAME}: no device for ${module} on this machine, not blacklisting it" 1>&2
+        log_info "${APP_NAME}: no device for ${module} on this machine, not blacklisting it"
         return 0
     fi
     if [ "$(cat "${conf}" 2>/dev/null)" = "${content}" ]; then
-        echo "${APP_NAME}: ${module} is blacklisted (${device##*/})" 1>&2
+        log_info "${APP_NAME}: ${module} is blacklisted (${device##*/})"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would blacklist ${module} for ${device##*/} in ${conf}" 1>&2
+        log_info "Would blacklist ${module} for ${device##*/} in ${conf}"
         return 0
     fi
     verbose "${SUDO} tee ${conf}"
@@ -1442,7 +1447,7 @@ wireplumber_update() {
 
     # nothing merged, so WirePlumber is not restarted either
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not applying the config ${name} (--no-config)" 1>&2
+        log_info "${APP_NAME}: not applying the config ${name} (--no-config)"
         return 0
     fi
     while IFS= read -r file; do
@@ -1465,7 +1470,7 @@ helm_repo_add() {
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would add the helm repository ${name} (${url})" 1>&2
+        log_info "Would add the helm repository ${name} (${url})"
         return 0
     fi
     verbose "${SUDO_USER} helm repo add ${name} ${url}"
@@ -1492,7 +1497,7 @@ flatpak_list_updates() {
     if [ -n "${updates}" ]; then
         echo -e "NAME\tCURRENT\tUPDATE\n${updates}" | column -t -s $'\t'
     else
-        echo "${pkg:-flatpak} is up to date" 1>&2
+        log_ok "${pkg:-flatpak} is up to date"
     fi
 }
 
@@ -1503,7 +1508,7 @@ flatpak_setup() {
     if ! command -v flatpak >/dev/null 2>&1; then
         if [ "${dry_run}" -eq 1 ]; then
             # once per run, not for every app and plugin
-            [ -z "${flatpak_missing_reported}" ] && echo "flatpak is not installed, would install it and add the flathub remote" 1>&2
+            [ -z "${flatpak_missing_reported}" ] && log_info "flatpak is not installed, would install it and add the flathub remote"
             flatpak_missing_reported=1
             flatpak_missing=1
             return 0
@@ -1512,7 +1517,7 @@ flatpak_setup() {
     fi
     if ! flatpak remotes --system --columns=name 2>/dev/null | grep -qFx "flathub"; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would add flatpak remote flathub (${FLATHUB_REPO_URL})" 1>&2
+            log_info "Would add flatpak remote flathub (${FLATHUB_REPO_URL})"
         else
             verbose "${SUDO} flatpak remote-add --system --if-not-exists flathub ${FLATHUB_REPO_URL}"
             ${SUDO} flatpak remote-add --system --if-not-exists flathub "${FLATHUB_REPO_URL}" || return 1
@@ -1570,15 +1575,15 @@ curl_update() {
     fi
     local pkg="${1}"; shift
     local url="${1}"; shift
-    [ -z "${url}" ] && echo "ERROR: curl_update requires a URL" 1>&2 && return 1
-    [ -z "${pkg}" ] && echo "ERROR: curl_update requires a package name" 1>&2 && return 1
+    [ -z "${url}" ] && log_error "curl_update requires a URL" && return 1
+    [ -z "${pkg}" ] && log_error "curl_update requires a package name" && return 1
     needs packages curl || return $(( $? == 3 ? 0 : 1 ))
     require_cmd curl || return 1
     if [ "${dry_run}" -eq 0 ]; then
         verbose "curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
         curl_script "${url}" ${SUDO_USER} "${shell[@]}" -s -- "${@}"
     else
-        echo "+ curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
+        log_trace "curl -fsSL ${url} | ${SUDO_USER} ${shell[*]} -s -- ${*}"
     fi
 }
 
@@ -1635,14 +1640,14 @@ install_nodejs() {
         if [ -n "${updates}" ]; then
             echo -e "NAME\tCURRENT\tUPDATE\n${updates%\\n}" | column -t -s $'\t'
         else
-            echo "nodejs is up to date" 1>&2
+            log_ok "nodejs is up to date"
         fi
         return 0
     fi
 
     # the install script also upgrades an existing nvm in place
     if [ "${installed_nvm_version}" != "${nvm_version}" ]; then
-        echo "${APP_NAME}: Installing nvm ${installed_nvm_version} -> ${nvm_version}..." 1>&2
+        log_info "${APP_NAME}: Installing nvm ${installed_nvm_version} -> ${nvm_version}..."
         verbose "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh | ${SUDO_USER} bash"
         curl_script "https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh" ${SUDO_USER} bash || return 1
         nvm_load || { error "nvm not found in ${NVM_DIR} after install"; return 1; }
@@ -1665,7 +1670,7 @@ install_nodejs() {
     # reload so the following handlers see the new node and npm
     nvm_load || return 1
     require_cmd node npm || return 1
-    echo "${APP_NAME}: node $(node -v), npm $(npm -v)" 1>&2
+    log_info "${APP_NAME}: node $(node -v), npm $(npm -v)"
 }
 
 npm_update() {
@@ -1686,7 +1691,7 @@ npm_update() {
         shift
     done
     
-    [ -z "${pkg}" ] && echo "ERROR: npm_update requires a package name" 1>&2 && return 1
+    [ -z "${pkg}" ] && log_error "npm_update requires a package name" && return 1
 
     # a package that is not installed yet has no directory (npm-pkg-dir exits 2), any
     # other failure is real; without a target there is nothing to back up either, so a
@@ -1714,16 +1719,16 @@ npm_update() {
     if [ "${dry_run}" -eq 0 ]; then
         if [ "${force}" -eq 1 ]; then
             if [ -d "${backup_dir}" ]; then
-                [ "${verbose}" -eq 1 ] && echo "+ ${sudo} rm -rf ${backup_dir}" 1>&2
+                [ "${verbose}" -eq 1 ] && log_trace "${sudo} rm -rf ${backup_dir}"
                 ${sudo} rm -rf "${backup_dir}"
             fi
             if [ -d "${target_dir}" ]; then
-                [ "${verbose}" -eq 1 ] && echo "+ ${sudo} mv ${target_dir} ${backup_dir}" 1>&2
+                [ "${verbose}" -eq 1 ] && log_trace "${sudo} mv ${target_dir} ${backup_dir}"
                 ${sudo} mv "${target_dir}" "${backup_dir}"
             fi
         fi
         [ "${verbose}" -eq 1 ] && npm_args+=("--verbose")
-        [ "${verbose}" -eq 1 ] && echo "+ ${sudo} npm ${npm_args[*]}" 1>&2
+        [ "${verbose}" -eq 1 ] && log_trace "${sudo} npm ${npm_args[*]}"
         ${sudo} npm "${npm_args[@]}"
     else
         require_cmd jq || return 1
@@ -1737,7 +1742,7 @@ npm_update() {
                          jq -r 'to_entries[] | [.key, (.value.current // "<unknown>"), .value.wanted] | @tsv')"
             echo -e "NAME\tCURRENT\tUPDATE\n${npm_table}" | column -t -s $'\t'
         else
-            echo "${pkg} is up to date" 1>&2
+            log_ok "${pkg} is up to date"
         fi
     fi 
 }
@@ -1822,7 +1827,7 @@ completion_update() {
     local sudo="${SUDO}"
     # a dry run does not install the command
     if [ "${dry_run}" -eq 1 ] && ! command -v "${1}" > /dev/null 2>&1; then
-        echo "Would write ${file}" 1>&2
+        log_info "Would write ${file}"
         return 0
     fi
     if ! content="$("$@")" || [ -z "${content}" ]; then
@@ -1831,7 +1836,7 @@ completion_update() {
     fi
     [ "${content}" = "$(cat "${file}" 2>/dev/null)" ] && return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would write ${file}" 1>&2
+        log_info "Would write ${file}"
         return 0
     fi
     [ -w "${dir}" ] && { [ ! -e "${file}" ] || [ -w "${file}" ]; } && sudo=""
@@ -1859,7 +1864,7 @@ completion_link() {
     fi
     [ "$(readlink "${file}")" = "${target}" ] && return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would link ${file} to ${target}" 1>&2
+        log_info "Would link ${file} to ${target}"
         return 0
     fi
     [ -w "${dir}" ] && sudo=""
@@ -1901,11 +1906,11 @@ profile ${name} "${binary_path}" flags=(unconfined) {
 EOF
 )"
     if [ "$(cat "${profile_path}" 2>/dev/null)" = "${content}" ]; then
-        echo "${APP_NAME}: ${profile_path} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${profile_path} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would write ${profile_path} (lets ${binary_path} create user namespaces)" 1>&2
+        log_info "Would write ${profile_path} (lets ${binary_path} create user namespaces)"
         return 0
     fi
     verbose "${SUDO} tee ${profile_path}"
@@ -1972,7 +1977,7 @@ install_adb() {
     verbose "adb devices"
 	${SUDO_USER} adb devices &>/dev/null; exit_code=$?
     [ "${exit_code}" -ne 0 ] && error "Failed to run adb devices" && return 1
-    echo "ADB installed successfully" 1>&2
+    log_info "ADB installed successfully"
 }
 
 # Software registry. Add one function using either form:
@@ -2107,7 +2112,7 @@ software-041-vim@base() {
     fi
     if [ ! -f "${plug}" ]; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would download vim-plug to ${plug}" 1>&2
+            log_info "Would download vim-plug to ${plug}"
         else
             needs packages curl || return $(( $? == 3 ? 0 : 1 ))
             verbose "curl -fsSL https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim | ${SUDO_USER} tee ${plug}"
@@ -2143,11 +2148,11 @@ HandleLidSwitchDocked=ignore
 EOF
 )"
     if [ "$(cat "${logind_conf}" 2>/dev/null)" = "${content}" ]; then
-        echo "${APP_NAME}: ${logind_conf} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${logind_conf} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would write ${logind_conf} (logind ignores the lid, the power button suspends)" 1>&2
+        log_info "Would write ${logind_conf} (logind ignores the lid, the power button suspends)"
         return 0
     fi
     verbose "${SUDO} tee ${logind_conf}"
@@ -2166,11 +2171,11 @@ software-043-dotfile-backups@base() {
     apt_upgrade cron || return 1
     content="$(sed -e "s#@USER@#${CURRENT_USER_NAME}#g" -e "s#@HOME@#${CURRENT_USER_HOME}#g" "${template}")" || return 1
     if [ "$(cat "${cron_file}" 2>/dev/null)" = "${content}" ]; then
-        echo "${APP_NAME}: ${cron_file} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${cron_file} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would write ${cron_file} (backup-single-file of the dotfiles)" 1>&2
+        log_info "Would write ${cron_file} (backup-single-file of the dotfiles)"
         return 0
     fi
     verbose "${SUDO} tee ${cron_file}"
@@ -2193,7 +2198,7 @@ software-045-sublime@base@gui() {
     [ "${PLATFORM}" = "amd64" ] && return 0
     grep -qE '^[[:space:]]*"Codeium",?[[:space:]]*$' "${package_control}" 2>/dev/null || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would remove Codeium from ${package_control}, it is only used on amd64" 1>&2
+        log_info "Would remove Codeium from ${package_control}, it is only used on amd64"
         return 0
     fi
     verbose "${SUDO_USER} sed -i '/^[[:space:]]*\"Codeium\",\?[[:space:]]*$/d' ${package_control}"
@@ -2246,7 +2251,7 @@ docker_rootless_setup() {
     local gc='{"enabled": true, "defaultMaxUsedSpace": "30GB", "defaultMinFreeSpace": "50GB"}'
     if [ "${dry_run}" -eq 1 ]; then
         docker_rootless systemctl --user is-active --quiet docker.service \
-            || echo "Would set up the rootless Docker daemon of ${CURRENT_USER_NAME} (dockerd-rootless-setuptool.sh install)" 1>&2
+            || log_info "Would set up the rootless Docker daemon of ${CURRENT_USER_NAME} (dockerd-rootless-setuptool.sh install)"
         return 0
     fi
     # the user's services, rootless Docker among them, run from boot on and after
@@ -2286,8 +2291,8 @@ docker_rootless_activate() {
     # DOCKER_HOST and DOCKER_CONTEXT override the saved context that this reads
     current="$(docker_rootless env -u DOCKER_HOST docker context show 2>/dev/null)"
     if [ "${dry_run}" -eq 1 ]; then
-        [ "${current}" = "rootless" ] || echo "Would make the CLI context rootless the current one" 1>&2
-        [ "$(cat "${env_file}" 2>/dev/null)" = "${env_content}" ] || echo "Would write ${env_file}" 1>&2
+        [ "${current}" = "rootless" ] || log_info "Would make the CLI context rootless the current one"
+        [ "$(cat "${env_file}" 2>/dev/null)" = "${env_content}" ] || log_info "Would write ${env_file}"
         return 0
     fi
     if [ "${current}" != "rootless" ]; then
@@ -2298,7 +2303,7 @@ docker_rootless_activate() {
         verbose "${SUDO_USER} tee ${env_file}"
         ${SUDO_USER} mkdir -p "${env_file%/*}" || return 1
         printf '%s\n' "${env_content}" | ${SUDO_USER} tee "${env_file}" > /dev/null || return 1
-        echo "${APP_NAME}: DOCKER_HOST points at rootless Docker from the next login on" 1>&2
+        log_info "${APP_NAME}: DOCKER_HOST points at rootless Docker from the next login on"
     fi
 }
 
@@ -2417,7 +2422,7 @@ docker_rootful_migrate() {
         # a run that stopped after masking root's daemon: the copies count already
         ${SUDO_USER} test -e "${pending}" || return 0
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would write ${record} from ${pending}" 1>&2
+            log_info "Would write ${record} from ${pending}"
             return 0
         fi
         verbose "${SUDO_USER} mv ${pending} ${record}"
@@ -2428,7 +2433,7 @@ docker_rootful_migrate() {
     local volume container volumes_list
     local -a volumes=() running=()
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would copy the volumes of root's Docker daemon into the rootless one" 1>&2
+        log_info "Would copy the volumes of root's Docker daemon into the rootless one"
         return 0
     fi
     if ! systemctl is-active --quiet docker.service; then
@@ -2513,10 +2518,10 @@ docker_rootful_migrate() {
     verbose "${SUDO} systemctl disable --now docker.socket docker.service"
     ${SUDO} systemctl disable --now docker.socket docker.service || return 1
     ${SUDO} systemctl mask docker.socket docker.service || return 1
-    echo "${APP_NAME}: root's Docker daemon is masked; its data stays in /var/lib/docker and /var/lib/containerd (remove: sudo rm -rf /var/lib/docker /var/lib/containerd)" 1>&2
+    log_info "${APP_NAME}: root's Docker daemon is masked; its data stays in /var/lib/docker and /var/lib/containerd (remove: sudo rm -rf /var/lib/docker /var/lib/containerd)"
     ${SUDO_USER} mv -f "${pending}" "${record}" || return 1
     ${SUDO_USER} rm -f "${progress}"
-    echo "${APP_NAME}: copied ${#volumes[@]} Docker volumes into rootless Docker, see ${record}" 1>&2
+    log_info "${APP_NAME}: copied ${#volumes[@]} Docker volumes into rootless Docker, see ${record}"
 }
 
 # docker_rootful_retire: once root's daemon is masked, removes the authorization
@@ -2538,7 +2543,7 @@ docker_rootful_retire() {
     systemctl is-enabled --quiet docker-authz.service 2>/dev/null && present+=(docker-authz.service)
     [ "${#present[@]}" -gt 0 ] || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would remove the Docker authorization plugin and DNS stub of root's daemon: ${present[*]}" 1>&2
+        log_info "Would remove the Docker authorization plugin and DNS stub of root's daemon: ${present[*]}"
         return 0
     fi
     verbose "${SUDO} systemctl disable --now docker-authz.service"
@@ -2557,12 +2562,12 @@ group_leave() {
     for group in "$@"; do
         id -nG "${CURRENT_USER_NAME}" | tr ' ' '\n' | grep -qFx "${group}" || continue
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would remove ${CURRENT_USER_NAME} from the group ${group}" 1>&2
+            log_info "Would remove ${CURRENT_USER_NAME} from the group ${group}"
             continue
         fi
         verbose "${SUDO} gpasswd -d ${CURRENT_USER_NAME} ${group}"
         ${SUDO} gpasswd -d "${CURRENT_USER_NAME}" "${group}" > /dev/null || return 1
-        echo "${APP_NAME}: removed ${CURRENT_USER_NAME} from the group ${group}, from the next login on" 1>&2
+        log_info "${APP_NAME}: removed ${CURRENT_USER_NAME} from the group ${group}, from the next login on"
     done
 }
 
@@ -2574,7 +2579,7 @@ software-055-docker@dev() {
     apt_upgrade docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
         docker-ce-rootless-extras uidmap slirp4netns || return 1
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not moving to rootless Docker (--no-config)" 1>&2
+        log_info "${APP_NAME}: not moving to rootless Docker (--no-config)"
         return 0
     fi
     # Read the login profile once. docker_rootless runs without a login shell.
@@ -2623,7 +2628,7 @@ software-059-swagger-codegen@dev() {
     installed_version="$(cat "${lib_dir}/version" 2>/dev/null)"
     [ -z "${installed_version}" ] && installed_version="<none>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: swagger-codegen ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: swagger-codegen ${installed_version} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
@@ -2650,10 +2655,10 @@ chrome_first_start() {
     [ -n "${DISPLAY}" ] && session_env+=("DISPLAY=${DISPLAY}")
     [ -n "${WAYLAND_DISPLAY}" ] && session_env+=("WAYLAND_DISPLAY=${WAYLAND_DISPLAY}")
     if [ ! -t 0 ] || { [ -z "${DISPLAY}" ] && [ -z "${WAYLAND_DISPLAY}" ]; }; then
-        echo "${APP_NAME}: Chrome has no profile yet: start it once, close it and run: ${APP_NAME} chrome" 1>&2
+        log_info "${APP_NAME}: Chrome has no profile yet: start it once, close it and run: ${APP_NAME} chrome"
         return 1
     fi
-    echo "${APP_NAME}: Starting Chrome once, so it creates its profile: set it up and close it to continue..." 1>&2
+    log_info "${APP_NAME}: Starting Chrome once, so it creates its profile: set it up and close it to continue..."
     verbose "${SUDO_USER} ${session_env[*]} google-chrome"
     ${SUDO_USER} "${session_env[@]}" google-chrome > /dev/null 2>&1
     # the launcher returns with the browser, which may still be writing its profile
@@ -2729,13 +2734,13 @@ nerd_fonts_launcher_copy() {
     done
     [ "${stale}" -eq 1 ] || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: would make the launcher's copy of 0xProto with a line height of 1.25" 1>&2
+        log_info "${APP_NAME}: would make the launcher's copy of 0xProto with a line height of 1.25"
         return 0
     fi
     if ! python3 -c 'import fontTools' 2>/dev/null; then
         apt_upgrade python3-fonttools || return 1
     fi
-    echo "${APP_NAME}: Making the launcher's copy of 0xProto..." 1>&2
+    log_info "${APP_NAME}: Making the launcher's copy of 0xProto..."
     verbose "${SUDO_USER} ${lib_dir}/font-line-height --family '0xProto Launcher' --line-height 1.25 --output-dir ${font_dir} ${sources[*]}"
     ${SUDO_USER} "${lib_dir}/font-line-height" --family "0xProto Launcher" --line-height 1.25 \
         --output-dir "${font_dir}" "${sources[@]}" > /dev/null || return 1
@@ -2767,7 +2772,7 @@ software-110-nerd-fonts@base@gui() {
     installed_version="$(cat "${version_file}" 2>/dev/null)"
     [ -z "${installed_version}" ] && installed_version="<unknown>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: Nerd Fonts ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: Nerd Fonts ${installed_version} is up to date"
         nerd_fonts_launcher_copy "${font_dir}"
         return
     fi
@@ -2780,7 +2785,7 @@ software-110-nerd-fonts@base@gui() {
     verbose "${SUDO_USER} mkdir -p ${font_dir}"
     ${SUDO_USER} mkdir -p "${font_dir}" || return 1
     for font in "${fonts[@]}"; do
-        echo "${APP_NAME}: Installing Nerd Font ${font} ${version}..." 1>&2
+        log_info "${APP_NAME}: Installing Nerd Font ${font} ${version}..."
         verbose "curl -fsSL ${repo_url}/releases/download/${version}/${font}.tar.xz | ${SUDO_USER} tar -xJf - -C ${font_dir} --wildcards '*.ttf'"
         curl_retry -fsSL "${repo_url}/releases/download/${version}/${font}.tar.xz" \
             | ${SUDO_USER} tar -xJf - -C "${font_dir}" --wildcards '*.ttf' \
@@ -2867,20 +2872,20 @@ software-130-slack@comms@gui() {
     slack_deb_url="$(echo "${slack_release_response}" | jq -r '.download_url // empty')"
     if [[ ! "${version}" =~ ^[0-9\.]+$ ]] || [[ "${slack_deb_url}" != https://* ]]; then
         error "Failed to get latest version of Slack"
-        echo "${slack_release_url} returned:" 1>&2
-        echo "${slack_release_response}" 1>&2
+        log_info "${slack_release_url} returned:"
+        log_info "${slack_release_response}"
         return 1
     fi
 
     installed_version="$(dpkg -s "${slack_package_name}" 2>/dev/null | grep -m 1 '^Version:' | awk '{print $2}')"
     [ -z "${installed_version}" ] && installed_version="<unknown>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: Slack ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: Slack ${installed_version} is up to date"
     elif [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: Update available for Slack ${installed_version} -> ${version}" 1>&2
+        log_info "${APP_NAME}: Update available for Slack ${installed_version} -> ${version}"
         echo -e "NAME\tCURRENT\tUPDATE\nSlack\t${installed_version}\t${version}" | column -t -s $'\t'
     else
-        echo "${APP_NAME}: Update available for Slack ${installed_version} -> ${version}" 1>&2
+        log_info "${APP_NAME}: Update available for Slack ${installed_version} -> ${version}"
         slack_deb_file_path="$(mktemp --suffix ".deb")" || return 1
         trap 'rm -f "${slack_deb_file_path}"; trap - RETURN' RETURN
         if ! curl_retry -fL "${slack_deb_url}" -o "${slack_deb_file_path}"; then
@@ -2908,12 +2913,12 @@ slack_repo_remove() {
     local defaults_current=""
     [ -r "${defaults_file}" ] && defaults_current="$(cat "${defaults_file}")"
     if [ "${dry_run}" -eq 1 ]; then
-        [ "${#files[@]}" -gt 0 ] && echo "Would remove ${files[*]}" 1>&2
-        [ "${defaults_current}" != "${defaults}" ] && echo "Would write ${defaults_file} to keep Slack from adding its repo" 1>&2
+        [ "${#files[@]}" -gt 0 ] && log_info "Would remove ${files[*]}"
+        [ "${defaults_current}" != "${defaults}" ] && log_info "Would write ${defaults_file} to keep Slack from adding its repo"
         return 0
     fi
     if [ "${#files[@]}" -gt 0 ]; then
-        echo "${APP_NAME}: removing the Slack apt repo, its key fails with apt 3" 1>&2
+        log_info "${APP_NAME}: removing the Slack apt repo, its key fails with apt 3"
         verbose "${SUDO} rm -f ${files[*]}"
         ${SUDO} rm -f "${files[@]}" || return 1
     fi
@@ -2989,7 +2994,7 @@ playwright_chromium() {
         "${dir}/node_modules/playwright")" || return 1
     if [ ! -x "${executable}" ]; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would install Playwright's Chromium (${executable})" 1>&2
+            log_info "Would install Playwright's Chromium (${executable})"
             return 0
         fi
         verbose "${user_env[*]} ${playwright} install chromium --no-shell"
@@ -2997,7 +3002,7 @@ playwright_chromium() {
     fi
     ldd "${executable}" 2>/dev/null | grep -q "not found" || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would install the system libraries of Playwright's Chromium" 1>&2
+        log_info "Would install the system libraries of Playwright's Chromium"
         return 0
     fi
     verbose "${SUDO} env PATH=${PATH} ${playwright} install-deps chromium"
@@ -3027,9 +3032,9 @@ software-185-bahn-probonio-bot@personal() {
         cmp -s "${dir}/${file}" "${lib_dir}/${file}" || changed=1
     done
     if [ "${changed}" -eq 0 ]; then
-        echo "${APP_NAME}: ${lib_dir} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${lib_dir} is up to date"
     elif [ "${dry_run}" -eq 1 ]; then
-        echo "Would install ${dir} into ${lib_dir} (make install)" 1>&2
+        log_info "Would install ${dir} into ${lib_dir} (make install)"
     else
         repo_setup_dirs "${dir}" || return 1
         # npm is nvm's, so as the user with this PATH
@@ -3038,7 +3043,7 @@ software-185-bahn-probonio-bot@personal() {
         verbose "${make_cmd[*]} -C ${dir} install"
         "${make_cmd[@]}" -C "${dir}" install || return 1
         if ! secret-tool lookup service bahn-probonio-bot key bahn-username > /dev/null 2>&1; then
-            echo "${APP_NAME}: no bahn-probonio-bot credentials in the keyring yet, run: probonio-store-credentials; probonio-submit-bill --login" 1>&2
+            log_info "${APP_NAME}: no bahn-probonio-bot credentials in the keyring yet, run: probonio-store-credentials; probonio-submit-bill --login"
         fi
     fi
     # its make install does not fetch Chromium, only its make setup does; also
@@ -3080,8 +3085,8 @@ software-210-himalaya@comms() {
     # the jq module that formats himalaya's JSON output as a table
     config_update jq "${CURRENT_USER_HOME}/.jq" || return 1
     if ! ${SUDO_USER} "${session_env[@]}" secret-tool lookup service himalaya account "${account}" > /dev/null 2>&1; then
-        echo "${APP_NAME}: store the password of ${account} once in the keyring:" 1>&2
-        echo "  secret-tool store --label=\"himalaya ${account}\" service himalaya account ${account}" 1>&2
+        log_info "${APP_NAME}: store the password of ${account} once in the keyring:"
+        log_info "  secret-tool store --label=\"himalaya ${account}\" service himalaya account ${account}"
     fi
 }
 
@@ -3098,7 +3103,7 @@ software-250-gradia@desktop@gui() {
     # its custom export command opens the image in GIMP on the host (flatpak-spawn --host)
     if ! ${SUDO_USER} flatpak override --user --show "${app}" 2>/dev/null | grep -qx "org.freedesktop.Flatpak=talk"; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would let ${app} talk to org.freedesktop.Flatpak" 1>&2
+            log_info "Would let ${app} talk to org.freedesktop.Flatpak"
         else
             verbose "${SUDO_USER} flatpak override --user --talk-name=org.freedesktop.Flatpak ${app}"
             ${SUDO_USER} flatpak override --user --talk-name=org.freedesktop.Flatpak "${app}" || return 1
@@ -3126,7 +3131,7 @@ software-252-gimp@media@gui() {
         | awk '$1 == "org.gimp.GIMP" { split($2, v, "."); print v[1] "." v[2]; exit }')"
     if [ -z "${version}" ]; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "${APP_NAME}: the config of ${selected} is checked once it is installed" 1>&2
+            log_info "${APP_NAME}: the config of ${selected} is checked once it is installed"
             return 0
         fi
         error "org.gimp.GIMP is missing after installing ${selected}"
@@ -3161,11 +3166,11 @@ software-256-ipod-shuffle-4g@media() {
     verbose "curl -fsSL ${url} -o ${tmp_file}"
     curl_retry -fsSL "${url}" -o "${tmp_file}" || return 1
     if cmp -s "${tmp_file}" "${bin_path}"; then
-        echo "${APP_NAME}: ipod-shuffle-4g is up to date" 1>&2
+        log_ok "${APP_NAME}: ipod-shuffle-4g is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would install ${url} to ${bin_path}" 1>&2
+        log_info "Would install ${url} to ${bin_path}"
         return 0
     fi
     verbose "${SUDO} install -m 0755 ${tmp_file} ${bin_path}"
@@ -3191,7 +3196,7 @@ software-280-spotify@media@gui() {
         found=1
         config_update spotify-user "${user_dir}" || return 1
     done
-    [ "${found}" -eq 1 ] || echo "${APP_NAME}: log in to Spotify once, then run ${APP_NAME} spotify again for the account settings" 1>&2
+    [ "${found}" -eq 1 ] || log_info "${APP_NAME}: log in to Spotify once, then run ${APP_NAME} spotify again for the account settings"
     return 0
 }
 
@@ -3230,7 +3235,7 @@ software-320-opencode@dev@agents() {
     local native_config="${CURRENT_USER_HOME}/.config/opencode/opencode.json"
     if [ "${no_config}" -eq 0 ] && [ -f "${UPDATER_CONFIG_DIR}/opencode.json" ] && [ ! -e "${native_config}" ]; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would install the local OpenCode settings" >&2
+            log_info "Would install the local OpenCode settings"
         else
             ${SUDO_USER} install -D -m 0600 "${UPDATER_CONFIG_DIR}/opencode.json" "${native_config}" || return 1
         fi
@@ -3258,7 +3263,7 @@ opencode_mittwald_models_update() {
         "--default-model" "mittwald/Qwen3.8-27B-NVFP4"
     )
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not setting up the mittwald models of opencode (--no-config)" 1>&2
+        log_info "${APP_NAME}: not setting up the mittwald models of opencode (--no-config)"
         return 0
     fi
     needs secret-tool || return $(( $? == 3 ? 0 : 1 ))
@@ -3287,8 +3292,8 @@ opencode_auth_update() {
     providers="$(${SUDO_USER} "${session_env[@]}" secret-tool search --all service opencode 2>&1 >/dev/null \
         | sed -n 's/^attribute\.provider = //p' | sort -u)"
     if [ -z "${providers}" ]; then
-        echo "${APP_NAME}: no opencode API keys in the keyring yet, store each once with:" 1>&2
-        echo "  secret-tool store --label=\"opencode PROVIDER\" service opencode provider PROVIDER" 1>&2
+        log_info "${APP_NAME}: no opencode API keys in the keyring yet, store each once with:"
+        log_info "  secret-tool store --label=\"opencode PROVIDER\" service opencode provider PROVIDER"
         return 0
     fi
     auth="{}"
@@ -3301,11 +3306,11 @@ opencode_auth_update() {
             || return 1
     done <<< "${providers}"
     if [ "$(jq -S . <<< "${auth}")" = "$(jq -S . <<< "${updated}")" ]; then
-        echo "${APP_NAME}: ${file} is up to date" 1>&2
+        log_ok "${APP_NAME}: ${file} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would write the API keys of ${providers//$'\n'/ } into ${file}" 1>&2
+        log_info "Would write the API keys of ${providers//$'\n'/ } into ${file}"
         return 0
     fi
     verbose "write the API keys of ${providers//$'\n'/ } into ${file}"
@@ -3332,20 +3337,20 @@ software-330-zoom@comms@gui() {
     version="$(echo "${zoom_rest_response}" | jq -r '.result.downloadVO.zoom.version')"
     if [ -z "${version}" ] || [[ ! "${version}" =~ ^[0-9\.]+$ ]]; then
         error "Failed to get latest version of Zoom"
-        echo "${zoom_rest_url} returned:" 1>&2
-        echo "${zoom_rest_response}" 1>&2
+        log_info "${zoom_rest_url} returned:"
+        log_info "${zoom_rest_response}"
         return 1
     fi
 
     installed_version="$(dpkg -s "${zoom_package_name}" 2>/dev/null | grep -m 1 '^Version:' | awk '{print $2}')"
     [ -z "${installed_version}" ] && installed_version="<unknown>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: Zoom ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: Zoom ${installed_version} is up to date"
     elif [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: Update available for Zoom ${installed_version} -> ${version}" 1>&2
+        log_info "${APP_NAME}: Update available for Zoom ${installed_version} -> ${version}"
         echo -e "NAME\tCURRENT\tUPDATE\nZoom\t${installed_version}\t${version}" | column -t -s $'\t'
     else
-        echo "${APP_NAME}: Update available for Zoom ${installed_version} -> ${version}" 1>&2
+        log_info "${APP_NAME}: Update available for Zoom ${installed_version} -> ${version}"
         trap 'rm -f "${zoom_deb_file_path}"; trap - RETURN' RETURN
         if ! curl_retry -L "${zoom_client_url}/${version}/${zoom_deb_file_name}" -o "${zoom_deb_file_path}"; then
             error "Failed to download latest version of Zoom from ${zoom_client_url}"
@@ -3389,7 +3394,7 @@ docker_config_update() {
 software-341-glab-docker@dev() {
     needs glab || return $(( $? == 3 ? 0 : 1 ))
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not configuring the Docker credential helpers of glab (--no-config)" 1>&2
+        log_info "${APP_NAME}: not configuring the Docker credential helpers of glab (--no-config)"
         return 0
     fi
     needs packages jq || return $(( $? == 3 ? 0 : 1 ))
@@ -3404,7 +3409,7 @@ software-341-glab-docker@dev() {
     read -r -a GLAB_DOCKER_EXCLUDED_REGISTRIES <<< "$(updater_value excluded_registries)"
     local -a removed=("${GLAB_DOCKER_EXCLUDED_REGISTRIES[@]}")
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would run glab auth configure-docker and remove its credential helpers of ${GLAB_DOCKER_EXCLUDED_REGISTRIES[*]} and of the hosts without a token from ${config}" 1>&2
+        log_info "Would run glab auth configure-docker and remove its credential helpers of ${GLAB_DOCKER_EXCLUDED_REGISTRIES[*]} and of the hosts without a token from ${config}"
         return 0
     fi
     # glab auth configure-docker refuses a registry that has the helper of
@@ -3426,14 +3431,14 @@ software-341-glab-docker@dev() {
             --argjson others "${others}" || return 1
     fi
     if [ "${status}" -ne 0 ]; then
-        echo "${output}" 1>&2
+        log_error "$output"
         error "Failed to run glab auth configure-docker"
         return 1
     fi
     # it succeeds with only a warning when the helper landed outside PATH; the
     # helpers are still cleaned up then, the step fails at its end
     if ! ${SUDO_USER} which docker-credential-glab > /dev/null 2>&1; then
-        echo "${output}" 1>&2
+        log_error "$output"
         error "docker-credential-glab of glab auth configure-docker is not in the PATH of ${CURRENT_USER_NAME}"
         status=1
     fi
@@ -3470,7 +3475,7 @@ software-341-glab-docker@dev() {
             warning "No token of ${host} in the keyring, keeping its Docker credential helpers"
             continue
         fi
-        echo "${APP_NAME}: glab is not logged in to ${host}, not using it as the Docker credential helper of ${domains}" 1>&2
+        log_info "${APP_NAME}: glab is not logged in to ${host}, not using it as the Docker credential helper of ${domains}"
         # glab trims the spaces around the domains of the list
         IFS=, read -r -a list <<< "${domains//[[:space:]]/}"
         removed+=("${list[@]}")
@@ -3495,7 +3500,7 @@ software-360-helm@dev@k8s() {
     local legacy_helm_repo_path="/etc/apt/sources.list.d/helm-stable-debian.list"
     if grep -qF "baltocdn.com" "${legacy_helm_repo_path}" 2>/dev/null; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would remove obsolete Helm repository ${legacy_helm_repo_path}" 1>&2
+            log_info "Would remove obsolete Helm repository ${legacy_helm_repo_path}"
         else
             verbose "${SUDO} rm -f ${legacy_helm_repo_path}"
             ${SUDO} rm -f "${legacy_helm_repo_path}" || return 1
@@ -3568,7 +3573,7 @@ software-365-kubectl@dev@k8s() {
     # URL with another keyring, which apt rejects ("Conflicting values set for option Signed-By")
     if [ -f /etc/apt/sources.list.d/kubernetes.list ]; then
         if [ "${dry_run}" -eq 1 ]; then
-            echo "Would remove /etc/apt/sources.list.d/kubernetes.list (replaced by kubectl.list)" 1>&2
+            log_info "Would remove /etc/apt/sources.list.d/kubernetes.list (replaced by kubectl.list)"
         else
             verbose "${SUDO} rm -f /etc/apt/sources.list.d/kubernetes.list /etc/apt/keyrings/kubernetes-apt-keyring.gpg"
             ${SUDO} rm -f /etc/apt/sources.list.d/kubernetes.list /etc/apt/keyrings/kubernetes-apt-keyring.gpg || return 1
@@ -3634,11 +3639,11 @@ codex_caveman_update() {
     local npx_cmd=("npx" "-y")
     [ -n "${SUDO_USER}" ] && npx_cmd=("sudo" "-n" "-u" "${CURRENT_USER_NAME}" "env" "PATH=${PATH}" "HOME=${CURRENT_USER_HOME}" "npx" "-y")
     if (cd /tmp && "${npx_cmd[@]}" skills list -g 2>/dev/null) | grep -qiw caveman; then
-        echo "${APP_NAME}: the caveman skill of codex is installed" 1>&2
+        log_info "${APP_NAME}: the caveman skill of codex is installed"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would install the caveman skill for codex (npx skills add JuliusBrussee/caveman -a codex -g)" 1>&2
+        log_info "Would install the caveman skill for codex (npx skills add JuliusBrussee/caveman -a codex -g)"
         return 0
     fi
     verbose "${npx_cmd[*]} skills add JuliusBrussee/caveman -a codex -g -y"
@@ -3677,15 +3682,15 @@ software-435-chatgpt@agents@gui() {
         | awk '$1 == "installed" { print $2 }')"
     [ -z "${installed_version}" ] && installed_version="<unknown>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: ChatGPT ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: ChatGPT ${installed_version} is up to date"
     elif [ "${installed_version}" != "<unknown>" ] && dpkg --compare-versions "${installed_version}" gt "${version}"; then
         # the apt repo the package adds may be ahead of the latest download
-        echo "${APP_NAME}: ChatGPT ${installed_version} is newer than the latest download ${version}" 1>&2
+        log_info "${APP_NAME}: ChatGPT ${installed_version} is newer than the latest download ${version}"
     elif [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}" 1>&2
+        log_info "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}"
         echo -e "NAME\tCURRENT\tUPDATE\nChatGPT\t${installed_version}\t${version}" | column -t -s $'\t'
     else
-        echo "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}" 1>&2
+        log_info "${APP_NAME}: Update available for ChatGPT ${installed_version} -> ${version}"
         chatgpt_deb_file_path="$(mktemp --suffix ".deb")" || return 1
         if ! curl_retry -fL "${chatgpt_deb_url}" -o "${chatgpt_deb_file_path}"; then
             error "Failed to download latest version of ChatGPT from ${chatgpt_deb_url}"
@@ -3721,7 +3726,7 @@ software-445-ollama@dev() {
     installed_version="$(ollama --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -1)"
     [ -z "${installed_version}" ] && installed_version="<none>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: ollama ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: ollama ${installed_version} is up to date"
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
@@ -3807,9 +3812,9 @@ aws_config_update() {
                /^attribute\.endpoint = / { e = substr($0, 22) }
                END { if (p != "") print p "\t" e }' | sort -u)"
     if [ -z "${items}" ]; then
-        echo "${APP_NAME}: no AWS access keys in the keyring yet, store each profile once with:" 1>&2
-        echo "  jq -nc '{Version: 1, AccessKeyId: env.AWS_ACCESS_KEY_ID, SecretAccessKey: env.AWS_SECRET_ACCESS_KEY}' \\" 1>&2
-        echo "    | secret-tool store --label=\"aws PROFILE\" service aws profile PROFILE endpoint URL" 1>&2
+        log_info "${APP_NAME}: no AWS access keys in the keyring yet, store each profile once with:"
+        log_info "  jq -nc '{Version: 1, AccessKeyId: env.AWS_ACCESS_KEY_ID, SecretAccessKey: env.AWS_SECRET_ACCESS_KEY}' \\"
+        log_info "    | secret-tool store --label=\"aws PROFILE\" service aws profile PROFILE endpoint URL"
         return 0
     fi
     while IFS=$'\t' read -r profile endpoint; do
@@ -3820,7 +3825,7 @@ aws_config_update() {
             value="$(${SUDO_USER} env AWS_CONFIG_FILE="${file}" aws configure get --profile "${profile}" "${key}" 2>/dev/null)"
             [ "${value}" = "${wanted}" ] && continue
             if [ "${dry_run}" -eq 1 ]; then
-                echo "Would set ${key} of the AWS profile ${profile} in ${file}" 1>&2
+                log_info "Would set ${key} of the AWS profile ${profile} in ${file}"
                 continue
             fi
             verbose "aws configure set --profile ${profile} ${key} ${wanted}"
@@ -3828,7 +3833,7 @@ aws_config_update() {
                 || return 1
         done
     done <<< "${items}"
-    echo "${APP_NAME}: AWS profiles from the keyring: ${items//$'\n'/ }" 1>&2
+    log_info "${APP_NAME}: AWS profiles from the keyring: ${items//$'\n'/ }"
 }
 
 software-460-aws-v1@dev() {
@@ -3889,7 +3894,7 @@ software-494-sftpgo@dev() {
         || systemctl is-active --quiet sftpgo.service 2>/dev/null \
         || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would stop and disable the service sftpgo.service" 1>&2
+        log_info "Would stop and disable the service sftpgo.service"
         return 0
     fi
     verbose "${SUDO} systemctl disable --now sftpgo.service"
@@ -3903,7 +3908,7 @@ software-495-r-quick-share@desktop@gui() {
     # started at login, so the phone finds it
     [ -f "${autostart}" ] && return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would start RQuickShare at login (${autostart})" 1>&2
+        log_info "Would start RQuickShare at login (${autostart})"
         return 0
     fi
     ${SUDO_USER} mkdir -p "$(dirname "${autostart}")" || return 1
@@ -3962,7 +3967,7 @@ software-550-go@dev() {
     installed_version="$(head -n 1 "${go_root}/VERSION" 2>/dev/null)"
     [ -z "${installed_version}" ] && installed_version="<none>"
     if [ "${version}" = "${installed_version}" ]; then
-        echo "${APP_NAME}: Go ${installed_version} is up to date" 1>&2
+        log_ok "${APP_NAME}: Go ${installed_version} is up to date"
         return 0
     fi
 
@@ -3976,7 +3981,7 @@ software-550-go@dev() {
     staging_dir="$(${SUDO_USER} mktemp -d "${CURRENT_USER_HOME}/.local/.go-XXXXXX")" || return 1
     trap '${SUDO_USER} rm -rf "${staging_dir}"; trap - RETURN' RETURN
 
-    echo "${APP_NAME}: Installing Go ${installed_version} -> ${version}..." 1>&2
+    log_info "${APP_NAME}: Installing Go ${installed_version} -> ${version}..."
     verbose "curl -fsSL ${go_dl_url}/${file_name} | ${SUDO_USER} tee ${staging_dir}/${file_name}"
     curl_retry -fsSL "${go_dl_url}/${file_name}" | ${SUDO_USER} tee "${staging_dir}/${file_name}" > /dev/null || return 1
     if [ "$(sha256sum "${staging_dir}/${file_name}" | cut -d' ' -f1)" != "${sha256}" ]; then
@@ -4006,7 +4011,7 @@ software-551-go-auth-glab@dev@mw() {
     needs go "${go_cmd}" || return $(( $? == 3 ? 0 : 1 ))
     needs glab || return $(( $? == 3 ? 0 : 1 ))
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not configuring the GOAUTH of Go (--no-config)" 1>&2
+        log_info "${APP_NAME}: not configuring the GOAUTH of Go (--no-config)"
         return 0
     fi
     local helper current wanted
@@ -4017,7 +4022,7 @@ software-551-go-auth-glab@dev@mw() {
     wanted="${helper};netrc"
     current="$(${SUDO_USER} "${go_cmd}" env GOAUTH)" || return 1
     if [ "${current}" = "${wanted}" ]; then
-        echo "${APP_NAME}: GOAUTH of Go is ${wanted}" 1>&2
+        log_info "${APP_NAME}: GOAUTH of Go is ${wanted}"
         return 0
     fi
     if [ -n "${current}" ] && [ "${current}" != "netrc" ]; then
@@ -4025,7 +4030,7 @@ software-551-go-auth-glab@dev@mw() {
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would run go env -w GOAUTH=${wanted}" 1>&2
+        log_info "Would run go env -w GOAUTH=${wanted}"
         return 0
     fi
     verbose "${SUDO_USER:+${SUDO_USER} }go env -w GOAUTH=${wanted}"
@@ -4042,12 +4047,12 @@ software-552-netrchy@dev@mw() {
     completion_update netrchy netrchy completion bash || return 1
     needs glab || return $(( $? == 3 ? 0 : 1 ))
     if [ "${no_config}" -eq 1 ]; then
-        echo "${APP_NAME}: not setting up the netrchy service (--no-config)" 1>&2
+        log_info "${APP_NAME}: not setting up the netrchy service (--no-config)"
         return 0
     fi
     # a dry run does not install netrchy
     if [ "${dry_run}" -eq 1 ] && ! ${SUDO_USER} which netrchy > /dev/null 2>&1; then
-        echo "Would run netrchy install" 1>&2
+        log_info "Would run netrchy install"
         return 0
     fi
     # systemctl --user talks to the user's session
@@ -4094,7 +4099,7 @@ software-565-rustup@dev() {
     fi
     needs packages curl || return $(( $? == 3 ? 0 : 1 ))
     if [ "${dry_run}" -eq 1 ]; then
-        echo "Would install rustup and the stable toolchain into ${CURRENT_USER_HOME}/.cargo" 1>&2
+        log_info "Would install rustup and the stable toolchain into ${CURRENT_USER_HOME}/.cargo"
         return 0
     fi
     # ~/.profile and ~/.bashrc already source ~/.cargo/env
@@ -4135,7 +4140,7 @@ EOF
 )" || return 1
     [ -n "${merged}" ] || return 0
     if [ "${dry_run}" -eq 1 ]; then
-        echo "${APP_NAME}: would remove the cwd segment from ${config}" 1>&2
+        log_info "${APP_NAME}: would remove the cwd segment from ${config}"
         return 0
     fi
     verbose "remove the cwd segment from ${config}"
@@ -4295,11 +4300,9 @@ if [ "${EUID}" -eq 0 ] && [ "${SUDO_UID:-}" != "${CURRENT_USER_ID}" ]; then
     # take package URLs from a different user's writable settings.
     UPDATER_CONFIG=/etc/cli-helpers/updater.conf
 fi
-local_config_library="$(dirname "$(readlink -f "${0}")")/lib/cli-helpers/local-config"
-[ -r "${local_config_library}" ] || local_config_library="/usr/local/lib/cli-helpers/local-config"
+local_config_library="$_cli_log_dir/local-config"
 . "${local_config_library}"
-curl_library="$(dirname "$(readlink -f "${0}")")/lib/cli-helpers/lib-curl"
-[ -r "${curl_library}" ] || curl_library="/usr/local/lib/cli-helpers/lib-curl"
+curl_library="$_cli_log_dir/lib-curl"
 . "${curl_library}" || fail "Failed to load ${curl_library}"
 
 
@@ -4312,14 +4315,14 @@ if [ "${dry_run}" -eq 0 ]; then
     if is_interactive; then
         exec 1> >(${SUDO_USER} tee -a "${LOGFILE_PATH}")
         exec 2> >(${SUDO_USER} tee -a "${LOGFILE_PATH}" 1>&2)
-        echo "Running ${APP_NAME} in interactive mode..." 1>&2
+        log_info "Running ${APP_NAME} in interactive mode..."
     else
         exec 1> >(${SUDO_USER} tee -a "${LOGFILE_PATH}" &>/dev/null)
         exec 2>&1
     fi
 else
     UPDATE_MESSAGE="Checking %PKGNAME% upgrade"
-    echo "Running ${APP_NAME} in dry-run mode..." 1>&2
+    log_info "Running ${APP_NAME} in dry-run mode..."
 fi
 
 # node and npm may only be available through nvm
@@ -4331,4 +4334,4 @@ if [ "${update_failed}" -ne 0 ]; then
     fail "One or more updates failed"
 fi
 
-echo "${APP_NAME}: Done" 1>&2
+log_info "${APP_NAME}: Done"
