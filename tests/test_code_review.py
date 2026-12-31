@@ -2402,6 +2402,7 @@ def test_auto_single_round(resume_request, monkeypatch, outcome):
         assert (repo / "approved").read_text() == head
     if outcome == "findings":
         assert "Posted " in output
+        assert "Approval skipped" in output and "review has findings" in output
         assert (repo / "questions").read_text().splitlines() == ["Continue Auto for another 1 round?"]
     else:
         assert not (repo / "questions").exists()
@@ -2581,6 +2582,49 @@ def test_auto_conflicting_thread_actions(tmp_path, case):
         assert len(prompts) == 2
 
 
+@pytest.mark.parametrize("case", ["empty", "no_action", "unanswered", "uncertain", "findings", "reply"])
+def test_auto_rechecks_followup_on_resolved_thread(tmp_path, case):
+    request = PullRequest("gitlab", "example", "team/repo", "1", URL)
+    root = dict(id=10, thread=10, discussion_id="discussion10", resolved=True, body="Issue")
+    other = dict(root, id=20, thread=20, discussion_id="discussion20")
+    notes = [root, dict(root, id=11, body="Incomplete fix"), other]
+    state = dict(watch.initial_state(request, "b"*40, None), threads=request.threads(notes),
+                 followups={"10": 11}, reviewed=True)
+    # A reply on a different resolved thread must not clear this follow-up.
+    notes.append(dict(other if case == "unanswered" else root, id=21, body="Fixed now"))
+    data = dict(snapshot(), existing_comments=notes)
+    with patch.object(request, "poll", return_value=(HEAD, request.threads(notes))):
+        batch = watch.wait_for_activity(request, state, print, Clock())
+    assert batch["followups"] == {"10": 11}
+    path = tmp_path / "watch-state.json"
+    watch.save(path, state)
+    watch.save(tmp_path / "watch-batch.json", batch)
+    watch.save(tmp_path / "context.json", dict(codex_review="Previous finding"))
+    actions = []
+    if case in ("no_action", "uncertain"):
+        actions.append(dict(action=case, root="10"))
+    if case == "reply":
+        actions.append(dict(action="reply", root="10", evidence="Missing check", prose="Problem bleibt."))
+    plan = dict(head_sha=HEAD, complete=True, actions=actions)
+    latest = dict(data, existing_comments=notes + [dict(root, id=22, body="Problem bleibt.")])
+    messages = []
+    with patch.object(watch, "check_checkout"), patch.object(request, "own_threads", return_value=["10"]), \
+            patch.object(request, "snapshot", side_effect=[data, data, data, latest]), \
+            patch.object(request, "resolve") as resolve, patch.object(request, "reply", return_value=22):
+        watch.process_update(tmp_path, request, None, messages.append)
+        (tmp_path / "watch-full.json").replace(tmp_path / "reviewed-request.json")
+        watch.save(tmp_path / "context.json", dict(outcome="findings" if case == "findings" else "clean"))
+        ready = watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, messages.append)
+        resolve.assert_not_called()
+    assert ready == (case in ("empty", "no_action"))
+    saved = json.loads(path.read_text())
+    assert saved["followups"] == ({} if ready else {"10": 22 if case == "reply" else 11})
+    if ready:
+        assert "No changes to publish." in messages
+    else:
+        assert any("Approval skipped" in m and "10" in m for m in messages)
+
+
 @pytest.mark.parametrize("case", ["open", "uncertain", "other", "stale", "failure"])
 def test_auto_approval_blockers(tmp_path, case):
     request = PullRequest("gitlab", "example", "team/repo", "1", URL)
@@ -2601,5 +2645,10 @@ def test_auto_approval_blockers(tmp_path, case):
             with pytest.raises(ValueError, match="another reviewer|Incomplete"):
                 watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, print)
         else:
-            assert not watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, print)
+            messages = []
+            assert not watch.auto_act(tmp_path, request, HEAD, "full", lambda _: plan, messages.append)
+            if case == "open":
+                assert "open threads (10)" in messages[-1]
+            if case == "uncertain":
+                assert "uncertain" in messages[-1]
         resolve.assert_not_called()
