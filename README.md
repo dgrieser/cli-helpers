@@ -79,6 +79,9 @@ sudo make uninstall           # remove installed files
 make list-install             # show install destinations
 ```
 
+Both install targets check for the latest stable [cli-notice](#shared-notices-for-bash-and-python)
+release. Use `NOTICE_OFFLINE=1` to skip this network check.
+
 To install without `sudo` afterwards, run `sudo make setup-dirs` once: it creates the install folders (`BINDIR`,
 `LIBDIR`, `PYTHONDIR`, the completions folder) owned by `root:<your group>` and group-writable, and does the same for
 the system completions folder `/usr/share/bash-completion/completions` (`SYSTEM_COMPLETIONSDIR`). The group is the
@@ -1227,25 +1230,32 @@ vish /usr/local/bin/some-command
 
 ### Shared notices for Bash and Python
 
-`vim-fzf` and `chrome-profile` use the shared renderer from
-[cli-kit v0.18.0](https://github.com/mittwald/cli-kit/releases/tag/v0.18.0)
-when installed. Both keep their usual diagnostics if the renderer is missing
-or fails. Run `make notice` to download the platform archive and verify it
-against the [pinned checksums](lib/cli-helpers/cli-notice-v0.18.0.sha256).
-The normal install targets use the staged files and stay offline.
+`make install` and `make install-links` check GitHub for the latest stable
+[cli-kit release](https://github.com/mittwald/cli-kit/releases/latest).
+An intact, current installation needs just the release check. The installer
+leaves the notice files and links untouched. When a new release is available,
+it verifies the platform archive's SHA-256 checksum before replacing the
+renderer, license and Bash and Python bindings together. A local record of
+their hashes lets the installer check them without running the binary.
+Switching between copies and links reuses the newest local release.
 
 ```bash
-make notice
-make install  # or make install-links
+make install                         # check for updates and install copies
+make install-links                   # check for updates and link to this checkout
+make install NOTICE_OFFLINE=1        # reuse existing files without checking GitHub
+make notice                          # update just the checkout
 ```
 
-To select another release, set `NOTICE_VERSION` to its exact tag. To use a
-local archive, set `NOTICE_ARCHIVE` to its path. In either case the installer
-uses the `checksums.txt` published alongside that archive.
+Set `NOTICE_VERSION` to an exact tag to bypass the latest-release check, or
+set `NOTICE_ARCHIVE` to the path of a trusted local archive with its matching
+`checksums.txt` alongside it. Downloads use the release's `checksums.txt` or
+the [pinned checksums](lib/cli-helpers/cli-notice-v0.18.0.sha256) for v0.18.0.
+When offline or if GitHub is unreachable during an automatic check, the
+installer uses the newest release in the checkout or installation. With no
+local release it skips notices. A checksum mismatch stops installation.
 
-`make notice` verifies SHA-256 and stages the executable, license and both
-bindings together in `lib/cli-helpers`. It needs Python 3 and no Go toolchain.
-Use the archive only from a trusted source. The checksum detects corruption.
+`vim-fzf` and `chrome-profile` keep their usual diagnostics if the renderer
+is missing or fails. The installer needs Python 3 and no Go toolchain.
 The first log call starts a private renderer that the script reuses for
 subsequent messages. Output goes to stderr.
 

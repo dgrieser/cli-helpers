@@ -1,39 +1,76 @@
-"""Install a verified cli-kit release into the checkout for make install."""
+"""Install the latest stable cli-notice archive or a requested version."""
+import argparse
 import hashlib
+from http.client import HTTPException
 import io
+import json
 import os
 from pathlib import Path
 import platform
 import re
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 
-DEFAULT_VERSION = "v0.18.0"
+HERE = Path(__file__).resolve().parent
+LATEST = "https://api.github.com/repos/mittwald/cli-kit/releases/latest"
+PINNED = "v0.18.0"
+FILES = ("cli-notice.LICENSE", "lib-notice", "cli_notice.py", "cli-notice")
+RECEIPT = ".cli-notice-release"
+STABLE = r"v[0-9]+\.[0-9]+\.[0-9]+"
 
 
-def release():
-    version = os.getenv("NOTICE_VERSION")
-    archive = os.getenv("NOTICE_ARCHIVE")
-    if archive and version:
-        raise SystemExit("Set either NOTICE_VERSION=vX.Y.Z or NOTICE_ARCHIVE=/path/to/cli-notice-....tar.gz")
+def platform_suffix():
     system = platform.system().lower()
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "armv7"}.get(machine, machine)
-    suffix = f"-{system}-{arch}.tar.gz"
-    if archive:
-        path = Path(archive)
-        if not path.name.startswith("cli-notice-") or not path.name.endswith(suffix):
-            raise SystemExit(f"Expected a cli-notice archive ending in {suffix}")
-        return path.name, path.read_bytes(), path.with_name("checksums.txt").read_text()
-    version = version or DEFAULT_VERSION
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
-        raise SystemExit("Expected a release tag such as v1.2.3")
+    return f"-{system}-{arch}.tar.gz"
+
+
+def fingerprint(directory):
+    # Hash the four fixed-size SHA-256 digests in FILES order. A missing or
+    # changed binding invalidates the package even if the executable is intact.
+    hashes = (hashlib.sha256((directory / name).read_bytes()).digest() for name in FILES)
+    return hashlib.sha256(b"".join(hashes)).hexdigest()
+
+
+def installed_version(directory, suffix):
+    if not os.access(directory / "cli-notice", os.X_OK) or not all((directory / f).is_file() for f in FILES):
+        return None
+    # Never run an existing executable during a privileged install. The first
+    # release predates receipts, so recognize its verified payloads as well.
+    manifest = directory / RECEIPT
+    if not manifest.is_file():
+        manifest = HERE / f"cli-notice-{PINNED}.files"
+    try:
+        digest = fingerprint(directory)
+        for line in manifest.read_text().splitlines():
+            fields = line.split()
+            if (len(fields) == 2 and fields[0] == digest
+                    and fields[1].startswith("cli-notice-") and fields[1].endswith(suffix)):
+                return "v" + fields[1].removeprefix("cli-notice-").removesuffix(suffix)
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
+def latest_version():
+    with urlopen(LATEST, timeout=10) as response:
+        release = json.load(response)
+    tag = release.get("tag_name") if isinstance(release, dict) else None
+    if (not isinstance(tag, str) or not re.fullmatch(STABLE, tag)
+            or release.get("draft") or release.get("prerelease")):
+        raise ValueError("invalid latest stable release")
+    return tag
+
+
+def download(version, suffix):
     name = f"cli-notice-{version[1:]}{suffix}"
     base = f"https://github.com/mittwald/cli-kit/releases/download/{version}/"
-    if version == DEFAULT_VERSION:
-        checksums = Path(__file__).with_name(f"cli-notice-{version}.sha256").read_text()
+    if version == PINNED:
+        checksums = (HERE / f"cli-notice-{version}.sha256").read_text()
     else:
         with urlopen(base + "checksums.txt", timeout=30) as response:
             checksums = response.read().decode()
@@ -41,27 +78,129 @@ def release():
         return name, response.read(), checksums
 
 
-def main():
-    name, data, checksums = release()
+def unpack(directory, name, data, checksums):
     digest = hashlib.sha256(data).hexdigest()
     if not any(line.split() == [digest, name] for line in checksums.splitlines()):
         raise SystemExit(f"Missing or mismatched SHA-256 checksum for {name}")
 
-    directory = Path(__file__).resolve().parent
-    with TemporaryDirectory(dir=directory) as tmp, tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-        # Copy only the expected regular files. Never follow links from the archive.
-        files = []
-        for source in ("LICENSE", "lib-notice", "cli_notice.py", "cli-notice"):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        for filename in FILES:
+            source = "LICENSE" if filename == "cli-notice.LICENSE" else filename
             member = archive.getmember(source)
             if not member.isfile():
                 raise SystemExit(f"Expected a regular file for {source}")
-            dest = Path(tmp) / ("cli-notice.LICENSE" if source == "LICENSE" else source)
+            dest = directory / filename
             dest.write_bytes(archive.extractfile(member).read())
-            dest.chmod(0o755 if source == "cli-notice" else 0o644)
-            files.append(dest)
-        for file in files:
-            file.replace(directory / file.name)
-    print(f"Staged {name}")
+            dest.chmod(0o755 if filename == "cli-notice" else 0o644)
+    (directory / RECEIPT).write_text(f"{fingerprint(directory)} {name}\n")
+
+
+def publish(source, destination, links=False):
+    """Replace only changed files, keeping correct copies and links intact."""
+    if source == destination and links:
+        return
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in (*FILES, RECEIPT):
+        src, dst = source / name, destination / name
+        if name == RECEIPT and not src.is_file():
+            if dst.is_symlink() or dst.exists():
+                dst.unlink()
+            continue
+        if links:
+            if dst.is_symlink() and dst.readlink() == src:
+                continue
+        elif (not dst.is_symlink() and dst.is_file() and dst.read_bytes() == src.read_bytes()
+              and os.access(dst, os.X_OK) == os.access(src, os.X_OK)):
+            continue
+        with TemporaryDirectory(dir=destination) as tmp:
+            staging = Path(tmp) / name
+            if links:
+                staging.symlink_to(src)
+            else:
+                staging.write_bytes(src.read_bytes())
+                staging.chmod(0o755 if name == "cli-notice" else 0o644)
+            staging.replace(dst)
+
+
+def release_key(version):
+    # Automatic updates compare stable releases numerically. A local snapshot
+    # can still be used offline when neither location has a stable version.
+    if version and re.fullmatch(STABLE, version):
+        return tuple(map(int, version[1:].split(".")))
+    return (0,) if version else ()
+
+
+def unpack_to(payload, target):
+    target.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target) as tmp:
+        unpack(Path(tmp), *payload)
+        publish(Path(tmp), target)
+    print(f"Installed {payload[0]} in {target}")
+
+
+def update(version, suffix, destination, target):
+    staged = installed_version(HERE, suffix)
+    installed = installed_version(destination, suffix) if destination else None
+    local = max(staged, installed, key=release_key)
+    offline = os.getenv("NOTICE_OFFLINE") == "1"
+    wanted = version or local
+    payload = None
+    try:
+        if not version and not offline:
+            wanted = max(local, latest_version(), key=release_key)
+        if wanted not in (staged, installed):
+            if offline:
+                raise SystemExit(f"cli-notice {wanted} is unavailable offline")
+            payload = download(wanted, suffix)
+    except (OSError, ValueError, HTTPException) as exc:
+        if not destination or version:
+            raise SystemExit(f"Cannot fetch cli-notice: {exc}") from exc
+        print(f"Warning: cannot update cli-notice: {exc}", file=sys.stderr)
+        wanted = local
+
+    if not wanted:
+        if not destination:
+            raise SystemExit("No staged cli-notice release available offline")
+        return False
+    if payload:
+        unpack_to(payload, target)
+    elif target == HERE:
+        if staged != wanted:
+            publish(destination, HERE)
+    elif installed != wanted:
+        publish(HERE, target)
+    elif any((target / name).is_symlink() for name in (*FILES, RECEIPT)):
+        # Converting links to copies can reuse the files they already point to.
+        publish(target, target)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--install", type=Path)
+    modes.add_argument("--install-links", type=Path)
+    parser.add_argument("--stage", action="store_true", help="also stage files for an explicit make notice")
+    args = parser.parse_args()
+    destination = args.install or args.install_links
+    version = os.getenv("NOTICE_VERSION")
+    archive = os.getenv("NOTICE_ARCHIVE")
+    if archive and version:
+        raise SystemExit("Set only one of NOTICE_VERSION and NOTICE_ARCHIVE")
+    if version and not re.fullmatch(STABLE + r"(?:-[A-Za-z0-9.-]+)?", version):
+        raise SystemExit("Expected a release tag such as v1.2.3")
+    suffix = platform_suffix()
+    # A copy install can run under sudo or from a read-only checkout.
+    target = args.install if args.install and not args.stage else HERE
+    if archive:
+        path = Path(archive)
+        if not path.name.startswith("cli-notice-") or not path.name.endswith(suffix):
+            raise SystemExit(f"Expected a cli-notice archive ending in {suffix}")
+        unpack_to((path.name, path.read_bytes(), path.with_name("checksums.txt").read_text()), target)
+    elif not update(version, suffix, destination, target):
+        return
+    if destination and target == HERE:
+        publish(HERE, destination, bool(args.install_links))
 
 
 if __name__ == "__main__":

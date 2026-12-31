@@ -47,7 +47,7 @@ def test_install_regenerates_agent_instructions(tmp_path, target):
 
     dest = tmp_path / "stage"
     subprocess.run(["make", "-j2", target, f"DESTDIR={dest}", "PREFIX=/usr/local",
-                    "INSTALL_USER_ASSETS=0", "MODULES="], cwd=tmp_path, check=True)
+                    "INSTALL_USER_ASSETS=0", "MODULES=", "NOTICE_OFFLINE=1"], cwd=tmp_path, check=True)
 
     for path, agent in [("claude/CLAUDE.md", "Claude Code"), ("codex/AGENTS.md", "Codex")]:
         expected = f"Updated for {agent}\n"
