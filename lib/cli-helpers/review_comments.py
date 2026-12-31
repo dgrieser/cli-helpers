@@ -15,6 +15,7 @@ RETRY_SECONDS = 30
 TRANSIENT_ERROR = re.compile(
     r"\b(?:timeout|timed out|deadline exceeded|EOF|connection (?:reset|refused|closed|aborted)|"
     r"network is unreachable|no route to host|no such host|temporary failure in name resolution|"
+    r"server\s+misbehaving|"
     r"error connecting to|rate limit (?:already )?exceeded|exceeded a secondary rate limit|"
     r"too many requests|bad gateway|service unavailable|internal server error|"
     r"HTTP(?:/\d(?:\.\d)?)?\s+(?:408|429|5\d\d))\b", re.I)

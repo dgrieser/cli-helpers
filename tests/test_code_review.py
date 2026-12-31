@@ -1270,6 +1270,8 @@ def test_watch_withdrawn_reply_restarts_timer(old, remaining):
 
 
 @pytest.mark.parametrize("diagnostic", ["dial tcp 192.0.2.1:443: i/o timeout", "gh: error connecting to api.github.com",
+                                        'Get "https://gitlab.example/api/v4/projects/1/merge_requests/1":\n'
+                                        "  dial tcp: lookup gitlab.example on 127.0.0.53:53: server misbehaving.",
                                         "HTTP 502", "HTTP 429", "gh: API rate limit already exceeded (HTTP 403)",
                                         "gh: You have exceeded a secondary rate limit. Please wait. (HTTP 403)"])
 def test_watch_retries_read_failures_without_losing_baseline(capsys, diagnostic):
