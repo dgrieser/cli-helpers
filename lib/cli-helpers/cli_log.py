@@ -62,8 +62,21 @@ def roll_frame(message):
     return buffer.getvalue().splitlines()
 
 
+_updater = False
+
+
+def report_to_updater():
+    """Let updater render and log diagnostics. Keep stderr available for prompts."""
+    global _updater
+    _updater = True
+
+
 def _emit(level, message, prefix="", label=None):
     global _notice
+    if _updater:
+        # NUL-delimited fields keep newlines in messages and filenames intact.
+        print(level, str(message).replace("\0", ""), sep="\0", end="\0", flush=True)
+        return
     emit = getattr(_notice, level, None)
     padding = _label_padding(label) if label and level != "debug" else ""
     if emit is not None and _notice.available():
@@ -109,6 +122,10 @@ def info(message, *, label=None):
 
 def ok(message, *, label=None):
     _emit("ok", message, "OK: ", label)
+
+
+def unchanged(message):
+    _emit("unchanged" if _updater else "ok", message, "OK: ")
 
 
 def warn(message, *, label=None):

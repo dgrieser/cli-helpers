@@ -346,9 +346,12 @@ def main():
     parser.add_argument("--answers", required=True, help="the file that keeps the answers")
     parser.add_argument("--dry-run", action="store_true", help="only tell what would change")
     parser.add_argument("--no-input", action="store_true", help="never ask, even on a terminal")
+    parser.add_argument("--updater", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--default-model", metavar="PROVIDER/MODEL",
                         help="made the default model where the config has none, once it is set up")
     args = parser.parse_args()
+    if args.updater:
+        cli_log.report_to_updater()
 
     try:
         config = read_config(args.config)
@@ -447,7 +450,9 @@ def main():
     if changes:
         write_json(args.config, config)
         for change in changes:
-            cli_log.info(f"opencode-mittwald-models: {change}")
+            cli_log.info(change if args.updater else f"opencode-mittwald-models: {change}")
+    elif args.updater:
+        cli_log.unchanged(f"The mittwald models in {args.config} are up to date")
     else:
         cli_log.info(f"opencode-mittwald-models: the mittwald models in {args.config} are up to date")
     if answers != saved:

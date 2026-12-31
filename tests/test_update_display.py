@@ -19,12 +19,18 @@ def commands(tmp_path):
         pytest.skip("requires cli-notice with rolling windows")
     lib = tmp_path / "lib/cli-helpers"
     lib.mkdir(parents=True)
-    for name in ("lib-notice", "cli-notice"):
+    for name in ("lib-notice", "cli-notice", "cli_notice.py"):
         shutil.copy(renderer / name, lib)
-    for name in ("lib-log", "lib-curl", "local-config"):
+    for name in ("lib-log", "lib-curl", "local-config", "config-merge", "cli_log.py"):
         shutil.copy(LIB / name, lib)
-    shutil.copy(ROOT / "install-git-release", tmp_path)
+    installer = tmp_path / "install-git-release"
+    installer.write_text((ROOT / installer.name).read_text().replace(
+        'INSTALL_PATH="/usr/local/bin"', 'INSTALL_PATH="$HOME"'))
+    installer.chmod(0o755)
     updater = (ROOT / "updater").read_text().replace('/var/log/${APP_NAME}.log', '${HOME}/update.log')
+    updater = updater.replace("/usr/local/lib/cli-helpers", str(lib))
+    updater = updater.replace("/usr/share/bash-completion/completions", str(tmp_path / "completions"))
+    (tmp_path / "completions").mkdir()
     assert '/var/log/' not in updater.split('LOGFILE_PATH="')[1].split('"')[0]
     (tmp_path / "updater").write_text(updater)
     (tmp_path / "update.log").touch()
@@ -51,6 +57,26 @@ def commands(tmp_path):
         exe.write_text("#!/bin/bash\n" + body + "\n")
         exe.chmod(0o755)
     return tmp_path
+
+
+@pytest.fixture
+def claude(commands):
+    settings = commands / ".claude/settings.json"
+    settings.parent.mkdir()
+    settings.write_text('{"env":{"WAYLAND_DISPLAY":"wayland-1"},"model":"opus"}')
+    shipped = commands / "lib/cli-helpers/claude"
+    shipped.mkdir()
+    (shipped / "settings.json").write_text('{}')
+    for name, body in {
+        "systemctl": 'echo "WAYLAND_DISPLAY=${DISPLAY_NAME:-wayland-1}"',
+        "curl": 'while [ "$1" != -o ]; do shift || exit 1; done; echo : > "$2"',
+        ".local/bin/claude": 'echo "[]"',
+    }.items():
+        exe = commands / name
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("#!/bin/bash\n" + body + "\n")
+        exe.chmod(0o755)
+    return commands
 
 
 def run(root, command, **settings):
@@ -108,6 +134,72 @@ def test_update_sources_and_nested_installer(commands):
         assert action in log and action in output
     assert "4 completed" in log and "Artifact" in log and "\033" not in log
     assert "  + installed" in ANSI.sub("", output)
+    assert " Artifact  tool-linux-amd64.deb" in ANSI.sub("", output)
+    assert "Install with apt" in log and "Install with apt" not in output
+    assert "0 failed" not in output and "0 skipped" not in output
+
+
+def test_nested_release_preview_keeps_one_heading(commands):
+    (commands / "dpkg-deb").write_text(
+        '#!/bin/bash\ncase "$3" in Package) echo tool;; Version) echo 1.2.3;; esac\n')
+    rc, output = run(commands, "bash updater --dry-run dive")
+    assert rc == 0 and "Release preview" not in output
+    assert " Version   tool · (not installed) → 1.2.3" in ANSI.sub("", output)
+    assert not (commands / "update.log").read_text()
+
+
+def test_nested_release_details_follow_custom_padding(commands):
+    rc, output = run(commands, "bash updater --verbose dive", CLI_NOTICE_PADDING="2,3")
+    assert rc == 0, output
+    display = ANSI.sub("", output)
+    assert "  1/1         dive" in display
+    assert "  Artifact    tool-linux-amd64.deb" in display
+    assert "  Package     Install with apt" in display
+    assert "  Ready       dive · package installed" in display
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_claude_settings_and_display_report_once(claude, verbose):
+    rc, output = run(claude, "bash updater claude" + (" --verbose" if verbose else ""))
+    assert rc == 0, output
+    log = (claude / "update.log").read_text()
+    message = f"{claude}/.claude is up to date"
+    assert log.count(message) == 1 and "\033" not in log
+    display = ANSI.sub("", output)
+    assert display.count(message) == int(verbose)
+    assert " 1/1       claude" in display
+    assert " OK " not in display and " INFO " not in display
+
+
+def test_plain_claude_preview_reports_directory_once(claude):
+    rc, output = run(claude, "bash updater --dry-run claude", NO_COLOR="1")
+    assert rc == 0 and "\033" not in output
+    assert output.count(".claude is up to date") == 1
+
+
+@pytest.mark.parametrize("theme,column", [("badge", 15), ("line", 13)])
+def test_changed_display_alignment_and_preview(claude, theme, column):
+    settings = claude / ".claude/settings.json"
+    original = settings.read_text()
+    options = dict(CLI_NOTICE_THEME=theme, CLI_NOTICE_LABEL_WIDTH="12", DISPLAY_NAME="wayland-2")
+    rc, output = run(claude, "bash updater --dry-run claude", **options)
+    assert rc == 0 and settings.read_text() == original
+    assert ANSI.sub("", output).count(".claude is up to date") == 1
+    assert "Would update" in output and "WAYLAND_DISPLAY" in output
+    rc, output = run(claude, "bash updater claude", **options)
+    assert rc == 0 and "wayland-2" in settings.read_text()
+    rows = ANSI.sub("", output).splitlines()
+    for label, value in (("1/1", "claude"), ("Config", "Updating"), ("Done", "1 completed"), ("Log", "/")):
+        row = next(r for r in rows if r.lstrip().startswith(label + " "))
+        assert row.index(value) == column, row
+
+
+def test_helper_failure_reaches_summary_and_log(claude):
+    (claude / ".claude/settings.json").write_text("{")
+    rc, output = run(claude, "bash updater claude")
+    log = (claude / "update.log").read_text()
+    assert rc == 1 and "1 failed" in output, output
+    assert "ERROR" in output and "ERROR" in log and "\033" not in log
 
 
 def test_release_installer(commands):

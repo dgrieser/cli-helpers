@@ -2992,13 +2992,15 @@ headless || echo "a desktop is installed"
 ### `updater`
 Updates a selectable set of system packages, desktop applications, and CLI tools using their appropriate package managers, vendor repositories, install scripts, or Git releases. With no software arguments, it processes every supported type except entries explicitly disabled in the script.
 
-In an interactive terminal, the current step and final totals use pastel
-badges. Each package command displays its last ten lines in an indented,
-muted window. Success clears the window. Failure keeps the tail visible.
-`--verbose` also prints the commands being run. Normal updates keep a plain
-log in `/var/log/updater.log`, including package lines that scrolled away.
-Dry runs leave version comparisons and proposed changes on screen.
-Redirected streams, CI,
+In an interactive terminal, numbered pastel badges mark each tool. Package
+names, release files, versions and configuration changes line up below it.
+Each package command displays its last ten lines in a muted window. Success
+clears the window. Failure keeps the tail visible.
+
+Normal updates keep a plain log in `/var/log/updater.log`, including the full
+package output. Use `--verbose` to see commands, release selection details
+and unchanged settings on screen too. Dry runs leave version comparisons
+and proposed changes on screen. Redirected streams, CI,
 `TERM=dumb` and `NO_COLOR` disable the live display. Set `CLI_NOTICE_THEME`
 and `CLI_NOTICE_SCHEME` to change the defaults.
 

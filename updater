@@ -382,9 +382,10 @@ run_selected_software() {
 
     if log_pretty; then
         log_heading "Software updates"
-        local mode="Install"
+        local mode="Updating"
         [ "$dry_run" -eq 0 ] || mode="Preview"
         log_label info "$mode" "${#queue[@]} selected · ${PLATFORM}"
+        log_text ""
     fi
     for index in "${!queue[@]}"; do
         item="${queue[${index}]}"
@@ -404,7 +405,7 @@ run_selected_software() {
         if [ -n "${reason}" ]; then
             ((skipped+=1))
             if log_pretty; then
-                log_label warn Skipped "$step · " primary "$item" text " · $reason"
+                log_label warn "$step" "" primary "$item" text " · skipped · $reason"
             elif [ "$reason" = disabled ]; then
                 warning "${item} is disabled"
             elif [ -n "${software_needed[${item}]+ran}" ]; then
@@ -416,9 +417,7 @@ run_selected_software() {
         fi
 
         if log_pretty; then
-            local action=Updating
-            [ "$dry_run" -eq 0 ] || action=Checking
-            log_label info "$action" "$step · " primary "$item"
+            log_label info "$step" "" primary "$item"
         else
             echo 1>&2
             log_info "${APP_NAME}: ${UPDATE_MESSAGE//%PKGNAME%/${item}}"
@@ -449,11 +448,20 @@ run_selected_software() {
         fi
     done
     if log_pretty; then
-        local level=ok label=Done
-        if (( failed )); then level=error; label=Failed; fi
+        local level=ok label=Done total="$completed completed" elapsed=$((SECONDS-started))
+        (( skipped )) && total+=" · $skipped skipped"
+        if (( failed )); then
+            level=error
+            label=Failed
+            total+=" · $failed failed"
+        fi
+        local duration="${elapsed}s"
+        if (( elapsed >= 60 )); then
+            printf -v duration '%dm %02ds' "$((elapsed / 60))" "$((elapsed % 60))"
+        fi
         log_text ""
-        log_label "$level" "$label" "$completed completed · $skipped skipped · $failed failed · $((SECONDS-started))s"
-        [ "$dry_run" -ne 0 ] || log_text "           " path "$LOGFILE_PATH"
+        log_label "$level" "$label" "$total · " time "$duration"
+        [ "$dry_run" -ne 0 ] || log_update_detail Log path "$LOGFILE_PATH"
     fi
 }
 
@@ -681,7 +689,7 @@ apt_broken_sources() {
 apt_update() {
     local output status files file
     require_cmd apt-get || return 1
-    if log_pretty; then log_label info Sources "Refresh apt indexes"
+    if log_pretty; then log_update_detail Sources text "Refresh apt indexes"
     else log_info "${APP_NAME}: Updating sources..."; fi
     while true; do
         if log_pretty; then
@@ -1143,8 +1151,11 @@ claude_display_update() {
     [ "${dry_run}" -eq 1 ] && merge_args+=("--dry-run")
     tmp="$(${SUDO_USER} mktemp -d)" || return 1
     jq -n --arg display "${display}" '{env: {WAYLAND_DISPLAY: $display}}' | ${SUDO_USER} tee "${tmp}/settings.json" > /dev/null
+    # The main settings merge already reports this directory. Still show
+    # any actual change to the session's display, including in dry runs.
+    merge_args+=(--quiet-unchanged)
     verbose "${SUDO_USER:+${SUDO_USER} }${lib_dir}/config-merge ${merge_args[*]} ${tmp} ${CURRENT_USER_HOME}/.claude"
-    ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${tmp}" "${CURRENT_USER_HOME}/.claude"
+    log_update_helper Config ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${tmp}" "${CURRENT_USER_HOME}/.claude"
     status=$?
     ${SUDO_USER} rm -r -- "${tmp}"
     return "${status}"
@@ -1284,7 +1295,7 @@ config_update() {
     # a missing config file is copied, an existing one only gets the shipped
     # settings, entries, functions and variables merged in
     verbose "${SUDO_USER} ${lib_dir}/config-merge ${merge_args[*]} ${lib_dir}/${name} ${dst_dir}"
-    ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${lib_dir}/${name}" "${dst_dir}"
+    log_update_helper Config ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${lib_dir}/${name}" "${dst_dir}"
 }
 
 # config_link NAME DST_DIR [FILE...]: links the shipped config $(LIBDIR)/NAME into
@@ -1383,7 +1394,7 @@ config_link() {
     local merge_args=()
     [ "${dry_run}" -eq 1 ] && merge_args+=("--dry-run")
     verbose "${SUDO_USER:+${SUDO_USER} }${lib_dir}/config-merge ${merge_args[*]} ${tmp} ${dst_dir}"
-    ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${tmp}" "${dst_dir}"
+    log_update_helper Config ${SUDO_USER} "${lib_dir}/config-merge" "${merge_args[@]}" "${tmp}" "${dst_dir}"
     status=$?
     ${SUDO_USER} rm -r -- "${tmp}"
     return "${status}"
@@ -1598,7 +1609,7 @@ flatpak_update() {
     fi
     if [ "${dry_run}" -eq 0 ]; then
         if log_pretty && [[ -n $pkg ]]; then
-            log_label info Flatpak "" primary "$pkg" text "${remote:+ · $remote}"
+            log_update_detail Flatpak primary "$pkg" text "${remote:+ · $remote}"
         fi
         if [ -n "${pkg}" ]; then
             if [ -n "${ref_url}" ]; then
@@ -1788,7 +1799,7 @@ npm_update() {
             fi
         fi
         [ "${verbose}" -eq 1 ] && npm_args+=("--verbose")
-        log_pretty && log_label info npm "" primary "$pkg"
+        log_pretty && log_update_detail npm path "$pkg"
         [ "${verbose}" -eq 1 ] && log_trace "${sudo} npm ${npm_args[*]}"
         log_run ${sudo} npm "${npm_args[@]}"
     else
@@ -1865,10 +1876,12 @@ install_git_release() {
     done
     [ "${dry_run}" -eq 1 ] && install_git_args+=("--dry-run")
     [ "${dry_run}" -eq 0 ] && install_git_args+=("--yes")
-    if log_pretty && [[ -n $_log_copy ]]; then
+    if log_pretty; then
         # Restore the original terminal for the child to probe. Share the
         # already-open log pipe, never a path for a child to open as root.
-        UPDATER_LOG_FD="$_log_copy" install-git-release "$url" "${install_git_args[@]}" 1>&"$_log_stdout" 2>&"$_log_display"
+        # A preview still belongs to this step but has no log descriptor.
+        UPDATER_LOG_FD="$_log_copy" UPDATER_VERBOSE="$verbose" \
+            install-git-release "$url" "${install_git_args[@]}" 1>&"${_log_stdout:-1}" 2>&"$_log_display"
     else
         install-git-release "${url}" "${install_git_args[@]}"
     fi
@@ -3344,7 +3357,7 @@ opencode_mittwald_models_update() {
     [ "${dry_run}" -eq 1 ] && args+=("--dry-run")
     is_interactive || args+=("--no-input")
     verbose "${SUDO_USER} ${lib_dir}/opencode-mittwald-models ${args[*]}"
-    ${SUDO_USER} "${session_env[@]}" "${lib_dir}/opencode-mittwald-models" "${args[@]}"
+    log_update_helper Models ${SUDO_USER} "${session_env[@]}" "${lib_dir}/opencode-mittwald-models" "${args[@]}"
 }
 
 # opencode_auth_update: the API keys of opencode's providers, stored in the GNOME keyring
@@ -3380,7 +3393,8 @@ opencode_auth_update() {
             || return 1
     done <<< "${providers}"
     if [ "$(jq -S . <<< "${auth}")" = "$(jq -S . <<< "${updated}")" ]; then
-        log_ok "${APP_NAME}: ${file} is up to date"
+        if log_pretty; then log_update_note Auth path "$file" text " · up to date"
+        else log_ok "${APP_NAME}: ${file} is up to date"; fi
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
@@ -3713,7 +3727,8 @@ codex_caveman_update() {
     local npx_cmd=("npx" "-y")
     [ -n "${SUDO_USER}" ] && npx_cmd=("sudo" "-n" "-u" "${CURRENT_USER_NAME}" "env" "PATH=${PATH}" "HOME=${CURRENT_USER_HOME}" "npx" "-y")
     if (cd /tmp && "${npx_cmd[@]}" skills list -g 2>/dev/null) | grep -qiw caveman; then
-        log_info "${APP_NAME}: the caveman skill of codex is installed"
+        if log_pretty; then log_update_note Skill text "caveman · installed"
+        else log_info "${APP_NAME}: the caveman skill of codex is installed"; fi
         return 0
     fi
     if [ "${dry_run}" -eq 1 ]; then
@@ -3756,7 +3771,8 @@ software-435-chatgpt@agents@gui() {
         | awk '$1 == "installed" { print $2 }')"
     [ -z "${installed_version}" ] && installed_version="<unknown>"
     if [ "${version}" = "${installed_version}" ]; then
-        log_ok "${APP_NAME}: ChatGPT ${installed_version} is up to date"
+        if log_pretty; then log_update_detail Version secondary "$installed_version" text " · up to date"
+        else log_ok "${APP_NAME}: ChatGPT ${installed_version} is up to date"; fi
     elif [ "${installed_version}" != "<unknown>" ] && dpkg --compare-versions "${installed_version}" gt "${version}"; then
         # the apt repo the package adds may be ahead of the latest download
         log_info "${APP_NAME}: ChatGPT ${installed_version} is newer than the latest download ${version}"
@@ -4334,6 +4350,7 @@ while [ $# -gt 0 ]; do
 done
 
 log_updates_init
+_log_verbose=$verbose
 loggedin_id_name="$(loggedin --id-name)" || fail "Failed to run loggedin --id-name"
 CURRENT_USER_ID="$(echo "${loggedin_id_name}" | cut -d: -f1)"
 CURRENT_USER_NAME="$(echo "${loggedin_id_name}" | cut -d: -f2)"

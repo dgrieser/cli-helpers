@@ -1008,7 +1008,11 @@ def main():
     parser.add_argument("source", help="the shipped config directory")
     parser.add_argument("target", help="the config directory, e.g. ~/.config/yazi")
     parser.add_argument("-n", "--dry-run", action="store_true", help="only show what would change")
+    parser.add_argument("--quiet-unchanged", action="store_true", help="only report changes and problems")
+    parser.add_argument("--updater", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.updater:
+        cli_log.report_to_updater()
 
     if not os.path.isdir(args.source):
         fail(f"Config not found in {args.source}")
@@ -1046,8 +1050,8 @@ def main():
     if has_codex_rules and archive_legacy_codex_rules(args.target, args.dry_run):
         changed = True
 
-    if not changed:
-        cli_log.ok(f"{args.target} is up to date")
+    if not changed and not args.quiet_unchanged:
+        cli_log.unchanged(f"{args.target} is up to date")
 
 
 if __name__ == "__main__":

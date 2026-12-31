@@ -161,15 +161,27 @@ function abort() {
     exit 1
 }
 
+# The updater owns the step badge. Keep retrieval and extraction details
+# in its log while the selected artifact and installed version stay visible.
+release_step() {
+    if (( ! from_updater )); then
+        log_label "$@"
+    elif [[ $2 == Artifact || $2 == Version || $2 == Hook ]]; then
+        log_update_detail "$2" text "${@:3}"
+    else
+        log_update_note "$2" text "${@:3}"
+    fi
+}
+
 function success() {
     if ! log_pretty; then
         log_ok "Done"
     elif (( DRY_RUN )); then
-        log_label ok Checked "" primary "${project##*/}" text " · preview only"
+        release_step ok Checked "" primary "${project##*/}" text " · preview only"
     elif [[ -n $BINARY ]]; then
-        log_label ok Ready "" path "$target_path/$BINARY"
+        release_step ok Ready "" path "$target_path/$BINARY"
     else
-        log_label ok Ready "" primary "${project##*/}" text " · package installed"
+        release_step ok Ready "" primary "${project##*/}" text " · package installed"
     fi
     cleanup
     exit 0
@@ -271,7 +283,7 @@ function download_with_api() {
         for pattern in "${PATTERNS[@]}"; do
             # shellcheck disable=SC2053
             [[ "${name}" == ${pattern} ]] || continue
-            if log_pretty; then log_label info Download "" path "$name"
+            if log_pretty; then release_step info Download "" path "$name"
             else log_info "Downloading ${name}..."; fi
             api_curl "${project}" -o "${tmpfolder}/${name}" "${url}" || { error "Failed to download ${url}"; return 1; }
             downloaded=1
@@ -418,7 +430,7 @@ function store_cached_pattern() {
         [ -f "${PATTERN_CACHE}" ] && K="${key}" awk -F'\t' '$1 != ENVIRON["K"]' "${PATTERN_CACHE}"
         printf '%s\t%s\n' "${key}" "${pattern}"
     } > "${tmp}" && mv -f "${tmp}" "${PATTERN_CACHE}"; then
-        if log_pretty; then log_muted "           Saved  $pattern"
+        if log_pretty; then log_update_note Saved detail "$pattern"
         else log_info "Cached artifact pattern '${pattern}'"; fi
     else
         rm -f "${tmp}"
@@ -486,7 +498,7 @@ function print_version_table() {
 	local current="${1}"; shift
 	local update="${1}"; shift
 	if log_pretty && [[ $current != "$update" ]]; then
-		log_label info Version "" primary "$name" text " · " secondary "${current:-(not installed)}" text " → " primary "$update"
+		release_step info Version "" primary "$name" text " · " secondary "${current:-(not installed)}" text " → " primary "$update"
 	elif [ "${current}" == "${update}" ]; then
 		log_ok "${name} is up to date"
 	else
@@ -1043,7 +1055,9 @@ function retrieve_binary_from_archive() {
     files="$(archive_ls "${artifact}" "${archive_type}")"
     count=$(echo "${files}" | wc -l)
     if log_pretty; then
-        log_label info Archive "$archive_type · $count entries"
+        local entries=entries
+        [[ $count != 1 ]] || entries=entry
+        release_step info Archive "$archive_type · $count $entries"
     else
         list_files "${files}" >&2
     fi
@@ -1336,7 +1350,7 @@ function install_binary() {
         fi
     fi
 
-    if log_pretty; then log_label info Binary "" path "$install_name"
+    if log_pretty; then release_step info Binary "" path "$install_name"
     else log_info "Detected binary '${binary_path}'..."; fi
     if [ "${DRY_RUN}" -eq 1 ]; then
         local new_version
@@ -1371,7 +1385,7 @@ function install_deb() {
         remove_stale_installs "${artifact}"
         return 0
     else
-        if log_pretty; then log_label info Package "Install with apt"
+        if log_pretty; then release_step info Package "Install with apt"
         else log_info "Installing '${artifact}' using apt..."; fi
         log_run sudo apt install "${artifact}" 1>&2 || return 1
         # only after the install, so a failed one leaves the old commands
@@ -1551,7 +1565,7 @@ function run_post_install() {
             continue
         fi
         if log_pretty; then
-            log_label info Hook "" detail "$cmd"
+            release_step info Hook "" detail "$cmd"
         else
             echo 1>&2
             log_info "Running post-install command in '${work_dir}':"
@@ -1683,10 +1697,15 @@ done
 
 [ -z "${project}" ] && usage
 log_updates_init
-if log_pretty && [[ ${UPDATER_LOG_FD:-} =~ ^[0-9]+$ ]] && { true >&"$UPDATER_LOG_FD"; } 2>/dev/null; then
-    _log_copy=$UPDATER_LOG_FD
+from_updater=0
+if log_pretty && [[ -v UPDATER_LOG_FD ]]; then
+    from_updater=1
+    if [[ $UPDATER_LOG_FD =~ ^[0-9]+$ ]] && { true >&"$UPDATER_LOG_FD"; } 2>/dev/null; then
+        _log_copy=$UPDATER_LOG_FD
+    fi
+    _log_verbose=${UPDATER_VERBOSE:-0}
 fi
-unset UPDATER_LOG_FD
+unset UPDATER_LOG_FD UPDATER_VERBOSE
 [ -z "${ARCH}" ] && ARCH="$(detect_arch)"
 [ -z "${ARCH}" ] && fail "Failed to detect the architecture, pass it with --arch"
 # the patterns as given, {arch} still in them
@@ -1720,13 +1739,13 @@ release_description=""
 exclude_description=""
 [ ${#EXCLUDES[@]} -gt 0 ] && exclude_description=", excluding ${EXCLUDES[*]}"
 if log_pretty; then
-    if [[ -z $_log_copy ]]; then
+    if (( ! from_updater )); then
         if (( DRY_RUN )); then log_heading "Release preview"
         else log_heading "Install release"; fi
     fi
-    log_label info Release "" primary "${project#https://}" text " · " ref "${RELEASE:-latest}" text " · $ARCH"
+    release_step info Release "" primary "${project#https://}" text " · " ref "${RELEASE:-latest}" text " · $ARCH"
     if (( ${#PATTERN_TEMPLATES[@]} || ${#EXCLUDES[@]} )); then
-        log_muted "           Match  ${PATTERN_TEMPLATES[*]:-Linux · $ARCH}${exclude_description}"
+        log_update_note Match detail "${PATTERN_TEMPLATES[*]:-Linux · $ARCH}${exclude_description}"
     fi
 else
     log_info "Retrieving ${ARCH} artifact from '${project}'${release_description} with patterns ${PATTERNS[*]}${exclude_description}..."
@@ -1768,7 +1787,7 @@ artifact=""
 cached_pattern=""
 [ ${NO_CACHE} -eq 0 ] && cached_pattern="$(read_cached_pattern "${CACHE_KEY}")"
 if [ -n "${cached_pattern}" ]; then
-    if log_pretty; then log_muted "           Cache  $cached_pattern"
+    if log_pretty; then log_update_note Cache detail "$cached_pattern"
     else log_info "Trying cached pattern ${cached_pattern}..."; fi
     PATTERNS=( "${cached_pattern}" )
     CACHED_ATTEMPT=1
@@ -1870,7 +1889,7 @@ artifact_tmp_path="/tmp/$(basename "${artifact}" | tr '.' '_')"
 manual_install=0
 
 if log_pretty; then
-    log_label info Artifact "" path "${artifact##*/}"
+    release_step info Artifact "" path "${artifact##*/}"
 else
     echo 1>&2; log_info "Installing from '${artifact}'..."
 fi
@@ -1907,7 +1926,7 @@ fi
 
 if [ "${DRY_RUN}" -eq 0 ] && [ -n "${BINARY}" ]; then
     if log_pretty; then
-        log_label info Version "" secondary "$(binary_version "$target_path/$BINARY")"
+        release_step info Version "" secondary "$(binary_version "$target_path/$BINARY")"
     else
         echo 1>&2
         log_info "Printing version of '${target_path}/${BINARY}':"
