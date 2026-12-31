@@ -796,7 +796,7 @@ The tool is written in Python and keeps an index of every session it has read in
 | `--tmux`, `--no-tmux` | Force a new tmux session or a direct launch for `--new`, `--connect`, `--resume` and `--fork`. |
 | `--no-background` | Start Claude with `--new`, `--resume` or `--fork` as a process of this terminal instead of a background session. |
 | `--connect SESSION` | Join a running local Codex app-server thread or attach a Claude background job. |
-| `--archive SESSION` | Hide the session from Recent only. |
+| `--archive SESSION` | Hide the session from Recent until the next user message. |
 | `--unarchive SESSION` | Remove the local exclusion from Recent. |
 | `--resume SESSION` | Resume the session with the given ID right away, in the directory it was recorded in; a directory that is gone is created again when confirmed. |
 | `--fork SESSION` | Fork the session with the given ID right away, asking for the working root and the agent; a working root that does not exist is created when confirmed. |
@@ -817,7 +817,7 @@ A session open in a running agent carries a marker next to its agent: `▶` work
 | Picker key | Action |
 |---|---|
 | `ctrl-n` | Start a new session in the directory where you opened the picker, even on an empty list. A single-agent filter picks the agent. Otherwise choose from the installed agents. |
-| `delete` / `alt-u` | Archive / restore the selected session in Recent. Switch to another view with `tab` to restore it. |
+| `delete` / `alt-u` | Hide a session from Recent until you continue it. Switch views with `tab` to restore it manually with `alt-u`. |
 | `enter` | Open the session menu. |
 | `/` | Search message text. |
 | `tab` | Cycle Recent, Repo (inside a repository), All and Open. |
@@ -829,7 +829,9 @@ A session open in a running agent carries a marker next to its agent: `▶` work
 | `ctrl-r` | Refresh the list. |
 | `esc` / `ctrl-c` | Clear search or exit / exit immediately. |
 
-The picker and CLI store archive choices by agent and session ID in `$XDG_STATE_HOME/agent-session/archive.sqlite` (default `~/.local/state/agent-session/archive.sqlite`). Archived sessions stay available in All, Open and Repo under their usual filters and by ID. Archiving leaves the process and agent history untouched. Restoring makes the session eligible for Recent again.
+Delete and `--archive` hide a session from Recent without stopping it or changing its history. Send another message in Claude, Codex or opencode and it returns on the next Recent refresh, even if you continued it outside the picker. A title change or a pending reply alone leaves it hidden. All, Open, Repo and lookup by ID still work under their usual filters.
+
+The picker stores the position reached at Delete by agent and session ID in `$XDG_STATE_HOME/agent-session/archive.sqlite` (default `~/.local/state/agent-session/archive.sqlite`). Older archives recorded only IDs, so the picker can automatically recognize continuations after the archive file’s last write. For an earlier continuation, use `alt-u` or `--unarchive`.
 
 The fuzzy search of fzf matches the visible line only. `/` switches to the search view, which searches every message of the listed sessions through the index instead: what is typed on the query line is the search, case-insensitive, and fzf no longer filters by it. The search runs once the typing has paused for 2 seconds; typing again drops a search that is still waiting or running, and the 2 seconds start over. The prompt says `search` while the view is open. `enter` uses the selected session, `esc` drops the search and goes back to the sessions listed before with the cursor on the session it was on when `/` was pressed, and `ctrl-space` goes on to the folders of what the search found, keeping the search as the scope until `esc` clears it. In the folders view and on the query line of the search view `/` is typed as a character. The list is not made again for changed sessions while the search view is open.
 

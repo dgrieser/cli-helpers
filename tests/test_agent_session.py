@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import sqlite3
 import subprocess
 import time
 from unittest.mock import patch
@@ -1405,6 +1406,192 @@ def test_archive_is_local_persistent_and_only_filters_recent(tmp_path):
         assert path.read_bytes() == original
 
 
+def append_events(path, *events):
+    with path.open('a') as log:
+        for record in events:
+            log.write(json.dumps(record, separators=(',', ':')) + '\n')
+
+
+def test_delete_expires_on_new_codex_input_even_after_indexing(tmp_path):
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1)})
+    settings['ARCHIVE_FILE'] = str(tmp_path / 'archive.sqlite')
+    with patch.dict(NAMESPACE, settings):
+        path = tmp_path / 'codex/sessions/rollout-one.jsonl'
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        options.show = 'recent'
+        state = str(tmp_path / 'picker')
+        options.write_state(state)
+        index = NAMESPACE['Index']()
+        live = OpenSessions(path)
+
+        def recent():
+            return [r['id'] for r in NAMESPACE['collect'](options, live, index)]
+
+        assert recent() == ['one']
+        NAMESPACE['main'](['--fzf-state', state, '--fzf-archive', 'codex', str(path)])
+        append_events(path, event('agent_message', message='still working'), event('task_complete'),
+                      response('message', role='user', content='replayed history'))
+        assert recent() == []
+        # A repeated prompt still continues the conversation. Another picker
+        # can read the entire turn before Recent refreshes.
+        append_events(path, user_message('fix the bug'), event('agent_message', message='done'))
+        index.ensure(NAMESPACE['file_candidate']('codex', str(path)))
+        assert recent() == ['one']
+        assert not NAMESPACE['archived_sessions']()
+        NAMESPACE['main'](['--agent', 'codex', '--archive', 'one'])
+        assert recent() == []
+        append_events(path, event('user_message', message='new task'))
+        assert recent() == ['one']
+
+
+@pytest.mark.parametrize("record", [
+    event('user_message', message='', images=['image']),
+    message('UserMessage', content=[{'type': 'local_image', 'path': 'picture.png'}]),
+])
+def test_archived_codex_continues_with_an_image_only(tmp_path, record):
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1)})
+    settings['ARCHIVE_FILE'] = str(tmp_path / 'archive.sqlite')
+    with patch.dict(NAMESPACE, settings):
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        options.show = 'recent'
+        NAMESPACE['main'](['--agent', 'codex', '--archive', 'one'])
+        append_events(tmp_path / 'codex/sessions/rollout-one.jsonl', record)
+        rows = NAMESPACE['collect'](options, OpenSessions(), NAMESPACE['Index']())
+        assert [row['id'] for row in rows] == ['one']
+
+
+def test_archived_transcript_shrinks_then_grows_past_the_old_end(tmp_path):
+    settings = codex_sessions(tmp_path, {'one': (WORK + [event('agent_message', message='x' * 2000)], 1)})
+    settings['ARCHIVE_FILE'] = str(tmp_path / 'archive.sqlite')
+    with patch.dict(NAMESPACE, settings):
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        path = tmp_path / 'codex/sessions/rollout-one.jsonl'
+        index = NAMESPACE['Index']()
+        options.show = 'all'
+        NAMESPACE['collect'](options, OpenSessions(), index)
+        NAMESPACE['main'](['--agent', 'codex', '--archive', 'one'])
+        old_size = path.stat().st_size
+        path.write_text('')
+        append_events(path, *WORK)
+        NAMESPACE['collect'](options, OpenSessions(), index)
+        options.show = 'recent'
+        assert not NAMESPACE['collect'](options, OpenSessions(), index)
+        append_events(path, user_message('next'))
+        assert path.stat().st_size < old_size
+        append_events(path, event('agent_message', message='y' * 3000))
+        assert path.stat().st_size > old_size
+        rows = NAMESPACE['collect'](options, OpenSessions(), index)
+        assert [row['id'] for row in rows] == ['one']
+
+
+def test_legacy_archive_keeps_its_cutoff_across_another_delete(tmp_path):
+    settings = codex_sessions(tmp_path, {'one': (WORK, 1), 'two': (WORK, 2), 'three': (WORK, 3)})
+    archive = tmp_path / 'archive.sqlite'
+    settings['ARCHIVE_FILE'] = str(archive)
+    with sqlite3.connect(archive) as db:
+        db.execute('CREATE TABLE archived (agent TEXT, id TEXT, PRIMARY KEY (agent, id))')
+        db.executemany('INSERT INTO archived VALUES (?, ?)', [('codex', 'one'), ('codex', 'two')])
+    cutoff = 1704067200  # 2024-01-01 00:00 UTC
+    os.utime(archive, (cutoff, cutoff))
+    with patch.dict(NAMESPACE, settings):
+        options = NAMESPACE['Options']()
+        options.agents = ['codex']
+        options.show = 'recent'
+        index = NAMESPACE['Index']()
+        for name in ('one', 'two'):
+            path = tmp_path / f'codex/sessions/rollout-{name}.jsonl'
+            append_events(path, dict(user_message('old'), timestamp='2023-12-31T23:59:00Z'))
+            if name == 'one':
+                append_events(path, dict(user_message('continued'), timestamp='2024-01-01T00:02:00Z'))
+            append_events(path, dict(event('task_complete'), timestamp='2024-01-01T00:03:00Z'))
+            index.ensure(NAMESPACE['file_candidate']('codex', str(path)))
+        # Already present in the old cache before upgrade.
+        index.db.execute("UPDATE sessions SET state = json_remove(state, '$.input_offset')")
+        NAMESPACE['main'](['--agent', 'codex', '--archive', 'three'])
+        rows = NAMESPACE['collect'](options, OpenSessions(), index)
+        assert [row['id'] for row in rows] == ['one']
+        assert set(NAMESPACE['archived_sessions']()) == {('codex', 'two'), ('codex', 'three')}
+
+
+def test_claude_folder_archive_ignores_titles_and_compaction(tmp_path):
+    settings = claude_home(tmp_path, {OLD: ('-work', [said('user', 'hello')])})
+    settings['ARCHIVE_FILE'] = str(tmp_path / 'archive.sqlite')
+    with patch.dict(NAMESPACE, settings):
+        path = tmp_path / 'projects/-work' / f'{OLD}.jsonl'
+        options = NAMESPACE['Options']()
+        options.agents = ['claude']
+        options.show = 'recent'
+        options.launch_directory = '/work'
+        NAMESPACE['main'](['--agent', 'claude', '--archive', OLD])
+        append_events(path, said('user', 'context', isCompactSummary=True),
+                      {'type': 'custom-title', 'customTitle': 'renamed'})
+        assert not NAMESPACE['collect'](options, OpenSessions(), NAMESPACE['Index']())
+        append_events(path, said('user', 'next'))
+        # Reopened later, when the session is only in the folder supplement.
+        past = time.time() - 3 * 86400
+        os.utime(path, (past, past))
+        rows = NAMESPACE['collect'](options, OpenSessions(), NAMESPACE['Index']())
+        assert [row['id'] for row in rows] == [OLD]
+
+
+def test_moved_claude_archive_ignores_inherited_input_and_tool_results(tmp_path):
+    settings = claude_home(tmp_path, {
+        OLD: ('work', [said('user', 'a long prompt ' * 100)]),
+        NEW: ('work', [{'type': 'ai-title', 'aiTitle': 'moved'}])})
+    settings['ARCHIVE_FILE'] = str(tmp_path / 'archive.sqlite')
+    job = tmp_path / 'jobs' / NEW[:8]
+    job.mkdir()
+    (job / 'state.json').write_text(json.dumps({'sessionId': NEW, 'movedFromSessionId': OLD}))
+    with patch.dict(NAMESPACE, settings):
+        options = NAMESPACE['Options']()
+        options.agents = ['claude']
+        options.show = 'recent'
+        path = tmp_path / 'projects/work' / f'{NEW}.jsonl'
+        index = NAMESPACE['Index']()
+        NAMESPACE['main'](['--agent', 'claude', '--archive', NEW])
+        image = {'type': 'image', 'source': {}}
+        append_events(path, {'type': 'custom-title', 'customTitle': 'renamed'},
+                      said('user', [{'type': 'tool_result', 'content': [image]}]))
+        rows = NAMESPACE['collect'](options, OpenSessions(), index)
+        assert [row['id'] for row in rows] == [OLD]
+        append_events(path, said('user', [image]))
+        rows = NAMESPACE['collect'](options, OpenSessions(), index)
+        assert {row['id'] for row in rows} == {OLD, NEW}
+
+
+def test_opencode_archive_needs_a_new_user_message(tmp_path):
+    path = tmp_path / 'opencode.sqlite'
+    settings = {'OPENCODE_DB': str(path), 'CACHE_FOLDER': str(tmp_path),
+                'INDEX_FILE': str(tmp_path / 'index.sqlite'), 'ARCHIVE_FILE': str(tmp_path / 'archive.sqlite')}
+    with patch.dict(NAMESPACE, settings), sqlite3.connect(path, isolation_level=None) as db:
+        db.execute('CREATE TABLE session (id, directory, title, time_updated, parent_id, time_archived)')
+        db.execute('CREATE TABLE message (id, session_id, time_created, data)')
+        db.execute('CREATE TABLE part (id, message_id, data)')
+        now = int(time.time() * 1000)
+        db.execute("INSERT INTO session VALUES ('one', '/work', '', ?, NULL, NULL)", (now,))
+        options = NAMESPACE['Options']()
+        options.agents = ['opencode']
+        options.show = 'recent'
+        index = NAMESPACE['Index']()
+        NAMESPACE['main'](['--agent', 'opencode', '--archive', 'one'])
+        db.execute('UPDATE session SET time_updated = time_updated + 1')
+        assert not NAMESPACE['collect'](options, OpenSessions(), index)
+        db.execute("INSERT INTO message VALUES (1, 'one', ?, ?)", (now + 2, '{"role":"user"}'))
+        db.execute('INSERT INTO part VALUES (1, 1, ?)', ('{"type":"text","text":"internal","synthetic":true}',))
+        db.execute('INSERT INTO part VALUES (2, 1, ?)', ('{"type":"text","text":"hidden","ignored":true}',))
+        db.execute('INSERT INTO part VALUES (3, 1, ?)', ('{"type":"compaction"}',))
+        db.execute('UPDATE session SET time_updated = time_updated + 1')
+        assert not NAMESPACE['collect'](options, OpenSessions(), index)
+        db.execute("INSERT INTO message VALUES (2, 'one', ?, ?)", (now + 3, '{"role":"user"}'))
+        db.execute('INSERT INTO part VALUES (4, 2, ?)', ('{"type":"text","text":"hello"}',))
+        db.execute('UPDATE session SET time_updated = time_updated + 1')
+        rows = NAMESPACE['collect'](options, OpenSessions(), index)
+        assert [row['id'] for row in rows] == ['one']
+
+
 def test_claude_native_connection_uses_background_job_id(tmp_path):
     jobs = [{'kind': 'interactive', 'id': 'bad', 'sessionId': 'foreground', 'state': 'working'},
             {'kind': 'background', 'id': 'short', 'sessionId': 'uuid', 'state': 'blocked'},
@@ -1430,7 +1617,6 @@ def test_claude_native_connection_uses_background_job_id(tmp_path):
 
 def test_shared_codex_connect_and_takeover_never_signal_server(tmp_path):
     import socket
-    import sqlite3
     settings = codex_sessions(tmp_path, {'one': (WORK, 1), 'other': (WORK, 2)})
     base = tmp_path / 'codex'
     control = base / 'app-server-control'

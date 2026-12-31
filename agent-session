@@ -32,6 +32,7 @@ import unicodedata
 import urllib.parse
 import uuid
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 _helpers = Path(__file__).resolve().parent / "lib/cli-helpers"
@@ -260,7 +261,7 @@ Options:
                         terminal leaves it running, and others can join it
     --connect SESSION   Join a live Codex app-server thread or Claude background
                         session in this terminal without stopping it
-    --archive SESSION   Hide the session from Recent only
+    --archive SESSION   Hide from Recent until the next user message
     --unarchive SESSION Restore it to Recent when it qualifies
     --resume SESSION    Resume the session with SESSION in its directory,
                         asking to create the directory when it is missing
@@ -316,7 +317,7 @@ Interactive keys:
     enter               Use the session: asks what is to happen with it
     ctrl-n              Start a new session in the picker's launch directory
                         using the agent filter or asking which agent to use
-    delete              Hide the session from Recent without stopping it
+    delete              Hide from Recent until the next user message
     alt-u               Restore it from another view
     tab                 Walk what is listed: the recent sessions (the start:
                         the open ones, those active within the last {RECENT_HOURS} hours
@@ -1010,6 +1011,15 @@ def claude_text(content):
     return ''
 
 
+def has_attachment(content):
+    """Only direct user attachments count, never images inside tool results."""
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get('type') in (
+            'image', 'Image', 'local_image', 'LocalImage', 'input_image',
+            'document', 'file', 'input_file', 'audio', 'input_audio')
+        for part in content)
+
+
 def claude_peer_text(record):
     """The message another session sent, named after its sender; empty for
     everything else claude adds, the report of a subagent among it."""
@@ -1067,8 +1077,12 @@ def parse_claude(candidate, parsed):
     if not previous:
         return
     offset, title = parsed.offset, parsed.values['title']
+    input_offset = parsed.state.get('input_offset', 0)
     parsed.offset = 0
     read_claude(previous, parsed)
+    # Only the new file's input (possibly an image without text) counts
+    # against its archive position. The inherited history has other offsets.
+    parsed.state['input_offset'] = input_offset
     parsed.offset = offset
     parsed.values['title'] = title or parsed.values['title']
     parsed.state['moved'] = previous
@@ -1105,7 +1119,8 @@ def read_claude(path, parsed):
                 except ValueError:
                     pass
         if b'"type":"user"' in line:
-            if b'"content":"' not in line and b'"type":"text"' not in line:
+            if not any(marker in line for marker in (
+                    b'"content":"', b'"type":"text"', b'"type":"image"', b'"type":"document"')):
                 continue
         elif b'"type":"assistant"' in line:
             if b'"type":"text"' not in line:
@@ -1128,11 +1143,17 @@ def read_claude(path, parsed):
         if role not in ('user', 'assistant') or not isinstance(message, dict):
             continue
         if record.get('isMeta'):
-            parsed.add('m', role, claude_peer_text(record), prompt=False)
+            text = claude_peer_text(record)
+            if text and role == 'user':
+                state['input_offset'] = offset
+            parsed.add('m', role, text, prompt=False)
             continue
-        text = claude_text(message.get('content')).strip()
+        content = message.get('content')
+        text = claude_text(content).strip()
         if role == 'user' and text.startswith(CLAUDE_SKIP_USER):
             continue
+        if role == 'user' and not record.get('isCompactSummary') and (text or has_attachment(content)):
+            state['input_offset'] = offset
         parsed.add('m', role, text, prompt=not record.get('isCompactSummary'))
     title = state.get('custom') or state.get('ai') or state.get('summary') or ''
     parsed.values['title'] = collapse(title)[:TITLE_MAX_CHARS]
@@ -1180,6 +1201,7 @@ def parse_codex(candidate, parsed):
             parsed.values['review'] = 1
             continue
         role = None
+        attachment = False
         if b'"type":"event_msg"' in line:
             if b'"type":"item_completed"' in line:
                 if b'"type":"UserMessage"' not in line and b'"type":"AgentMessage"' not in line:
@@ -1190,6 +1212,7 @@ def parse_codex(candidate, parsed):
                     continue
                 role = {'UserMessage': 'user', 'AgentMessage': 'assistant'}.get(item.get('type'))
                 text = codex_item_text(item.get('content'))
+                attachment = not text.strip() and has_attachment(item.get('content'))
             elif b'"type":"user_message"' in line or b'"type":"agent_message"' in line:
                 try:
                     payload = json.loads(line)['payload']
@@ -1197,12 +1220,14 @@ def parse_codex(candidate, parsed):
                     continue
                 role = {'user_message': 'user', 'agent_message': 'assistant'}.get(payload.get('type'))
                 text = payload.get('message') or ''
+                attachment = payload.get('images') or payload.get('local_images')
             if role is None:
                 continue
             if mode != 'e':
                 mode = 'e'
                 parsed.messages = [message for message in parsed.messages if message[0] != 'r']
                 parsed.drop_kind = 'r'
+                state.pop('input_offset', None)
                 parsed.values.update(prompt='', last_user='', last_text='', last_role='')
             kind = 'e'
         elif mode != 'e' and b'"type":"message"' in line:
@@ -1217,6 +1242,7 @@ def parse_codex(candidate, parsed):
             if role not in ('user', 'assistant'):
                 continue
             text = codex_item_text(payload.get('content'))
+            attachment = not text.strip() and has_attachment(payload.get('content'))
             kind = 'r'
         else:
             continue
@@ -1224,8 +1250,9 @@ def parse_codex(candidate, parsed):
         if role == 'user' and text.startswith(CODEX_SKIP_USER):
             continue
         # the user said something before any review: a session to work in
-        if role == 'user' and text:
+        if role == 'user' and (text or attachment):
             state.setdefault('review', 0)
+            state['input_offset'] = offset
         parsed.add(kind, role, text)
     state['mode'] = mode
 
@@ -1412,6 +1439,10 @@ class Index:
             generation = row['generation'] if row else 0
             last_seq = 0 if reset else row['last_seq']
             if reset and row:
+                # Another view can see a truncated transcript before it grows
+                # past the old end again. Retain the new boundary for Recent.
+                if candidate.agent != 'opencode' and candidate.size < row['offset']:
+                    parsed.state['truncated'] = [time.time(), parsed.offset]
                 self.db.execute('DELETE FROM messages WHERE key = ?', (candidate.key,))
             if parsed.drop_kind and not reset:
                 self.db.execute('DELETE FROM messages WHERE key = ? AND kind = ?',
@@ -1637,11 +1668,11 @@ def agent_processes():
     return found
 
 
-def reverse_jsonl(path, chunk=262144):
+def reverse_jsonl(path, chunk=262144, *, end=None):
     """Read newest records first, joining lines that span chunks."""
     try:
         with open(path, 'rb') as handle:
-            position = handle.seek(0, os.SEEK_END)
+            position = handle.seek(0, os.SEEK_END) if end is None else end
             suffix = []
             while position:
                 start = max(0, position - chunk)
@@ -2260,27 +2291,119 @@ def repository_candidates(agents, location, index):
 
 
 def archived_sessions():
-    """Local exclusions from Recent survive rebuilding the session index."""
+    """Keep the conversation position at Delete independent of the cache."""
     if not os.path.isfile(ARCHIVE_FILE):
-        return set()
+        return {}
     try:
         with closing(open_readonly(ARCHIVE_FILE)) as db:
-            return set(db.execute('SELECT agent, id FROM archived'))
-    except sqlite3.Error as exception:
+            # Old archives held only IDs. No Delete can have happened later
+            # than the last write to that database. Freeze that bound on upgrade.
+            if 'archived_at' not in {col[1] for col in db.execute('PRAGMA table_info(archived)')}:
+                cutoff = os.stat(ARCHIVE_FILE).st_mtime
+                return {key: (cutoff, None) for key in db.execute('SELECT agent, id FROM archived')}
+            return {(agent, sid): (when, size) for agent, sid, when, size in db.execute(
+                'SELECT agent, id, archived_at, size FROM archived')}
+    except (OSError, sqlite3.Error) as exception:
         fail(f'Cannot read {ARCHIVE_FILE}: {exception}')
 
 
-def set_archived(agent, session_id, archive):
+def set_archived(agent, session_id, archive, size=None, *, if_archived_at=None):
     try:
         os.makedirs(os.path.dirname(ARCHIVE_FILE), mode=0o700, exist_ok=True)
         with closing(sqlite3.connect(ARCHIVE_FILE)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
             db.execute('CREATE TABLE IF NOT EXISTS archived '
-                       '(agent TEXT, id TEXT, PRIMARY KEY (agent, id))')
-            query = ('INSERT OR IGNORE INTO archived VALUES (?, ?)' if archive else
-                     'DELETE FROM archived WHERE agent = ? AND id = ?')
-            db.execute(query, (agent, session_id))
+                       '(agent TEXT, id TEXT, archived_at REAL, size INTEGER, PRIMARY KEY (agent, id))')
+            if 'archived_at' not in {col[1] for col in db.execute('PRAGMA table_info(archived)')}:
+                cutoff = os.stat(ARCHIVE_FILE).st_mtime
+                db.execute('ALTER TABLE archived ADD COLUMN archived_at REAL')
+                db.execute('ALTER TABLE archived ADD COLUMN size INTEGER')
+                db.execute('UPDATE archived SET archived_at = ?', (cutoff,))
+            if archive:
+                db.execute('INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?)',
+                           (agent, session_id, time.time(), size))
+            elif if_archived_at is not None:
+                # A concurrent Delete must win over an older picker refresh.
+                db.execute('DELETE FROM archived WHERE agent = ? AND id = ? AND archived_at = ?',
+                           (agent, session_id, if_archived_at))
+            else:
+                db.execute('DELETE FROM archived WHERE agent = ? AND id = ?', (agent, session_id))
     except (OSError, sqlite3.Error) as exception:
         fail(f'Cannot update {ARCHIVE_FILE}: {exception}')
+
+
+def archived_file_offset(candidate, cutoff):
+    """Recover the boundary for an old archive or a rewritten transcript.
+    Walk back only through records newer than the last possible Delete."""
+    start = candidate.size
+    position = start + 1
+    for line in reverse_jsonl(candidate.path, end=candidate.size):
+        position -= len(line) + 1
+        if not line:
+            continue
+        try:
+            stamp = json.loads(line)['timestamp']
+            if not isinstance(stamp, str):
+                continue
+            timestamp = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+        except (ValueError, KeyError, TypeError, OverflowError, OSError):
+            continue
+        if timestamp <= cutoff:
+            break
+        start = position
+    return max(0, start)
+
+
+def continued(candidate, cutoff, size, index):
+    """Only new user input restores a session. An agent may still be writing
+    its answer, a title or a tool result when the user presses Delete."""
+    if candidate.mtime <= cutoff and size in (None, candidate.size):
+        return False
+    try:
+        if candidate.agent == 'opencode':
+            # The session update time and message creation times are in ms.
+            with closing(open_readonly(OPENCODE_DB)) as db:
+                return db.execute(
+                    "SELECT 1 FROM message m JOIN part p ON p.message_id = m.id"
+                    " WHERE m.session_id = ? AND m.time_created > ?"
+                    " AND json_extract(m.data, '$.role') = 'user'"
+                    " AND NOT coalesce(json_extract(p.data, '$.ignored'), 0)"
+                    " AND NOT coalesce(json_extract(p.data, '$.synthetic'), 0)"
+                    " AND (json_extract(p.data, '$.type') IN ('file', 'agent')"
+                    " OR (json_extract(p.data, '$.type') = 'text'"
+                    " AND trim(json_extract(p.data, '$.text')) != '')) LIMIT 1",
+                    (candidate.id, size if size is not None else int(cutoff * 1000))).fetchone() is not None
+        # The index tracks the end of the last real input, even if an All
+        # listing or background indexer read it first. Repeated refreshes
+        # while an answer streams need never reread the same output.
+        row = index.ensure(candidate)
+        if not row:
+            return False
+        state = json.loads(row['state'])
+        reset_at, reset_size = state.get('truncated', (0, 0))
+        if reset_at > cutoff:
+            # Input appended after the reset is new even without timestamps.
+            # The reset itself may also have brought a new timestamped turn.
+            if state.get('input_offset', 0) > reset_size:
+                return True
+        elif size is not None and candidate.size >= size:
+            return state.get('input_offset', 0) > size
+        size = archived_file_offset(candidate, cutoff)
+        if size >= candidate.size:
+            return False
+        if 'input_offset' in state:
+            return state['input_offset'] > size
+        # Older cache rows lack the input offset. Check just the tail from
+        # the old archive boundary without rebuilding the entire index.
+        parsed = Parsed(dict(ROW_DEFAULTS), state, size, False)
+        if candidate.agent == 'claude':
+            read_claude(candidate.path, parsed)
+        else:
+            parse_codex(candidate, parsed)
+        return 'input_offset' in parsed.state
+    except (OSError, sqlite3.Error) as exception:
+        verbose(f'{candidate.key}: {exception}')
+        return False
 
 
 def listed_candidates(options, live, recent, index):
@@ -2313,7 +2436,7 @@ def collect(options, live, index, limit=None, all_directories=False):
     options.settle()
     now = time.time()
     recent = now - RECENT_HOURS * 3600
-    archived = archived_sessions() if options.show == 'recent' else set()
+    archived = archived_sessions() if options.show == 'recent' else {}
     candidates = listed_candidates(options, live, recent, index)
     directory = None
     claude_folder = None
@@ -2331,6 +2454,19 @@ def collect(options, live, index, limit=None, all_directories=False):
     # a search
     reviews = options.show == 'all' or options.reviews or bool(pattern)
 
+    def hidden(candidate):
+        if candidate.extra.get('hidden'):
+            return True
+        key = candidate.agent, candidate.id
+        if key not in archived:
+            return False
+        cutoff, size = archived[key]
+        if not continued(candidate, cutoff, size, index):
+            return True
+        set_archived(*key, False, if_archived_at=cutoff)
+        del archived[key]
+        return False
+
     def excluded(view):
         # A session may have a title before its first message, or messages
         # without a title. Use the indexed conversation for both Recent lists.
@@ -2339,7 +2475,7 @@ def collect(options, live, index, limit=None, all_directories=False):
 
     rows = []
     for candidate in candidates:
-        if candidate.extra.get('hidden') or (candidate.agent, candidate.id) in archived:
+        if hidden(candidate):
             continue
         if directory:
             if candidate.extra.get('cwd') and not in_directory(candidate.extra['cwd'], directory):
@@ -2368,8 +2504,7 @@ def collect(options, live, index, limit=None, all_directories=False):
         for candidate in folder_candidates(options.agents, folder, recent, index):
             if older >= RECENT_FOLDER_SESSIONS:
                 break
-            if candidate.extra.get('hidden') or (candidate.agent, candidate.id) in archived \
-                    or candidate.key in listed \
+            if hidden(candidate) or candidate.key in listed \
                     or (candidate.agent, candidate.id) in listed:
                 continue
             row = index.ensure(candidate)
@@ -4445,7 +4580,7 @@ def picker_state_action(options, state_file, action, arguments):
         if options.view != 'folders' and agent in ALL_AGENTS:
             candidate = candidate_for(agent, key)
             if candidate:
-                set_archived(agent, candidate.id, action == 'archive')
+                set_archived(agent, candidate.id, action == 'archive', candidate.size)
     elif action == 'scope-session':
         agent, key = arguments
         if agent not in ALL_AGENTS:
@@ -5154,7 +5289,7 @@ def main(argv):
         elif direct == '--connect':
             connect_native(candidate.agent, candidate.key, tmux)
         elif direct in ('--archive', '--unarchive'):
-            set_archived(candidate.agent, candidate.id, direct == '--archive')
+            set_archived(candidate.agent, candidate.id, direct == '--archive', candidate.size)
         elif direct == '--send':
             if message is None and not sys.stdin.isatty():
                 message = sys.stdin.read()
