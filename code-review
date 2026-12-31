@@ -96,8 +96,10 @@ if log_terminal controls; then
     export CLI_NOTICE_NO_COLON="${CLI_NOTICE_NO_COLON:-1}"
     export CLI_NOTICE_THEME="${CLI_NOTICE_THEME:-badge}" CLI_NOTICE_SCHEME="${CLI_NOTICE_SCHEME:-pastel}"
     export CLI_NOTICE_LABEL_WIDTH="${CLI_NOTICE_LABEL_WIDTH:-8}"
+    export CLI_NOTICE_INFO_ACCENTS="${CLI_NOTICE_INFO_ACCENTS:-Review=slate,Assess=orchid,Watch=sky,\
+Draft=rose,Followup=lavender,Auto=sand,Codex=aqua,Claude=peach,DeepSeek=indigo}"
 fi
-if [[ ${CLI_NOTICE_COLOR:-auto} = auto ]] && log_terminal animate; then
+if log_terminal animate; then
     export CODE_REVIEW_PROGRESS_TTY=1
 else
     unset CODE_REVIEW_PROGRESS_TTY
@@ -105,7 +107,9 @@ fi
 
 progress() {
     if [[ -n ${CODE_REVIEW_PROGRESS_TTY:-} ]]; then
-        log_label info "${2:-Review}" "$1"
+        local label=${2:-Review}
+        # A leading "Auto " or "Watch " is already in the badge.
+        log_label info "$label" "${1#"$label "}"
     else
         log_muted "$1"
     fi
@@ -1258,14 +1262,14 @@ resume_request() {
     [ "${initial_deep}" = off ] || tier=review-deep
     while true; do
         review_title "Assessing"
-        progress "Assessing ${pr_ref} (${pr_url})"
+        progress "Assessing ${pr_ref} (${pr_url})" Assess
         run_worker assess "${tier}" "${standard_profile}" "${linked_target}" "${remote[@]}" </dev/null || return $?
         if [ "${print}" = 1 ]; then
             print_answer
             return 0
         fi
         show_answer
-        progress "Watch can automatically post comments, reply and resolve threads."
+        progress "Watch can automatically post comments, reply and resolve threads." Watch
         while true; do
             review_title "After assessment"
             if [ "${auto_mode}" = 1 ]; then
@@ -1288,7 +1292,7 @@ resume_request() {
                     run_worker resume-start "${resume_action}" "${remote[@]}" </dev/null
                     status=$?
                     if [ "${status}" = 3 ]; then
-                        progress "Request changed. Refreshing assessment."
+                        progress "Request changed. Refreshing assessment." Assess
                         clean_request_checkout "$(jq -er .snapshot.target.head_sha "${work_dir}/assessment.json")" ||
                             { error "Assessment checkout changed."; return 1; }
                         request_checkout
@@ -1359,7 +1363,7 @@ refresh_watched_request() {
         { error "Fetch failed. Review skipped."; return 1; }
     fetched="$(git rev-parse --verify FETCH_HEAD)" || return 1
     if [ "${fetched}" != "${head}" ]; then
-        progress "Request changed during fetch. Resuming watch."
+        progress "Request changed during fetch. Resuming watch." Watch
         return 2
     fi
     update_request_checkout "${before}" "${head}" "${base}" "${base_ref}" "${source_ref}" || return 1
@@ -1496,11 +1500,11 @@ auto_loop() {
         if [ "${auto_mode}" = 0 ]; then
             # Both interactive pickers reuse the review that just finished.
             auto_mode=1
-            progress "Auto round 1 of ${rounds} (current review)"
+            progress "Auto round 1 of ${rounds} (current review)" Auto
         else
             deep="${auto_deep}"
             [ "${round}" != "${rounds}" ] || deep=off
-            progress "Auto round ${round} of ${rounds}"
+            progress "Auto round ${round} of ${rounds}" Auto
             run_review review "${deep}" "${review_args[@]}"
             status=$?
             case "${status}" in 0|2) show_answer ;; esac
