@@ -79,6 +79,9 @@ sudo make uninstall           # remove installed files
 make list-install             # show install destinations
 ```
 
+Both install targets check for the latest stable [cli-notice](#shared-notices-for-bash-and-python)
+release. Use `NOTICE_OFFLINE=1` to skip this network check.
+
 To install without `sudo` afterwards, run `sudo make setup-dirs` once: it creates the install folders (`BINDIR`,
 `LIBDIR`, `PYTHONDIR`, the completions folder) owned by `root:<your group>` and group-writable, and does the same for
 the system completions folder `/usr/share/bash-completion/completions` (`SYSTEM_COMPLETIONSDIR`). The group is the
@@ -1224,6 +1227,58 @@ vish /usr/local/bin/some-command
 ---
 
 ## Color and Terminal Text Styling
+
+### Shared notices for Bash and Python
+
+`make install` and `make install-links` check GitHub for the latest stable
+[cli-kit release](https://github.com/mittwald/cli-kit/releases/latest).
+An intact, current installation needs just the release check. The installer
+leaves the notice files and links untouched. When a new release is available,
+it verifies the platform archive's SHA-256 checksum before replacing the
+renderer, license and Bash and Python bindings together. A local record of
+their hashes lets the installer check them without running the binary.
+Switching between copies and links reuses the newest local release.
+
+```bash
+make install                         # check for updates and install copies
+make install-links                   # check for updates and link to this checkout
+make install NOTICE_OFFLINE=1        # reuse existing files without checking GitHub
+make notice                          # update just the checkout
+```
+
+Set `NOTICE_VERSION` to an exact tag to bypass the latest-release check, or
+set `NOTICE_ARCHIVE` to the path of a trusted local archive with its matching
+`checksums.txt` alongside it. Downloads use the release's `checksums.txt` or
+the [pinned checksums](lib/cli-helpers/cli-notice-v0.18.0.sha256) for v0.18.0.
+When offline or if GitHub is unreachable during an automatic check, the
+installer uses the newest release in the checkout or installation. With no
+local release it skips notices. A checksum mismatch stops installation.
+
+`vim-fzf` and `chrome-profile` keep their usual diagnostics if the renderer
+is missing or fails. The installer needs Python 3 and no Go toolchain.
+The first log call starts a private renderer that the script reuses for
+subsequent messages. Output goes to stderr.
+
+```bash
+export CLI_NOTICE_THEME=bar CLI_NOTICE_SCHEME=pastel
+source lib/cli-helpers/lib-notice
+notice_info "Reading " path "$HOME/data.csv"
+notice_ok "Saved " detail 12 text " rows"
+notice_close
+```
+
+```bash
+PYTHONPATH=lib/cli-helpers python3 - <<'PYTHON'
+import cli_notice as notice
+notice.info("Reading ", notice.path("data.csv"))
+notice.warn("Retry at ", notice.time("09:30"))
+PYTHON
+```
+
+Use `/usr/local/lib/cli-helpers` as the library directory after installation
+with the default prefix. In Bash save background job PIDs before logging
+and call `notice_close` before a bare `wait`. The archive README describes
+all levels, value roles and settings.
 
 ### `color-parse`
 Converts a color/style specification into ANSI escape codes, optionally wrapping supplied text (or piped stdin) with the codes and a trailing reset; supports named colors, 256-color indices, hex (`#rrggbb` / `0xrgb`), `rgb(...)`, `fg=`/`bg=` keys, text styles, and `raw(...)` passthrough codes.
