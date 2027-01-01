@@ -3274,6 +3274,33 @@ sudo disk-backup /mnt/data -c zstd -o /media/usb/data.sqfs
 disk-backup --dry-run /mnt/old-disk
 ```
 
+### `secure-archive`
+Stores all data of a drive or folder in one compressed, password-encrypted file (`tar`, `zstd` and `gpg` with AES-256) and restores it. The password is always asked for through [prompt](#prompt) and never appears in a file or a process list. Creating and checking an archive writes only encrypted data to disk.
+
+`create` asks for the password twice, then decrypts the finished archive and compares it with the source before keeping it. It fails instead of skipping files it cannot read; only an unreadable `lost+found` of a drive is left out, with a warning (run with `sudo` to include it). It never changes the source, overwrites an existing file or keeps an incomplete archive. The name, size and date of the archive stay visible, the names of the files in it do not.
+
+**Without the password the data cannot be recovered.**
+
+**Usage:** `secure-archive create [-o FILE] [SOURCE]`, `secure-archive extract [-o DIR] ARCHIVE`, `secure-archive list|verify ARCHIVE`
+
+| Argument / Flag | Description |
+|---|---|
+| `create [SOURCE]` | Archive a folder, mount point or mounted block device; without it a menu offers the mounted external drives. |
+| `extract ARCHIVE` | Decrypt and unpack into a new folder. It appears only once the whole archive has proven intact. |
+| `list ARCHIVE` | List the files in the archive. |
+| `verify ARCHIVE` | Check that the archive is intact and the password fits. |
+| `-o, --output PATH` | `create`: archive to write (default: `./NAME-YYYY-MM-DD.tar.zst.gpg`). `extract`: folder to create (default: `./NAME` of the archive). |
+| `-h, --help` | Show the help message and exit. |
+
+**Examples:**
+```bash
+secure-archive create
+secure-archive create /run/media/$USER/Backup -o ~/backup.tar.zst.gpg
+secure-archive verify ~/backup.tar.zst.gpg
+secure-archive extract ~/backup.tar.zst.gpg -o ~/restored
+gpg -d ~/backup.tar.zst.gpg | zstd -d | tar -x    # without this tool, into the current folder
+```
+
 ### `set-slack-profile`
 Sets your Slack status via a webhook, either automatically based on the current network connection (Wi-Fi SSID or Ethernet domain) or by a manual override, with optional time-limited persistence.
 

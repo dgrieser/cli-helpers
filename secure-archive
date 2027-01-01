@@ -1,0 +1,365 @@
+#!/bin/bash
+
+_log_script="$(readlink -f "${BASH_SOURCE[0]}")"
+_log_lib="${_log_script%/*}/lib/cli-helpers/lib-log"
+[[ -r $_log_lib ]] || _log_lib=/usr/local/lib/cli-helpers/lib-log
+. "$_log_lib"
+
+# Stores all data of a drive or folder in one compressed, password-encrypted file:
+# tar | zstd | gpg. Only encrypted data is written while creating and verifying,
+# and the password reaches gpg through a pipe, never an argument or a file.
+
+APP_NAME="$(basename "${0}")"
+BIN_DIR="${_log_script%/*}"
+MIN_PASSWORD_LENGTH=12
+
+usage() {
+    cat <<EOF 1>&2
+usage: ${APP_NAME} create [OPTIONS] [SOURCE]
+       ${APP_NAME} extract [OPTIONS] ARCHIVE
+       ${APP_NAME} list ARCHIVE
+       ${APP_NAME} verify ARCHIVE
+
+Store all data of a drive or folder in one compressed, password-encrypted file.
+The password is always asked for. Without it the data cannot be recovered.
+
+Commands:
+  create [SOURCE]       Archive a folder, mount point or mounted block device, then
+                        decrypt the archive and compare it with SOURCE before
+                        keeping it. Without SOURCE a menu offers the mounted
+                        external drives. SOURCE is never changed.
+  extract ARCHIVE       Decrypt and unpack into a new folder
+  list ARCHIVE          List the files in the archive
+  verify ARCHIVE        Check that the archive is intact and the password fits
+
+Options:
+  -o, --output PATH     create: archive to write
+                        (default: ./NAME-YYYY-MM-DD.tar.zst.gpg)
+                        extract: folder to create (default: ./NAME of the archive)
+  -h, --help            Show this help message and exit
+
+The archive is a standard OpenPGP file (AES-256), so it also opens without this
+tool: gpg -d ARCHIVE | zstd -d | tar -x
+EOF
+    exit 1
+}
+
+error() {
+    log_error "${1}"
+}
+
+warning() {
+    log_warn "${1}"
+}
+
+fail() {
+    error "${1}"
+    exit 1
+}
+
+abort() {
+    log_warn "Abort."
+    exit 1
+}
+
+# exits after a cancelled prompt, keeping Ctrl-C's status
+cancelled() {
+    [ "${1}" -eq 130 ] && exit 130
+    abort
+}
+
+# removes what an unfinished run left behind
+cleanup() {
+    [ -n "${tmp_file}" ] && rm -f -- "${tmp_file}"
+    if [ -n "${tmp_dir}" ] && [ -d "${tmp_dir}" ]; then
+        # restored folders can be read-only
+        find "${tmp_dir}" -type d ! -perm -700 -exec chmod u+rwx {} \; 2>/dev/null
+        rm -rf -- "${tmp_dir}"
+    fi
+}
+
+# asks for the password of an existing archive
+ask_password() {
+    password="$("${BIN_DIR}/prompt-password")" || cancelled "${?}"
+    [ -n "${password}" ] || fail "Empty password"
+}
+
+# asks twice for the password of a new archive
+ask_new_password() {
+    local repeated
+    warning "Without this password the data cannot be recovered. Store it in a password manager."
+    ask_password
+    if [ "${#password}" -lt "${MIN_PASSWORD_LENGTH}" ]; then
+        warning "The password is shorter than ${MIN_PASSWORD_LENGTH} characters and easier to guess."
+        "${BIN_DIR}/prompt-no-yes" "Use it anyway" || cancelled "${?}"
+    fi
+    log_info "Repeat the password"
+    repeated="$("${BIN_DIR}/prompt-password")" || cancelled "${?}"
+    [ "${password}" = "${repeated}" ] || fail "The passwords do not match"
+}
+
+# runs gpg with the password on a pipe (printf is a builtin, so the password is
+# never visible in the process list) and without the options of the user
+run_gpg() {
+    gpg --no-options --batch --quiet --no-symkey-cache --pinentry-mode loopback \
+        --passphrase-fd 3 "${@}" 3< <(printf '%s\n' "${password}")
+}
+
+encrypt() {
+    # the highest S2K count makes guessing passwords as slow as OpenPGP allows;
+    # the data is compressed already
+    run_gpg --symmetric --cipher-algo AES256 --s2k-cipher-algo AES256 \
+        --s2k-digest-algo SHA512 --s2k-mode 3 --s2k-count 65011712 \
+        --compress-algo none --output -
+}
+
+# decrypt ARCHIVE COMMAND...: decrypts ARCHIVE into COMMAND; fails when any part
+# fails, as gpg reports damaged data only at the end
+decrypt() {
+    local archive="${1}" codes
+    shift
+    run_gpg --decrypt --output - -- "${archive}" | zstd -dcq | "${@}"
+    codes=("${PIPESTATUS[@]}")
+    # a reader that stops early (list | head, a full disk) breaks the pipe upstream,
+    # which says nothing about the archive
+    [ "${codes[2]}" -eq 141 ] && return 141
+    if [ "${codes[1]}" -eq 141 ]; then
+        error "Stopped before the end of the archive"
+        return 1
+    fi
+    if [ "${codes[0]}" -ne 0 ]; then
+        error "Decryption failed: wrong password or damaged archive"
+        return 1
+    fi
+    [ "${codes[1]}" -eq 0 ] && [ "${codes[2]}" -eq 0 ]
+}
+
+# passes data through, with a progress bar for SIZE bytes when possible
+progress() {
+    if command -v pv >/dev/null && log_terminal controls; then
+        pv -s "${1}"
+    else
+        cat
+    fi
+}
+
+# prints the mount points of the external drives
+list_external_mounts() {
+    lsblk -J -o TYPE,HOTPLUG,RM,MOUNTPOINTS | jq -r '
+        def flag: . == true or . == "1" or . == 1;
+        .blockdevices[]
+        | select(.type != "loop" and ((.hotplug | flag) or (.rm | flag)))
+        | .. | objects | .mountpoints? // [] | .[] | select(. != null)' | sort -u
+}
+
+ask_source() {
+    local other="Other folder..." choice
+    local -a mounts
+    command -v jq >/dev/null || fail "jq is not installed, it is needed to find the drives (or name SOURCE)"
+    mapfile -t mounts < <(list_external_mounts)
+    choice="$("${BIN_DIR}/prompt-select" --delimiter '' -p "Drive or folder to store:" \
+        "${mounts[@]}" "${other}")" || cancelled "${?}"
+    if [ "${choice}" = "${other}" ]; then
+        choice="$("${BIN_DIR}/prompt-folder" "Folder to store:")" || cancelled "${?}"
+        # the prompt completes ~/ but returns it as typed
+        # shellcheck disable=SC2088
+        [[ "${choice}" == "~" || "${choice}" == "~/"* ]] && choice="${HOME}${choice:1}"
+    fi
+    printf '%s\n' "${choice}"
+}
+
+# refuses a source with entries that cannot be read instead of skipping them;
+# only lost+found of a drive, which belongs to root, is left out with a warning
+check_readable() {
+    local entry
+    local -a unreadable
+    mapfile -d '' -t unreadable < <(cd "${src}" && find . ! -type l \
+        \( ! -readable -o -type d ! -executable \) -print0 2>/dev/null)
+    for entry in "${unreadable[@]}"; do
+        if [ "${entry}" = "./lost+found" ]; then
+            warning "Skipping lost+found, only root can read it (run with sudo to include it)"
+            excludes+=(--exclude=./lost+found)
+        else
+            error "Cannot read ${src}/${entry#./}"
+            bad=1
+        fi
+    done
+    [ "${bad}" -eq 0 ] || fail "Nothing was stored. Run with sudo to read every file."
+}
+
+create() {
+    local src="${target}" out dir name size bad=0 codes
+    local -a excludes=()
+
+    [ -n "${src}" ] || src="$(ask_source)" || exit "${?}"
+    if [ -b "${src}" ]; then
+        dir="$(findmnt -nro TARGET --first-only --source "${src}")"
+        [ -n "${dir}" ] || fail "${src} is not mounted, mount it first (disk-mount mount ${src})"
+        printf -v src '%b' "${dir}"
+    fi
+    [ -d "${src}" ] || fail "'${src}' is not a folder or a mounted drive"
+    src="$(realpath -- "${src}")"
+
+    name="$(basename -- "${src}")"
+    [ "${name}" = "/" ] && name=root
+    out="${output:-./${name}-$(date +%F).tar.zst.gpg}"
+    dir="$(realpath -- "$(dirname -- "${out}")")" && [ -d "${dir}" ] \
+        || fail "The folder of '${out}' does not exist"
+    out="${dir%/}/$(basename -- "${out}")"
+    [ -e "${out}" ] || [ -L "${out}" ] && fail "${out} already exists"
+    [[ "${dir}/" == "${src%/}/"* ]] && fail "The archive cannot be inside ${src}, choose another place with --output"
+
+    check_readable
+    log_info "Source:  ${src}"
+    log_info "Archive: ${out}"
+    ask_new_password
+
+    size="$(du -sb -- "${src}" 2>/dev/null | cut -f1)"
+    tmp_file="$(mktemp -- "${dir}/.${APP_NAME}.XXXXXXXXXX")" || fail "Cannot write to ${dir}"
+
+    log_info "Compressing and encrypting"
+    tar -C "${src}" --format=posix --sparse --acls --xattrs "${excludes[@]}" -cf - . \
+        | progress "${size:-0}" | zstd -T0 -10 -cq | encrypt > "${tmp_file}"
+    codes="${PIPESTATUS[*]}"
+    [ "${codes}" = "0 0 0 0" ] || fail "Creating the archive failed, nothing was stored"
+
+    log_info "Decrypting the archive to compare it with the source"
+    sync -- "${tmp_file}" || fail "Cannot write the archive to disk"
+    decrypt "${tmp_file}" compare || fail "The archive differs from the source, nothing was stored"
+
+    # shellcheck disable=SC2153
+    [ -n "${SUDO_UID}" ] && [ "${EUID}" -eq 0 ] && chown -- "${SUDO_UID}:${SUDO_GID}" "${tmp_file}"
+    # a hard link never replaces a file that appeared meanwhile; file systems
+    # without hard links get a rename
+    if ! ln -T -- "${tmp_file}" "${out}" 2>/dev/null; then
+        [ -e "${out}" ] && fail "${out} already exists"
+        mv -nT -- "${tmp_file}" "${out}" && [ ! -e "${tmp_file}" ] || fail "Cannot write ${out}"
+        tmp_file=""
+    fi
+    sync -- "${dir}"
+    log_ok "Stored and verified ${out} ($(du -h -- "${out}" | cut -f1))"
+}
+
+compare() {
+    progress "${size:-0}" | tar -C "${src}" --acls --xattrs --compare -f -
+    [ "${PIPESTATUS[*]}" = "0 0" ]
+}
+
+extract() {
+    local out="${output}" dir mode
+    local -a xattrs=(--xattrs)
+    if [ -z "${out}" ]; then
+        out="$(basename -- "${target}")"
+        out="${out%.gpg}"
+        out="${out%.tar.zst}"
+        [ "${out}" != "$(basename -- "${target}")" ] || out="${out}.extracted"
+    fi
+    dir="$(realpath -- "$(dirname -- "${out}")")" && [ -d "${dir}" ] \
+        || fail "The parent folder of '${out}' does not exist"
+    out="${dir%/}/$(basename -- "${out}")"
+    [ -e "${out}" ] || [ -L "${out}" ] && fail "${out} already exists"
+
+    ask_password
+    # unpack aside, so damaged or modified data never looks like a finished folder;
+    # the outer folder stays private while the inner one gets its stored mode
+    tmp_dir="$(mktemp -d -- "${dir}/.${APP_NAME}.XXXXXXXXXX")" || fail "Cannot write to ${dir}"
+    mkdir -- "${tmp_dir}/data" || fail "Cannot write to ${dir}"
+    log_info "Decrypting into ${out}"
+    # tar restores only user.* attributes by default; the others, such as file
+    # capabilities, need root
+    [ "${EUID}" -eq 0 ] && xattrs+=("--xattrs-include=*")
+    decrypt "${target}" tar -C "${tmp_dir}/data" --acls "${xattrs[@]}" -xpf - \
+        || fail "Extracting failed, nothing was kept"
+    # moving a folder to another parent needs write access to the folder itself
+    mode="$(stat -c %a -- "${tmp_dir}/data")"
+    chmod u+w -- "${tmp_dir}/data"
+    mv -nT -- "${tmp_dir}/data" "${out}" && [ ! -e "${tmp_dir}/data" ] || fail "Cannot write ${out}"
+    chmod "${mode}" -- "${out}"
+    log_ok "Extracted to ${out}"
+    warning "The files in this folder are not encrypted"
+}
+
+list() {
+    local status
+    ask_password
+    decrypt "${target}" tar -tvf -
+    status="${?}"
+    [ "${status}" -eq 141 ] && exit 141
+    [ "${status}" -eq 0 ] || fail "Listing failed"
+}
+
+verify() {
+    ask_password
+    decrypt "${target}" tar -tf - >/dev/null || fail "The archive cannot be read"
+    log_ok "${target} is intact"
+}
+
+command=""
+target=""
+output=""
+password=""
+tmp_file=""
+tmp_dir=""
+options=1
+while [ "${#}" -gt 0 ]; do
+    if [ "${options}" -eq 1 ]; then
+        case "${1}" in
+            -h|--help)
+                usage
+                ;;
+            -o|--output)
+                [ -n "${2}" ] || fail "${1} requires a path"
+                output="${2}"
+                shift 2
+                continue
+                ;;
+            --)
+                options=0
+                shift
+                continue
+                ;;
+            -*)
+                error "Unknown option: ${1}"
+                usage
+                ;;
+        esac
+    fi
+    if [ -z "${command}" ]; then
+        command="${1}"
+    elif [ -z "${target}" ] && [ -n "${1}" ]; then
+        target="${1}"
+    else
+        error "Unexpected argument: ${1}"
+        usage
+    fi
+    shift
+done
+
+case "${command}" in
+    create)
+        ;;
+    extract|list|verify)
+        [ -n "${target}" ] || { error "${command} requires an archive"; usage; }
+        [ -f "${target}" ] || fail "'${target}' is not a file"
+        [ -z "${output}" ] || [ "${command}" = "extract" ] || fail "--output does not apply to ${command}"
+        # gpg takes a path starting with a dash or named "-" for something else
+        target="$(realpath -- "${target}")"
+        ;;
+    "")
+        usage
+        ;;
+    *)
+        error "Unknown command: ${command}"
+        usage
+        ;;
+esac
+
+for tool in gpg zstd tar; do
+    command -v "${tool}" >/dev/null || fail "${tool} is not installed"
+done
+
+umask 077
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+"${command}"
